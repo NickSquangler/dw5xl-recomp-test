@@ -22,10 +22,13 @@ if(PS2X_ENABLE_VULKAN_GS)
     string(FIND "${PS2X_PARALLEL_GS_INTERFACE}" "uint64_t texa, uint64_t clamp" PS2X_PARALLEL_GS_REPLACE_PATCHED)
     # DW5XL: and the field-aware rendering switch (patch 0009).
     string(FIND "${PS2X_PARALLEL_GS_INTERFACE}" "disable_field_aware_rendering" PS2X_PARALLEL_GS_FIELD_SWITCH_PATCHED)
+    # DW5XL: and copies of GS-drawn frames staying copies with smooth sprites (patch 0010).
+    file(READ "${PS2X_PARALLEL_GS_SOURCE_DIR}/gs/gs_interface.cpp" PS2X_PARALLEL_GS_INTERFACE_CPP)
+    string(FIND "${PS2X_PARALLEL_GS_INTERFACE_CPP}" "a source the GS drew itself" PS2X_PARALLEL_GS_COPY_PATCHED)
     if(PS2X_PARALLEL_GS_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_SPRITE_PATCHED EQUAL -1 OR
        PS2X_PARALLEL_GS_FIELDS_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_CLAMP_PATCHED EQUAL -1 OR
        PS2X_PARALLEL_GS_SMOOTH_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_REPLACE_PATCHED EQUAL -1 OR
-       PS2X_PARALLEL_GS_FIELD_SWITCH_PATCHED EQUAL -1)
+       PS2X_PARALLEL_GS_FIELD_SWITCH_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_COPY_PATCHED EQUAL -1)
         message(FATAL_ERROR "paraLLEl-GS checkout lacks vendor/parallel-gs-patches; apply them with: git -C <checkout> apply <repo>/vendor/parallel-gs-patches/*.patch")
     endif()
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)

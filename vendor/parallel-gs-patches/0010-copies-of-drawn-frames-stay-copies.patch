@@ -1,0 +1,29 @@
+Copies of GS-drawn frames stay copies with smooth sprites
+
+Patch 0006 draws textured sprites that do not read the frame they draw to as pictures at the output scale.
+A DW5XL battle copies each finished frame (FBP 0x38) to the displayed buffer (FBP 0x0) with such sprites, so
+the copy was drawn as a picture and the displayed frame kept only native detail at 2x and 4x (the frame it
+copies has full detail: PS2X_SCANOUT_FBP=0x38). A sprite whose texture pages were drawn by the GS with super
+samples (PageTracker::texture_may_super_sample) is a copy, snapped, read per sample. Uploaded images (menus,
+stills, text) stay pictures.
+
+Applies on top of 0001 to 0009.
+
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index 121c08d..447ece8 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -2751,8 +2751,12 @@ void GSInterface::drawing_kick_append()
+ 		prim_attr.state |= 1u << STATE_BIT_SPRITE;
+ 		// Sprites normally stay on the native pixel grid. With smooth sprites, pictures are drawn at the output scale:
+ 		// textured sprites that do not read the frame they draw to (depth resets and full-screen copies do).
++		// DW5XL: a source the GS drew itself (it holds super samples: a frame copied to the displayed buffer, as DW5XL
++		// battles do every frame) is a copy too, wherever it goes; drawn as a picture it is read at native detail and
++		// the output scale is lost. Pictures are what the game uploads (menus, stills, text).
+ 		const bool picture = registers.prim.desc.TME != 0 &&
+-		                     uint32_t(ctx.tex0.desc.TBP0) != ctx.frame.desc.FBP * PGS_BLOCKS_PER_PAGE;
++		                     uint32_t(ctx.tex0.desc.TBP0) != ctx.frame.desc.FBP * PGS_BLOCKS_PER_PAGE &&
++		                     !tracker.texture_may_super_sample(state_tracker.tex.page_rects[0]);
+ 		if (!smooth_sprites || !picture)
+ 		{
+ 			prim_attr.state |= 1u << STATE_BIT_SNAP_RASTER;
