@@ -337,6 +337,30 @@ def switch_targets(image, lo, hi):
     return found
 
 
+def pointer_targets(image, rows, lo, hi):
+    """Function starts that only data pointers name (callback and state tables): code addresses stored as words in
+    the image that fall inside a mapped function. A word is taken only when it looks like a function start: right
+    after a return (jr ra and its delay slot) or after nothing but padding nops from the function's mapped start.
+    Other in-range words are mostly constants that happen to look like addresses, and are left alone."""
+    rows = sorted(rows, key=lambda r: r[1])
+    starts = [r[1] for r in rows]
+    known = set(starts)
+    w = image.w
+    sel = (w >= lo) & (w < hi) & ((w & 3) == 0)
+    out = set()
+    for v in {int(x) for x in w[sel]}:
+        if v in known:
+            continue
+        k = bisect.bisect_right(starts, v) - 1
+        if k < 0 or not rows[k][1] < v < rows[k][2]:
+            continue
+        after_return = image.word(v - 8) == JR_RA
+        after_padding = all(image.word(a) == 0 for a in range(rows[k][1], v, 4))
+        if after_return or after_padding:
+            out.add(v)
+    return sorted(out)
+
+
 def split_at_targets(rows, targets, report, label="call"):
     starts = {r[1] for r in rows}
     rows = sorted(rows, key=lambda r: r[1])
@@ -637,6 +661,11 @@ def main():
     report.append(f"main: {len(cases)} switch dispatches, {len(case_targets)} case targets")
     us_code_rows = split_at_targets(us_code_rows, case_targets, report, "case")
     us_rows = split_at_targets(us_rows, case_targets, None, "case")
+    # and every function a data pointer names (callback tables: see pointer_targets)
+    ptr_targets = pointer_targets(image, us_code_rows, seg_addr, code_hi)
+    report.append(f"main: {len(ptr_targets)} function starts named only by data pointers")
+    us_code_rows = split_at_targets(us_code_rows, ptr_targets, report, "pointer")
+    us_rows = split_at_targets(us_rows, ptr_targets, None, "pointer")
     report.append(f"US-only spans: {len(spans)}, {n_us_code} functions found from US code")
     for d in dropped_code:
         report.append(f"drop {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
@@ -662,6 +691,9 @@ def main():
         ocase_targets = sorted({c for cs in ocases.values() for c in cs})
         report.append(f"{name}: {len(ocases)} switch dispatches, {len(ocase_targets)} case targets")
         orows_us = split_at_targets(orows_us, ocase_targets, report, "case")
+        optr = pointer_targets(oimg, orows_us, US_OVERLAY_BASE, oimg.end)
+        report.append(f"{name}: {len(optr)} function starts named only by data pointers")
+        orows_us = split_at_targets(orows_us, optr, report, "pointer")
         for d in odrop:
             report.append(f"drop {name} {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
         write_csv(US / "overlays" / name / "ghidra_functions.code.csv", orows_us)

@@ -167,6 +167,11 @@ case target 0x2f23c0 made a function start
 case target 0x2f23d8 made a function start
 case target 0x2f23f0 made a function start
 case target 0x2f2408 made a function start
+main: 4 function starts named only by data pointers
+pointer target 0x118ba0 made a function start
+pointer target 0x15ae30 made a function start
+pointer target 0x2901e0 made a function start
+pointer target 0x290ae0 made a function start
 US-only spans: 9, 181 functions found from US code
 drop entry_001842d0 (PAL 0x1872a0, split:overlap)
 drop entry_00185118 (PAL 0x186070, split:overlap)
@@ -782,6 +787,17 @@ ok   code copy 0x310680 -> 0x30ee80 (shift -0x1800; 1 candidates)
 ok   code copy 0x310dc0 -> 0x30f5c0 (shift -0x1800; 103 candidates)
 ovl00: 996 of 996 US call targets land on PAL function starts
 ovl00: 24 switch dispatches, 271 case targets
+ovl00: 10 function starts named only by data pointers
+pointer target 0x691c00 made a function start
+pointer target 0x6931e0 made a function start
+pointer target 0x693b40 made a function start
+pointer target 0x694ef0 made a function start
+pointer target 0x695e80 made a function start
+pointer target 0x696c40 made a function start
+pointer target 0x696ce0 made a function start
+pointer target 0x697640 made a function start
+pointer target 0x697960 made a function start
+pointer target 0x697ac0 made a function start
 ovl00 functions: {'anchor': 996, 'between': 6152, 'split': 62, 'edge': 27}
 ovl01: 857 of 865 US call targets land on PAL function starts
 ovl01: 3 switch dispatches, 43 case targets
@@ -797,6 +813,7 @@ case target 0x64a458 made a function start
 case target 0x64a460 made a function start
 case target 0x64a468 made a function start
 case target 0x64a470 made a function start
+ovl01: 0 function starts named only by data pointers
 drop ovl01 entry_0063f2dc (PAL 0x64093c, split:overlap)
 drop ovl01 entry_0063f2f0 (PAL 0x640950, split:overlap)
 drop ovl01 entry_0063f310 (PAL 0x640970, split:overlap)
@@ -832,6 +849,7 @@ ok   ovl01 jump table 0x6946e0 -> 0x693fe0
 ovl01 functions: {'anchor': 856, 'between': 7007, 'split': 150, 'edge': 10}
 ovl02: 304 of 304 US call targets land on PAL function starts
 ovl02: 1 switch dispatches, 3 case targets
+ovl02: 0 function starts named only by data pointers
 ok   ovl02 jump table 0x640130 -> 0x63e930
 ok   ovl02 jump table 0x6405f0 -> 0x63edf0
 ovl02 functions: {'edge': 14, 'anchor': 304, 'between': 2267, 'split': 28}
