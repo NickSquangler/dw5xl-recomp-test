@@ -361,6 +361,33 @@ def pointer_targets(image, rows, lo, hi):
     return sorted(out)
 
 
+def prologue_starts(image, rows, lo, hi):
+    """Function starts the code itself shows: a return (jr ra and its delay slot), then only padding nops, then a
+    stack frame being opened (addiu sp, sp, -N). Callbacks reached only through pointers built at run time or stored
+    in another module's data look like this, and the map must have them as function starts. Only addresses inside a
+    mapped function that does not already start there are returned."""
+    rows = sorted(rows, key=lambda r: r[1])
+    starts = [r[1] for r in rows]
+    known = set(starts)
+    out = []
+    a = max(lo, image.base) + 8
+    end = min(hi, image.end)
+    while a < end:
+        if image.word(a - 8) == JR_RA:
+            b = a
+            while b < end and image.word(b) == 0:
+                b += 4
+            w = image.word(b)
+            if b < end and w is not None and (w >> 16) == 0x27BD and (w & 0x8000) and b not in known:
+                k = bisect.bisect_right(starts, b) - 1
+                if k >= 0 and rows[k][1] < b < rows[k][2]:
+                    out.append(b)
+            a = b + 4
+        else:
+            a += 4
+    return out
+
+
 def split_at_targets(rows, targets, report, label="call"):
     starts = {r[1] for r in rows}
     rows = sorted(rows, key=lambda r: r[1])
@@ -666,6 +693,11 @@ def main():
     report.append(f"main: {len(ptr_targets)} function starts named only by data pointers")
     us_code_rows = split_at_targets(us_code_rows, ptr_targets, report, "pointer")
     us_rows = split_at_targets(us_rows, ptr_targets, None, "pointer")
+    # and every function the code shows starting right after another one returns (see prologue_starts)
+    pro = prologue_starts(image, us_code_rows, seg_addr, code_hi)
+    report.append(f"main: {len(pro)} function starts after a return found in the code")
+    us_code_rows = split_at_targets(us_code_rows, pro, report, "prologue")
+    us_rows = split_at_targets(us_rows, pro, None, "prologue")
     report.append(f"US-only spans: {len(spans)}, {n_us_code} functions found from US code")
     for d in dropped_code:
         report.append(f"drop {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
@@ -694,6 +726,9 @@ def main():
         optr = pointer_targets(oimg, orows_us, US_OVERLAY_BASE, oimg.end)
         report.append(f"{name}: {len(optr)} function starts named only by data pointers")
         orows_us = split_at_targets(orows_us, optr, report, "pointer")
+        opro = prologue_starts(oimg, orows_us, US_OVERLAY_BASE, oimg.end)
+        report.append(f"{name}: {len(opro)} function starts after a return found in the code")
+        orows_us = split_at_targets(orows_us, opro, report, "prologue")
         for d in odrop:
             report.append(f"drop {name} {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
         write_csv(US / "overlays" / name / "ghidra_functions.code.csv", orows_us)
