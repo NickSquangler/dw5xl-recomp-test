@@ -11,10 +11,14 @@ else
     release=pal; profiles=dw5xl; main_exe=SLES_538.60; main_toml=dw5xl.toml
 fi
 echo "Generating for the ${release^^} release ($main_exe)" >&2
+# code: the main program and the overlays only (no VU/IOP translation: the app build, which builds the translators,
+# needs this code first). lift: the VU/IOP translation only. all = code + lift.
 case "$selection" in
-    main|ovl00|ovl01|ovl02|all) ;;
-    *) echo 'Usage: tools/regen.sh [main|ovl00|ovl01|ovl02|all]' >&2; exit 2 ;;
+    main|ovl00|ovl01|ovl02|all|code|lift) ;;
+    *) echo 'Usage: tools/regen.sh [main|ovl00|ovl01|ovl02|all|code|lift]' >&2; exit 2 ;;
 esac
+code=false lift=false
+case "$selection" in all) code=true lift=true ;; code) code=true ;; lift) lift=true ;; main) lift=true ;; esac
 regen() (
     local name=$1 profile config executable expected actual tmp
     if [[ "$name" == main ]]; then
@@ -61,11 +65,11 @@ regen() (
     head -50 "$tmp/changes.txt"
  )
 cd "$root"
-if [[ "$selection" == main || "$selection" == all ]]; then regen main; fi
-if [[ "$selection" == ovl00 || "$selection" == all ]]; then regen ovl00; fi
-if [[ "$selection" == ovl01 || "$selection" == all ]]; then regen ovl01; fi
-if [[ "$selection" == ovl02 || "$selection" == all ]]; then regen ovl02; fi
-if [[ "$selection" == main || "$selection" == all ]]; then
+if [[ "$selection" == main || $code == true ]]; then regen main; fi
+if [[ "$selection" == ovl00 || $code == true ]]; then regen ovl00; fi
+if [[ "$selection" == ovl01 || $code == true ]]; then regen ovl01; fi
+if [[ "$selection" == ovl02 || $code == true ]]; then regen ovl02; fi
+if [[ $lift == true ]]; then
     # Translate verified VU1 payloads from your own PAL executable into ignored local C++ (never commit it), with
     # the C++ translator (issue 025 Step 6; build it first: cmake --build app/build --target dw5xl_vu1lift).
     # Stop on input/translation errors rather than silently compiling stale lifted output.

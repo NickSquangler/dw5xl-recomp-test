@@ -98,7 +98,11 @@ else
     echo "$stamp" > "$pgs/.dw5xl-patches"
 fi
 
-step "5/8 VU and IOP translators"
+step "5/8 Game code from your disc (takes a while)"
+# The main program and the overlays first: the app's CMake setup needs them.
+tools/regen.sh code
+
+step "6/8 VU and IOP code"
 if [[ ! -f app/build/build.ninja ]]; then
     # -fuse-ld=lld: CMAKE_LINKER_TYPE needs CMake 3.29, Ubuntu 24.04 has 3.28.
     CC=clang CXX=clang++ cmake -S app -B app/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -106,9 +110,7 @@ if [[ ! -f app/build/build.ninja ]]; then
         -DPS2X_ENABLE_VULKAN_GS=ON -DPS2X_PARALLEL_GS_SOURCE_DIR="$root/$pgs" -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF
 fi
 cmake --build app/build --target dw5xl_vu1lift dw5xl_ioplift -j "$jobs"
-
-step "6/8 Game code from your disc (takes a while)"
-tools/regen.sh all
+tools/regen.sh lift
 
 step "7/8 Windows inputs"
 for dep in imgui-src raylib-src rlimgui-src; do
