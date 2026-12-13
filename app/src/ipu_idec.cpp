@@ -197,7 +197,6 @@ namespace ipu
         struct Tables
         {
             Vlc b14, b15, dcLuma, dcChroma;
-            double idct[8][8]; // idct[x][u] = C(u)/2 * cos((2x+1)u*pi/16)
         };
 
         const Tables &tables()
@@ -209,35 +208,89 @@ namespace ipu
                 t.b15 = buildVlc(kTableB15, std::size(kTableB15), true);
                 t.dcLuma = buildVlc(kDcLuma, std::size(kDcLuma), false);
                 t.dcChroma = buildVlc(kDcChroma, std::size(kDcChroma), false);
-                for (int x = 0; x < 8; ++x)
-                    for (int u = 0; u < 8; ++u)
-                        t.idct[x][u] = (u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * x + 1) * u * std::numbers::pi / 16.0);   // M_PI is not standard (MSVC headers lack it)
             });
             return t;
         }
 
-        // Separable reference IDCT (IEEE 1180 accuracy), rounded and clamped for intra output.
+        // The integer IDCT of libmpeg2 that PCSX2's IPU uses (IPU_MultiISA.cpp IDCT_Block, IDCT_Copy; PCSX2 is
+        // GPL-3.0), so decoded pictures are bit-identical to the ones texture packs were dumped from.
+        constexpr int kW1 = 2841, kW2 = 2676, kW3 = 2408, kW5 = 1609, kW6 = 1108, kW7 = 565;
+        inline void butterfly(int &t0, int &t1, int w0, int w1, int d0, int d1)
+        {
+            const int tmp = w0 * (d0 + d1);
+            t0 = tmp + (w1 - w0) * d1;
+            t1 = tmp - (w1 + w0) * d0;
+        }
+
         void idct8x8(const int32_t in[64], uint8_t out[64])
         {
-            const Tables &t = tables();
-            double tmp[64];
-            for (int v = 0; v < 8; ++v) // rows of coefficients -> horizontal pass
-                for (int x = 0; x < 8; ++x)
+            int16_t block[64];
+            for (int i = 0; i < 64; ++i)
+                block[i] = static_cast<int16_t>(in[i]);
+            for (int i = 0; i < 8; ++i)
+            {
+                int16_t *const r = block + 8 * i;
+                if (!(r[1] | r[2] | r[3] | r[4] | r[5] | r[6] | r[7]))
                 {
-                    double sum = 0.0;
-                    for (int u = 0; u < 8; ++u)
-                        sum += t.idct[x][u] * in[v * 8 + u];
-                    tmp[v * 8 + x] = sum;
+                    const int16_t v = static_cast<int16_t>(static_cast<uint16_t>(r[0] << 3));
+                    for (int k = 0; k < 8; ++k)
+                        r[k] = v;
+                    continue;
                 }
-            for (int x = 0; x < 8; ++x) // vertical pass
-                for (int y = 0; y < 8; ++y)
+                int a0, a1, a2, a3;
                 {
-                    double sum = 0.0;
-                    for (int v = 0; v < 8; ++v)
-                        sum += t.idct[y][v] * tmp[v * 8 + x];
-                    const long value = std::lround(sum);
-                    out[y * 8 + x] = static_cast<uint8_t>(std::clamp<long>(value, 0, 255));
+                    const int d0 = (r[0] * 2048) + 128, d1 = r[1], d2 = r[2] * 2048, d3 = r[3];
+                    const int t0 = d0 + d2, t1 = d0 - d2;
+                    int t2, t3;
+                    butterfly(t2, t3, kW6, kW2, d3, d1);
+                    a0 = t0 + t2; a1 = t1 + t3; a2 = t1 - t3; a3 = t0 - t2;
                 }
+                int b0, b1, b2, b3;
+                {
+                    const int d0 = r[4], d1 = r[5], d2 = r[6], d3 = r[7];
+                    int t0, t1, t2, t3;
+                    butterfly(t0, t1, kW7, kW1, d3, d0);
+                    butterfly(t2, t3, kW3, kW5, d1, d2);
+                    b0 = t0 + t2; b3 = t1 + t3;
+                    t0 -= t2; t1 -= t3;
+                    b1 = ((t0 + t1) * 181) >> 8;
+                    b2 = ((t0 - t1) * 181) >> 8;
+                }
+                r[0] = static_cast<int16_t>((a0 + b0) >> 8); r[1] = static_cast<int16_t>((a1 + b1) >> 8);
+                r[2] = static_cast<int16_t>((a2 + b2) >> 8); r[3] = static_cast<int16_t>((a3 + b3) >> 8);
+                r[4] = static_cast<int16_t>((a3 - b3) >> 8); r[5] = static_cast<int16_t>((a2 - b2) >> 8);
+                r[6] = static_cast<int16_t>((a1 - b1) >> 8); r[7] = static_cast<int16_t>((a0 - b0) >> 8);
+            }
+            for (int i = 0; i < 8; ++i)
+            {
+                int16_t *const c = block + i;
+                int a0, a1, a2, a3;
+                {
+                    const int d0 = (c[0] * 2048) + 65536, d1 = c[8], d2 = c[16] * 2048, d3 = c[24];
+                    const int t0 = d0 + d2, t1 = d0 - d2;
+                    int t2, t3;
+                    butterfly(t2, t3, kW6, kW2, d3, d1);
+                    a0 = t0 + t2; a1 = t1 + t3; a2 = t1 - t3; a3 = t0 - t2;
+                }
+                int b0, b1, b2, b3;
+                {
+                    const int d0 = c[32], d1 = c[40], d2 = c[48], d3 = c[56];
+                    int t0, t1, t2, t3;
+                    butterfly(t0, t1, kW7, kW1, d3, d0);
+                    butterfly(t2, t3, kW3, kW5, d1, d2);
+                    b0 = t0 + t2; b3 = t1 + t3;
+                    t0 = (t0 - t2) >> 8;
+                    t1 = (t1 - t3) >> 8;
+                    b1 = (t0 + t1) * 181;
+                    b2 = (t0 - t1) * 181;
+                }
+                c[0] = static_cast<int16_t>((a0 + b0) >> 17); c[8] = static_cast<int16_t>((a1 + b1) >> 17);
+                c[16] = static_cast<int16_t>((a2 + b2) >> 17); c[24] = static_cast<int16_t>((a3 + b3) >> 17);
+                c[32] = static_cast<int16_t>((a3 - b3) >> 17); c[40] = static_cast<int16_t>((a2 - b2) >> 17);
+                c[48] = static_cast<int16_t>((a1 - b1) >> 17); c[56] = static_cast<int16_t>((a0 - b0) >> 17);
+            }
+            for (int i = 0; i < 64; ++i)
+                out[i] = static_cast<uint8_t>(std::clamp<int>(block[i], 0, 255));
         }
 
         uint8_t clamp8(int value) { return static_cast<uint8_t>(std::clamp(value, 0, 255)); }
@@ -358,7 +411,6 @@ namespace ipu
                 }
                 dcPredictor[component] += differential;
                 coefficient[0] = dcPredictor[component] * dcMultiplier;
-                int32_t sum = coefficient[0];
 
                 int index = 0;
                 bool blockError = false;
@@ -374,7 +426,8 @@ namespace ipu
                     if (code.run == kEob)
                         break;
                     int run, level;
-                    if (code.run == kEscape)
+                    const bool escaped = code.run == kEscape;
+                    if (escaped)
                     {
                         run = static_cast<int>(reader.get(6));
                         if (mpeg1)
@@ -404,21 +457,35 @@ namespace ipu
                         break;
                     }
                     const int position = scan[index];
-                    int magnitude = (std::abs(level) * quantiserScale * kIntraMatrix[position]) >> 4;
-                    if (mpeg1 && magnitude != 0)
-                        magnitude = (magnitude - 1) | 1;
-                    int value = level < 0 ? -magnitude : magnitude;
-                    value = std::clamp(value, -2048, 2047);
+                    // PCSX2's arithmetic (IPU_MultiISA.cpp get_intra_block), which the texture packs' names come from:
+                    // the matrix is read in scan order (the zigzag-ordered IQ by scan index, also for the alternate
+                    // scan); escapes scale the signed level (an arithmetic shift rounds down); other codes scale the
+                    // magnitude, and MPEG-1 makes it odd even when it is 0.
+                    const int weight = kIntraMatrix[kZigzag[index]];
+                    int value;
+                    if (escaped)
+                    {
+                        value = (level * quantiserScale * weight) >> 4;
+                        if (mpeg1)
+                            value = (value + ~(value >> 31)) | 1;
+                    }
+                    else
+                    {
+                        int magnitude = (std::abs(level) * quantiserScale * weight) >> 4;
+                        if (mpeg1)
+                            magnitude = (magnitude - 1) | 1;
+                        value = level < 0 ? -magnitude : magnitude;
+                    }
+                    if (static_cast<uint32_t>(value + 2048) > 4095u)
+                        value = (value >> 31) ^ 2047;
                     coefficient[position] = value;
-                    sum += value;
                 }
                 if (blockError)
                 {
                     result.error = "invalid DCT coefficient code at macroblock " + std::to_string(mb);
                     break;
                 }
-                if (!mpeg1 && (sum & 1) == 0)
-                    coefficient[63] ^= 1; // MPEG-2 mismatch control
+                // No MPEG-2 mismatch control: PCSX2's IPU does none.
 
                 uint8_t pixels[64];
                 idct8x8(coefficient, pixels);
@@ -443,17 +510,19 @@ namespace ipu
                 break;
             }
 
-            // CSC: ITU-R BT.601 (studio range) in the IPU's 7-bit fixed point, chroma replicated 2x2.
+            // CSC: PCSX2's yuv2rgb_reference (BT.601 studio range in the IPU's fixed point, chroma replicated 2x2):
+            // luma floored at 16, each term shifted by 6, then rounded by 1 bit.
             uint8_t *out = rgba + static_cast<size_t>(mb) * 1024u;
             for (int y = 0; y < 16; ++y)
                 for (int x = 0; x < 16; ++x)
                 {
-                    const int lum = (luma[y * 16 + x] - 16) * 0x95;
+                    const int lum = (0x95 * std::max(0, luma[y * 16 + x] - 16)) >> 6;
                     const int cb = chroma[0][(y >> 1) * 8 + (x >> 1)] - 128;
                     const int cr = chroma[1][(y >> 1) * 8 + (x >> 1)] - 128;
-                    const uint8_t r = clamp8((lum + 0xCC * cr + 64) >> 7);
-                    const uint8_t g = clamp8((lum - 0x32 * cb - 0x68 * cr + 64) >> 7);
-                    const uint8_t b = clamp8((lum + 0x102 * cb + 64) >> 7);
+                    const int rcr = (0xCC * cr) >> 6, gcr = (-0x68 * cr) >> 6, gcb = (-0x32 * cb) >> 6, bcb = (0x102 * cb) >> 6;
+                    const uint8_t r = clamp8((lum + rcr + 1) >> 1);
+                    const uint8_t g = clamp8((lum + gcr + gcb + 1) >> 1);
+                    const uint8_t b = clamp8((lum + bcb + 1) >> 1);
                     uint8_t alpha = 0x80;
                     if (r < config.alphaThreshold0 && g < config.alphaThreshold0 && b < config.alphaThreshold0)
                         alpha = 0;
