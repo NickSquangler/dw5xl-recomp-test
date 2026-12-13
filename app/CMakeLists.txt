@@ -554,6 +554,13 @@ if(DW5XL_BUILD_TESTS)
     add_executable(dw5xl_gsrender "${DW5XL_GSREPLAY_DIR}/gsrender.cpp")
     target_link_libraries(dw5xl_gsrender PRIVATE ps2_runtime)
     target_include_directories(dw5xl_gsrender PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include")
+    # DW5XL-TEST: PCSX2 texture names of a recording's draws, checked against a pack's file list
+    if(TARGET parallel-gs)
+        add_executable(dw5xl_texnames "${DW5XL_GSREPLAY_DIR}/texnames.cpp")
+        target_link_libraries(dw5xl_texnames PRIVATE ps2_runtime parallel-gs)
+        target_include_directories(dw5xl_texnames PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs"
+                                   "${PS2RECOMP_DIR}/ps2xRuntime/include")
+    endif()
     add_executable(dw5xl_vif1_replay "${DW5XL_GSREPLAY_DIR}/vif1_replay.cpp")
     target_link_libraries(dw5xl_vif1_replay PRIVATE ps2_runtime)
     target_include_directories(dw5xl_vif1_replay PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${DW5XL_GSREPLAY_DIR}")

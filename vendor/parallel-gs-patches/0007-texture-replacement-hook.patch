@@ -1,5 +1,5 @@
 diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
-index f76c719..5b6604b 100644
+index f76c719..f2dc8f0 100644
 --- a/gs/gs_interface.cpp
 +++ b/gs/gs_interface.cpp
 @@ -1702,7 +1702,24 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
@@ -9,11 +9,11 @@ index f76c719..5b6604b 100644
 -		if (!image)
 +		// DW5XL: a replacement takes the place of the decoded texture (see set_texture_replacement).
 +		Vulkan::ImageHandle replacement;
++		// Whole textures and region-clamped parts of one (desc.rect); the application checks the rectangle.
 +		if (!image && texture_replacement && long_term_cache_texture && desc.samples == 1 && desc.rect.levels == 1 &&
-+		    !render_pass.is_potential_feedback && desc.rect.x == 0 && desc.rect.y == 0 &&
-+		    desc.rect.width == (1u << uint32_t(desc.tex0.desc.TW)) && desc.rect.height == (1u << uint32_t(desc.tex0.desc.TH)))
++		    !render_pass.is_potential_feedback)
 +		{
-+			replacement = texture_replacement(desc, ctx.tex0.bits, registers.texa.bits);
++			replacement = texture_replacement(desc, ctx.tex0.bits, registers.texa.bits, ctx.clamp.bits);
 +		}
 +		if (!image && replacement)
 +		{
@@ -59,7 +59,7 @@ index f76c719..5b6604b 100644
  		else if (uint32_t(desc.clamp.desc.WMT) == CLAMPBits::REGION_CLAMP)
  		{
 diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
-index cd8d2ad..860ae6d 100644
+index cd8d2ad..d3939fa 100644
 --- a/gs/gs_interface.hpp
 +++ b/gs/gs_interface.hpp
 @@ -14,6 +14,7 @@
@@ -70,23 +70,24 @@ index cd8d2ad..860ae6d 100644
  
  namespace ParallelGS
  {
-@@ -279,6 +280,15 @@ public:
+@@ -279,6 +280,16 @@ public:
  	// Optional interface if application wants to listen for these IRQ related events.
  	void set_signal_interface(SignalInterface *iface);
  
-+	// DW5XL: texture replacement. Asked once per new long-term cached texture that covers the whole texture with a
-+	// single level; the game's own TEX0 (desc.tex0 has CBP/CSA cleared) and TEXA are passed. Returning an image (RGBA8/BC,
++	// DW5XL: texture replacement. Asked once per new long-term cached single-level texture, whole or a region-clamped
++	// part (desc.rect: the texels decoded); the game's own TEX0 (desc.tex0 has CBP/CSA cleared), TEXA and CLAMP
++	// (desc.clamp may be narrowed) are passed. An image must then cover exactly desc.rect. Returning an image (RGBA8/BC,
 +	// VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, misc including kReplacementImageMisc) uses it instead of decoding GS memory:
 +	// it is sampled with the coordinates of the original texture, so a larger image only adds detail. Returning null
 +	// keeps the original. The application keeps its images alive; they are never recycled for decoded textures.
 +	static constexpr unsigned kReplacementImageMisc = 1u << 30; // marks them (a misc bit Granite does not use)
-+	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa)>;
++	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa, uint64_t clamp)>;
 +	void set_texture_replacement(TextureReplacementFn fn) { texture_replacement = std::move(fn); }
 +
  	// GIF payload format.
  	void gif_transfer(uint32_t path, const void *data, size_t size);
  
-@@ -321,6 +331,7 @@ public:
+@@ -321,6 +332,7 @@ public:
  	void read_transfer_fifo(void *data, uint32_t num_128b_words);
  
  private:
@@ -95,7 +96,7 @@ index cd8d2ad..860ae6d 100644
  	void flush(PageTrackerFlushFlags flags, FlushReason reason);
  	void sync_host_vram_page(uint32_t page_index, uint32_t block_mask);
 diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
-index c64e454..b911fd1 100644
+index c64e454..597ea76 100644
 --- a/gs/gs_renderer.cpp
 +++ b/gs/gs_renderer.cpp
 @@ -1307,7 +1307,10 @@ void GSRenderer::recycle_image_handle(Vulkan::ImageHandle image)

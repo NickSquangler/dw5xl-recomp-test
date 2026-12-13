@@ -4,6 +4,8 @@
 // A texture is named like PCSX2 names it (GSTextureCache::HashCacheKey / GSTextureReplacements):
 //   <TEX0 hash>-<bits>.png               textures without a palette
 //   <TEX0 hash>-<CLUT hash>-<bits>.png    palette textures
+//   ...-r<width>x<height>-<bits>.png      a region-clamped part of a texture (PCSX2 GSTextureCache::SourceRegion;
+//                                         older packs write the region's whole 64-bit value: -r<hex>-, also read)
 // where the TEX0 hash is XXH3-64 over the texture's GS memory (whole blocks for 32-bit and 8/4-bit indexed formats;
 // the expanded texels for 24/16-bit, 8H/4HL/4HH and textures smaller than a block), the CLUT hash is XXH3-64 over
 // the 16 or 256 palette colours expanded to 32 bits, and bits packs PSM, TW, TH and (16/24-bit only) TEXA. So a
@@ -16,7 +18,8 @@
 // Folders (PCSX2's layout): <textures>/<SERIAL>/replacements (searched recursively) and <textures>/<SERIAL>/dumps,
 // <textures> = PS2X_TEXTURES or "textures" next to the game files, SERIAL like "SLUS-21299". PS2X_TEXTURE_DUMP=1
 // writes every new texture (PNG). Replacements: PNG, and DDS (BC1/BC2/BC3/BC7 go to the GPU compressed; see
-// gs_texture_dds.h) of whole textures; with both for one name, the DDS is used. Region and mip-level names are not.
+// gs_texture_dds.h) of whole textures and of region-clamped parts (HUD and menu pieces of a shared sheet); with both
+// for one name, the DDS is used. Mip-level names are not used.
 #pragma once
 
 #include "runtime/gs/gs_types.h"
@@ -42,12 +45,31 @@ struct TextureName
 {
     uint64_t tex0Hash = 0;
     uint64_t clutHash = 0;   // 0 without a palette
-    uint32_t bits = 0;       // PSM:6 TW:4 TH:4 (unused:1) TA0:8 AEM:1 TA1:8
-    bool operator==(const TextureName &o) const { return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits; }
+    uint32_t bits = 0;       // PSM:6 TW:4 TH:4 TCC:1 TA0:8 AEM:1 TA1:8
+    uint32_t regionWidth = 0, regionHeight = 0;   // a region-clamped part: its size (0 on an axis without a region)
+    bool operator==(const TextureName &o) const
+    {
+        return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits && regionWidth == o.regionWidth &&
+               regionHeight == o.regionHeight;
+    }
 };
 struct TextureNameHash
 {
-    size_t operator()(const TextureName &n) const { return size_t(n.tex0Hash ^ (n.clutHash * 31u) ^ (uint64_t(n.bits) << 7)); }
+    size_t operator()(const TextureName &n) const
+    {
+        return size_t(n.tex0Hash ^ (n.clutHash * 31u) ^ (uint64_t(n.bits) << 7) ^ (uint64_t(n.regionWidth) << 40) ^
+                      (uint64_t(n.regionHeight) << 52));
+    }
+};
+
+// PCSX2's GSTextureCache::SourceRegion::Create: the part of a texture a CLAMP register limits reads to.
+struct TextureRegion
+{
+    bool hasX = false, hasY = false;
+    int minX = 0, maxX = 0, minY = 0, maxY = 0;   // maxX/maxY exclusive
+    static TextureRegion fromClamp(uint64_t tex0, uint64_t clamp);
+    // The texels a texture with this region reads: x, y, width, height (PCSX2 GetRect with its tw/th).
+    void rect(uint64_t tex0, uint32_t &x, uint32_t &y, uint32_t &w, uint32_t &h) const;
 };
 
 // The GS memory of the textures, as the game uploaded it.
@@ -94,11 +116,15 @@ public:
 
     GSMemoryShadow &memory() { return m_memory; }
 
-    // TEX0 / TEXA register bits of a texture about to be decoded -> its replacement image, or null.
-    Vulkan::ImageHandle lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa);
+    // TEX0 / TEXA / CLAMP register bits of a texture about to be decoded, and the texels the renderer decodes
+    // (x, y, width, height) -> its replacement image, or null. A replacement covers exactly those texels, so a
+    // region texture is used only when the renderer's rectangle is PCSX2's region (otherwise counted, kept original).
+    Vulkan::ImageHandle lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
+                               uint32_t y, uint32_t w, uint32_t h);
 
-    // Exposed for tests: the PCSX2 name of a texture in the shadowed memory (false: unsupported or unknown memory).
-    bool name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba = nullptr) const;
+    // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
+    // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
+    bool name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba = nullptr, uint64_t clamp = 0) const;
     static std::string fileName(const TextureName &n);
     static bool parseFileName(const std::string &file, TextureName &out);
 
@@ -115,7 +141,7 @@ private:
     std::unordered_map<TextureName, std::filesystem::path, TextureNameHash> m_files;
     std::unordered_map<TextureName, Vulkan::ImageHandle, TextureNameHash> m_loaded;
     std::unordered_set<TextureName, TextureNameHash> m_dumped, m_failed;
-    uint64_t m_lookups = 0, m_hits = 0;
+    uint64_t m_lookups = 0, m_hits = 0, m_rectMismatches = 0;
 };
 
 } // namespace ps2x::gs

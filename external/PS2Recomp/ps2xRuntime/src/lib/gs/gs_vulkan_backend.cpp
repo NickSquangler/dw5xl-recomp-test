@@ -71,8 +71,10 @@ struct GSVulkanBackend::Impl
         {
             // The game's own TEX0: the descriptor's copy has the palette address (CBP) and CSA cleared, and the
             // PCSX2 name hashes the palette found there.
-            gs.set_texture_replacement([this](const ParallelGS::TextureDescriptor &, uint64_t tex0, uint64_t texa) {
-                return textures->lookup(device, tex0, texa);
+            gs.set_texture_replacement([this](const ParallelGS::TextureDescriptor &desc, uint64_t tex0, uint64_t texa,
+                                              uint64_t clamp) {
+                return textures->lookup(device, tex0, texa, clamp, desc.rect.x, desc.rect.y, desc.rect.width,
+                                        desc.rect.height);
             });
         }
     }

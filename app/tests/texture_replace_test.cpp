@@ -1,12 +1,18 @@
 // DW5XL: the texture replacement module's GS memory copy and PCSX2-style names (no GPU, no game data).
 #include "gs_texture_replace.h"
 
+#define XXH_INLINE_ALL
+#include "third_party/xxhash.h"
+
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using ps2x::gs::GSTextureReplacer;
 using ps2x::gs::TextureName;
+using ps2x::gs::TextureRegion;
+using ps2x::gs::GSMemoryShadow;
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -27,6 +33,12 @@ static uint64_t tex0(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t tw, uint
            (uint64_t(cbp) << 37) | (uint64_t(cpsm) << 51);
 }
 
+static uint64_t clampBits(uint32_t wms, uint32_t wmt, uint32_t minu, uint32_t maxu, uint32_t minv, uint32_t maxv)
+{
+    return wms | (uint64_t(wmt) << 2) | (uint64_t(minu) << 4) | (uint64_t(maxu) << 14) | (uint64_t(minv) << 24) |
+           (uint64_t(maxv) << 34);
+}
+
 int main()
 {
     // names: PCSX2's file name forms, both ways
@@ -37,8 +49,34 @@ int main()
         TextureName p{0xffeeddccbbaa9988ull, 0x0102030405060708ull, 0x00002513u};
         CHECK(GSTextureReplacer::fileName(p) == "ffeeddccbbaa9988-102030405060708-00002513.png");
         CHECK(GSTextureReplacer::parseFileName(GSTextureReplacer::fileName(p), back) && back == p);
-        CHECK(!GSTextureReplacer::parseFileName("1234abcd-r64x64-00004d93.png", back));   // region names: not used
-        CHECK(!GSTextureReplacer::parseFileName("1234abcd-00004d93-mip1.png", back));
+        CHECK(!GSTextureReplacer::parseFileName("1234abcd-00004d93-mip1.png", back));   // mip levels: not used
+        // region names: PCSX2's current -r<w>x<h>- and the older -r<SourceRegion bits>- (only width/height count)
+        CHECK(GSTextureReplacer::parseFileName("1234abcd-r64x64-00004d93.png", back) && back.tex0Hash == 0x1234abcdull &&
+              back.clutHash == 0 && back.regionWidth == 64 && back.regionHeight == 64 && back.bits == 0x4d93u);
+        CHECK(GSTextureReplacer::parseFileName("1064590e18b8c785-5ef5da5c9df4eef2-r400000-00005dd4.dds", back) &&
+              back.clutHash == 0x5ef5da5c9df4eef2ull && back.regionWidth == 64 && back.regionHeight == 0 && back.bits == 0x5dd4u);
+        CHECK(GSTextureReplacer::parseFileName("102f131b9a3aba63-83a23cab3c0b61dd-r1cc01b800800000-00006a94.dds", back) &&
+              back.regionWidth == 128 && back.regionHeight == 0x1cc - 0x1b8);   // 0x01cc01b8'00800000
+        CHECK(GSTextureReplacer::fileName(back) == "102f131b9a3aba63-83a23cab3c0b61dd-r128x20-00006a94.png");
+        TextureName q;
+        CHECK(GSTextureReplacer::parseFileName(GSTextureReplacer::fileName(back), q) && q == back);
+        CHECK(!(q == p));
+        CHECK(!GSTextureReplacer::parseFileName("1234abcd-rzz-00004d93.png", back));
+        CHECK(!GSTextureReplacer::parseFileName("1234abcd-r0x0-00004d93.png", back));
+
+        // PCSX2 SourceRegion::Create
+        const uint64_t t9 = tex0(0x3900, 8, 0x14, 9, 9);
+        TextureRegion g = TextureRegion::fromClamp(t9, clampBits(2, 2, 24, 39, 128, 143));
+        CHECK(g.hasX && g.minX == 24 && g.maxX == 40 && g.hasY && g.minY == 128 && g.maxY == 144);
+        g = TextureRegion::fromClamp(t9, clampBits(2, 2, 0, 511, 0, 511));   // the whole texture: no region
+        CHECK(!g.hasX && !g.hasY);
+        g = TextureRegion::fromClamp(t9, clampBits(3, 0, 7, 8, 0, 0));       // region repeat: (u & 7) | 8
+        CHECK(g.hasX && g.minX == 8 && g.maxX == 16 && !g.hasY);
+        g = TextureRegion::fromClamp(t9, clampBits(0, 1, 5, 9, 5, 9));       // repeat / clamp: none
+        CHECK(!g.hasX && !g.hasY);
+        uint32_t x, y, w, h;
+        TextureRegion::fromClamp(t9, clampBits(2, 1, 24, 39, 0, 0)).rect(t9, x, y, w, h);
+        CHECK(x == 24 && y == 0 && w == 16 && h == 512);
     }
 
     // an 8-bit texture (32x32 at block 0x1000, width 1) with a 256-colour CT32 palette (at block 0x2000)
@@ -97,6 +135,54 @@ int main()
         CHECK(rgba[2] == 0x400000F8u);           // red, TA0
         CHECK(rgba[3] == 0x40F80000u);           // blue
         CHECK((n.bits >> 15) == (0x40u | (1u << 8) | (0x7Fu << 9)));
+    }
+
+    // region-clamped parts (PCSX2 HashTextureLevel): the 8-bit texture, texels 5..12 x 3..10
+    {
+        TextureName part, t8Name;
+        std::vector<uint32_t> partRgba;
+        CHECK(r->name(t8, 0, t8Name));
+        const uint64_t clamp = clampBits(2, 2, 5, 12, 3, 10);
+        CHECK(r->name(t8, 0, part, &partRgba, clamp));
+        CHECK(part.regionWidth == 8 && part.regionHeight == 8 && part.bits == t8Name.bits && part.clutHash == t8Name.clutHash);
+        // expanded indices, row by row, 8 bytes from x = 5 (block rectangle 0..15 x 0..15)
+        XXH3_state_t st;
+        XXH3_64bits_reset(&st);
+        for (int yy = 3; yy < 11; ++yy) XXH3_64bits_update(&st, &indices[size_t(yy) * 32u + 5u], 8u);
+        CHECK(part.tex0Hash == XXH3_64bits_digest(&st));
+        bool texels = partRgba.size() == 64;
+        for (int yy = 0; texels && yy < 8; ++yy)
+            for (int xx = 0; xx < 8; ++xx) texels &= partRgba[size_t(yy) * 8u + xx] == palette[indices[size_t(yy + 3) * 32u + xx + 5]];
+        CHECK(texels);
+        CHECK(GSTextureReplacer::fileName(part).find("-r8x8-") != std::string::npos);
+
+        // a clamp covering the whole texture names the whole texture
+        TextureName whole;
+        CHECK(r->name(t8, 0, whole, nullptr, clampBits(2, 2, 0, 31, 0, 31)) && whole == t8Name);
+
+        // rows 0..15 only (no X region, from row 0): whole GS blocks of the rows, as for a whole texture
+        CHECK(r->name(t8, 0, part, nullptr, clampBits(1, 2, 0, 0, 0, 15)));
+        XXH3_64bits_reset(&st);
+        for (uint32_t xx = 0; xx < 32; xx += 16)
+            XXH3_64bits_update(&st, r->memory().data() + GSMemoryShadow::blockAddress(0x13, 0x1000, 2, xx, 0), 256u);
+        CHECK(part.regionWidth == 0 && part.regionHeight == 16 && part.tex0Hash == XXH3_64bits_digest(&st));
+
+        // texels outside the region do not change its name; inside they do
+        TextureName base, after;
+        CHECK(r->name(t8, 0, base, nullptr, clamp));
+        const auto withChange = [&](size_t at) {
+            std::vector<uint8_t> changed = indices;
+            changed[at] ^= 0xFF;
+            r->memory().beginTransfer(upload(0x1000, 2, 0x13, 0, 0, 32, 32));
+            r->memory().upload(changed.data(), uint32_t(changed.size()));
+            const bool named = r->name(t8, 0, after, nullptr, clamp);
+            r->memory().beginTransfer(upload(0x1000, 2, 0x13, 0, 0, 32, 32));
+            r->memory().upload(indices.data(), uint32_t(indices.size()));
+            return named;
+        };
+        CHECK(withChange(0) && after == base);                     // (0, 0): outside
+        CHECK(withChange(4u * 32u + 6u) && !(after == base));      // (6, 4): inside
+        CHECK(r->name(t8, 0, after, nullptr, clamp) && after == base);
     }
 
     // memory the GS draws into is unknown until the game uploads there again

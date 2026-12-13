@@ -36,7 +36,8 @@ Put the pack's files in `textures/<SERIAL>/replacements/` next to the game files
 - `PS2X_TEXTURE_DUMP=1` writes every texture the game uses to `textures/<SERIAL>/dumps/`, named the way the replacements are looked up: edit a dump (any size, for example 4x) and put it in `replacements/` with the same name.
 - Supported now: whole-texture replacements as **PNG** or **DDS**. DDS files in BC1/DXT1, BC2/DXT3, BC3/DXT5 and BC7 go to the GPU still compressed, as in PCSX2, so large packs stay small in video memory; uncompressed 32-bit DDS files work too. If a texture has both a PNG and a DDS, the DDS is used. The log names any DDS file it can't use and why.
 - Only the full-size image of a replacement is used: mipmaps stored in DDS files are skipped (the game samples its textures at full size). Higher render scales keep large replacements from shimmering.
-- Not yet: PCSX2's region (`-r...`) and mip-level (`-mip...`) file names, and textures the game draws itself (render targets).
+- Region files (`-r...`, both PCSX2's current `-r<width>x<height>-` and the older `-r<hex>-` names) replace the HUD and menu pieces the game cuts from shared texture sheets. A piece is used when the renderer reads exactly the rectangle PCSX2 named; other cases keep the original and are counted in the log (`[gs:textures] region not matched`).
+- Not yet: mip-level (`-mip...`) file names, and textures the game draws itself (render targets).
 - Replacements are sampled with the original texture's coordinates, so a larger image only adds detail; the game's own filtering, wrapping and clamping still apply.
 - Do not commit or redistribute texture packs or dumps: they are made from the game's art.
 

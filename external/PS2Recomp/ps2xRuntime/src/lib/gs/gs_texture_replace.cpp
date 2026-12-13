@@ -301,6 +301,48 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
     return r;
 }
 
+TextureRegion TextureRegion::fromClamp(uint64_t tex0, uint64_t clamp)
+{
+    // PCSX2 GSTextureCache::SourceRegion::Create, case for case (REGION_CLAMP = 2, REGION_REPEAT = 3).
+    const uint32_t twl = uint32_t((tex0 >> 26) & 0xFu), thl = uint32_t((tex0 >> 30) & 0xFu);
+    const uint32_t wms = uint32_t(clamp & 3u), wmt = uint32_t((clamp >> 2) & 3u);
+    const uint32_t minu = uint32_t((clamp >> 4) & 0x3FFu), maxu = uint32_t((clamp >> 14) & 0x3FFu);
+    const uint32_t minv = uint32_t((clamp >> 24) & 0x3FFu), maxv = uint32_t((clamp >> 34) & 0x3FFu);
+    TextureRegion r;
+    const auto setX = [&](uint32_t lo, uint32_t hi) { r.hasX = true; r.minX = int(lo); r.maxX = int(hi); };
+    const auto setY = [&](uint32_t lo, uint32_t hi) { r.hasY = true; r.minY = int(lo); r.maxY = int(hi); };
+    if (wms == 2u && maxu >= minu)
+    {
+        const uint32_t rw = maxu - minu + 1u;
+        if (rw < (1u << twl) || maxu >= (1u << twl)) setX(minu, maxu + 1u);
+    }
+    else if (wms == 3u && minu != 0u)
+    {
+        const uint32_t rw = ((minu | maxu) - maxu) + 1u;
+        if (rw < (1u << twl) || (maxu != 0u && rw <= (1u << twl))) setX(maxu, (minu | maxu) + 1u);
+    }
+    if (wmt == 2u && maxv >= minv)
+    {
+        const uint32_t rh = maxv - minv + 1u;
+        if (rh < (1u << thl) || maxv >= (1u << thl)) setY(minv, maxv + 1u);
+    }
+    else if (wmt == 3u && minv != 0u)
+    {
+        const uint32_t rh = ((minv | maxv) - maxv) + 1u;
+        if (rh < (1u << thl) || (maxv != 0u && rh <= (1u << thl))) setY(maxv, (minv | maxv) + 1u);
+    }
+    return r;
+}
+
+void TextureRegion::rect(uint64_t tex0, uint32_t &x, uint32_t &y, uint32_t &w, uint32_t &h) const
+{
+    const uint32_t twl = uint32_t((tex0 >> 26) & 0xFu), thl = uint32_t((tex0 >> 30) & 0xFu);
+    x = hasX ? uint32_t(minX) : 0u;
+    y = hasY ? uint32_t(minY) : 0u;
+    w = hasX ? uint32_t(maxX - minX) : (1u << twl);
+    h = hasY ? uint32_t(maxY - minY) : (1u << thl);
+}
+
 GSTextureReplacer::GSTextureReplacer(std::filesystem::path replacements, std::filesystem::path dumps, bool dump)
     : m_replacements(std::move(replacements)), m_dumps(std::move(dumps)), m_dump(dump)
 {
@@ -333,14 +375,20 @@ void GSTextureReplacer::scan()
             ++skipped;
     }
     if (skipped)
-        std::fprintf(stderr, "[gs:textures] %zu files not used (whole-texture PNG and DDS replacements are used: no "
-                             "region or mip-level files yet)\n", skipped);
+        std::fprintf(stderr, "[gs:textures] %zu files not used (PNG and DDS replacements of whole textures and regions "
+                             "are used: no mip-level files yet)\n", skipped);
 }
 
 std::string GSTextureReplacer::fileName(const TextureName &n)
 {
-    char buf[96];
-    if (n.clutHash)
+    char buf[128];
+    const bool region = n.regionWidth || n.regionHeight;   // PCSX2's current region form: -r<width>x<height>-
+    if (n.clutHash && region)
+        std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%" PRIx64 "-r%ux%u-%08x.png", n.tex0Hash, n.clutHash, n.regionWidth,
+                      n.regionHeight, n.bits);
+    else if (region)
+        std::snprintf(buf, sizeof(buf), "%" PRIx64 "-r%ux%u-%08x.png", n.tex0Hash, n.regionWidth, n.regionHeight, n.bits);
+    else if (n.clutHash)
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%" PRIx64 "-%08x.png", n.tex0Hash, n.clutHash, n.bits);
     else
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%08x.png", n.tex0Hash, n.bits);
@@ -349,13 +397,47 @@ std::string GSTextureReplacer::fileName(const TextureName &n)
 
 bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
 {
-    // PCSX2's TEXTURE_FILENAME_FORMAT_STRING / _CLUT_FORMAT_STRING; region ("-r") and mip ("-mip") names are not used.
+    // PCSX2's TEXTURE_FILENAME_(CLUT_)FORMAT_STRING and the region forms (GSTextureReplacements.cpp): the current
+    // -r<width>x<height>- and the older -r<hex>- (a SourceRegion's 64 bits: only its width and height are the name).
+    // Mip-level names ("-mip") are not used.
     const std::string name = lower(file.substr(0, file.find('.')));
-    if (name.find("-r") != std::string::npos || name.find("-mip") != std::string::npos) return false;
+    if (name.find("-mip") != std::string::npos) return false;
     std::vector<std::string> parts;
     size_t start = 0;
     for (size_t pos; (pos = name.find('-', start)) != std::string::npos; start = pos + 1) parts.push_back(name.substr(start, pos - start));
     parts.push_back(name.substr(start));
+    uint32_t regionWidth = 0, regionHeight = 0;
+    bool region = false;
+    if (parts.size() >= 3 && parts[parts.size() - 2].size() >= 2 && parts[parts.size() - 2][0] == 'r')
+    {
+        const std::string r = parts[parts.size() - 2].substr(1);
+        const size_t x = r.find('x');
+        const auto digits = [](const std::string &t, bool hexDigits) {
+            if (t.empty() || t.size() > 16) return false;
+            for (char c : t)
+                if (hexDigits ? !std::isxdigit(static_cast<unsigned char>(c)) : !std::isdigit(static_cast<unsigned char>(c)))
+                    return false;
+            return true;
+        };
+        if (x != std::string::npos)
+        {
+            const std::string w = r.substr(0, x), h = r.substr(x + 1);
+            if (!digits(w, false) || !digits(h, false)) return false;
+            regionWidth = uint32_t(std::strtoul(w.c_str(), nullptr, 10));
+            regionHeight = uint32_t(std::strtoul(h.c_str(), nullptr, 10));
+        }
+        else
+        {
+            if (!digits(r, true)) return false;
+            const uint64_t bits = std::strtoull(r.c_str(), nullptr, 16);
+            // SourceRegion: MinX:16 MaxX:16 MinY:16 MaxY:16, signed; GetWidth/GetHeight, then the u16 of HashCacheKey
+            const auto s16 = [](uint64_t v) { return int(int16_t(uint16_t(v & 0xFFFFu))); };
+            regionWidth = uint32_t(uint16_t(s16(bits >> 16) - s16(bits)));
+            regionHeight = uint32_t(uint16_t(s16(bits >> 48) - s16(bits >> 32)));
+        }
+        region = true;
+        parts.erase(parts.end() - 2);
+    }
     const auto hex = [](const std::string &s, uint64_t &v, size_t maxDigits) {
         if (s.empty() || s.size() > maxDigits) return false;
         for (char c : s) if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
@@ -363,20 +445,17 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
         return true;
     };
     uint64_t a = 0, b = 0, bits = 0;
+    bool ok = false;
     if (parts.size() == 2 && hex(parts[0], a, 16) && parts[1].size() == 8 && hex(parts[1], bits, 8))
-    {
-        out = {a, 0, uint32_t(bits)};
-        return true;
-    }
-    if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
-    {
-        out = {a, b, uint32_t(bits)};
-        return true;
-    }
-    return false;
+        ok = true;
+    else if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
+        ok = true;
+    if (!ok || (region && !regionWidth && !regionHeight)) return false;
+    out = {a, b, uint32_t(bits), regionWidth, regionHeight};
+    return true;
 }
 
-bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba) const
+bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba, uint64_t clamp) const
 {
     const uint32_t tbp = uint32_t(tex0 & 0x3FFFu), tbw = uint32_t((tex0 >> 14) & 0x3Fu), psm = uint32_t((tex0 >> 20) & 0x3Fu);
     const uint32_t twl = uint32_t((tex0 >> 26) & 0xFu), thl = uint32_t((tex0 >> 30) & 0xFu);
@@ -385,9 +464,13 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
     const uint32_t ta0 = uint32_t(texa & 0xFFu), ta1 = uint32_t((texa >> 32) & 0xFFu);
     const bool aem = ((texa >> 15) & 1u) != 0;
     const Format f = format(psm);
+    const TextureRegion region = TextureRegion::fromClamp(tex0, clamp);
     if (!f.supported || twl > 10 || thl > 10) return false;
-    const uint32_t tw = 1u << twl, th = 1u << thl;
-    if (!m_memory.known(psm, tbp, tbw, tw, th)) return false;
+    // The texels named (PCSX2 HashTextureLevel: tw/th from the region where it has one, rect = GetRect(tw, th)).
+    uint32_t rx, ry, tw, th;
+    region.rect(tex0, rx, ry, tw, th);
+    if (!tw || !th || rx + tw > 2048u || ry + th > 2048u) return false;
+    if (!m_memory.known(psm, tbp, tbw, rx + tw, ry + th)) return false;
 
     // the palette, 32-bit, in index order (PCSX2 GSClut::Read32 -> m_buff32)
     std::vector<uint32_t> pal;
@@ -418,38 +501,50 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
 
     XXH3_state_t st;
     XXH3_64bits_reset(&st);
-    const bool raw = f.fullMask && tw >= f.bsx && th >= f.bsy;
-    if (raw)
+    const auto texel = [&](uint32_t v) {
+        return psm == CT32 ? v : psm == CT24 ? expand24(v, ta0, aem) : expand16(v, ta0, aem, ta1);
+    };
+    // the block rectangle around the texels (GSVector4i::ralign<Align_Outside>(psm.bs))
+    const uint32_t bl = rx / f.bsx * f.bsx, bt = ry / f.bsy * f.bsy;
+    const uint32_t br = (rx + tw + f.bsx - 1u) / f.bsx * f.bsx, bb = (ry + th + f.bsy - 1u) / f.bsy * f.bsy;
+    const bool expand = tw < f.bsx || th < f.bsy || !f.fullMask || (region.hasX && region.maxX > 0) ||
+                        (region.hasY && region.minY > 0);
+    if (!expand)
     {
-        // whole GS blocks in block order (PCSX2: blocks of the texture rectangle, rows of blocks)
-        for (uint32_t y = 0; y < th; y += f.bsy)
-            for (uint32_t x = 0; x < tw; x += f.bsx)
+        // whole GS blocks in block order (PCSX2: the blocks of the block rectangle, rows of blocks)
+        for (uint32_t y = bt; y < bb; y += f.bsy)
+            for (uint32_t x = bl; x < br; x += f.bsx)
                 XXH3_64bits_update(&st, m_memory.data() + GSMemoryShadow::blockAddress(psm, tbp, tbw, x, y), 256u);
     }
     else
     {
-        // expanded texels, row by row: indices as bytes, other formats as RGBA8 with TEXA
-        std::vector<uint8_t> row(size_t(tw) * (f.pal ? 1u : 4u));
-        for (uint32_t y = 0; y < th; ++y)
+        // Expanded texels of the block rectangle's rows (indices as bytes, other formats RGBA8 with TEXA); each row
+        // hashed from (rx - bl) BYTES in, for tw texels: PCSX2 offsets the row pointer by that many bytes whatever
+        // the texel size, and that is what its names were made with.
+        const uint32_t bpt = f.pal ? 1u : 4u;
+        std::vector<uint8_t> row(size_t(br - bl) * bpt);
+        for (uint32_t y = ry; y < ry + th; ++y)
         {
-            for (uint32_t x = 0; x < tw; ++x)
+            for (uint32_t x = bl; x < br; ++x)
             {
                 const uint32_t v = m_memory.read(psm, tbp, tbw, x, y);
                 if (f.pal)
-                    row[x] = uint8_t(v);
+                    row[x - bl] = uint8_t(v);
                 else
                 {
-                    const uint32_t c = psm == CT32 ? v : psm == CT24 ? expand24(v, ta0, aem) : expand16(v, ta0, aem, ta1);
-                    std::memcpy(&row[size_t(x) * 4u], &c, 4);
+                    const uint32_t c = texel(v);
+                    std::memcpy(&row[size_t(x - bl) * 4u], &c, 4);
                 }
             }
-            XXH3_64bits_update(&st, row.data(), row.size());
+            XXH3_64bits_update(&st, row.data() + (rx - bl), size_t(tw) * bpt);
         }
     }
     out.tex0Hash = XXH3_64bits_digest(&st);
     out.clutHash = f.pal ? XXH3_64bits(pal.data(), pal.size() * 4u) : 0u;
-    out.bits = psm | (twl << 6) | (thl << 10) | (tcc << 14);   // PCSX2 TextureName: TEX0 PSM, TW, TH, TCC
+    out.bits = psm | (twl << 6) | (thl << 10) | (tcc << 14);   // TEX0 PSM, TW, TH, TCC (the packs' PCSX2 version)
     if (f.expandsWithTexa) out.bits |= (ta0 << 15) | (uint32_t(aem) << 23) | (ta1 << 24);
+    out.regionWidth = region.hasX ? uint32_t(uint16_t(region.maxX - region.minX)) : 0u;   // HashCacheKey: u16 of GetWidth
+    out.regionHeight = region.hasY ? uint32_t(uint16_t(region.maxY - region.minY)) : 0u;
 
     if (rgba)
     {
@@ -457,9 +552,8 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
         for (uint32_t y = 0; y < th; ++y)
             for (uint32_t x = 0; x < tw; ++x)
             {
-                const uint32_t v = m_memory.read(psm, tbp, tbw, x, y);
-                (*rgba)[size_t(y) * tw + x] = f.pal ? pal[v & (f.pal - 1u)]
-                                            : psm == CT32 ? v : psm == CT24 ? expand24(v, ta0, aem) : expand16(v, ta0, aem, ta1);
+                const uint32_t v = m_memory.read(psm, tbp, tbw, rx + x, ry + y);
+                (*rgba)[size_t(y) * tw + x] = f.pal ? pal[v & (f.pal - 1u)] : texel(v);
             }
     }
     return true;
@@ -514,17 +608,29 @@ Vulkan::ImageHandle GSTextureReplacer::load(Vulkan::Device &device, const std::f
     return device.create_image(info, &initial);
 }
 
-Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa)
+Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp,
+                                              uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     ++m_lookups;
+    // A replacement covers exactly the texels the renderer decodes: they must be PCSX2's.
+    const TextureRegion region = TextureRegion::fromClamp(tex0, clamp);
+    uint32_t rx, ry, tw, th;
+    region.rect(tex0, rx, ry, tw, th);
+    if (rx != x || ry != y || tw != w || th != h)
+    {
+        if (++m_rectMismatches <= 8u)
+            std::fprintf(stderr, "[gs:textures] region not matched: renderer %u,%u %ux%u, PCSX2 %u,%u %ux%u (TEX0 %016" PRIx64
+                                 " CLAMP %011" PRIx64 ")%s\n", x, y, w, h, rx, ry, tw, th, tex0, clamp,
+                         m_rectMismatches == 8u ? "; no more of these are logged" : "");
+        return {};
+    }
     TextureName n;
-    if (!name(tex0, texa, n)) return {};
+    if (!name(tex0, texa, n, nullptr, clamp)) return {};
     if (m_dump && m_dumped.insert(n).second)
     {
         std::vector<uint32_t> rgba;
-        if (name(tex0, texa, n, &rgba))
+        if (name(tex0, texa, n, &rgba, clamp))
         {
-            const uint32_t tw = 1u << ((tex0 >> 26) & 0xFu), th = 1u << ((tex0 >> 30) & 0xFu);
             const auto path = m_dumps / fileName(n);
             std::error_code ec;
             if (!std::filesystem::exists(path, ec) && !savePngRgba8(path.string(), rgba.data(), int(tw), int(th)))
