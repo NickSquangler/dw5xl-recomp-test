@@ -224,9 +224,11 @@ namespace ipu
 
         void idct8x8(const int32_t in[64], uint8_t out[64])
         {
+            // libmpeg2's IDCT takes its coefficients reordered: in each row and column index the lowest bit moves to
+            // the top (0,2,4,6,1,3,5,7), as PCSX2's scan tables store them (make_scan_pack).
             int16_t block[64];
             for (int i = 0; i < 64; ++i)
-                block[i] = static_cast<int16_t>(in[i]);
+                block[((i & 0x36) >> 1) | ((i & 0x09) << 2)] = static_cast<int16_t>(in[i]);
             for (int i = 0; i < 8; ++i)
             {
                 int16_t *const r = block + 8 * i;
@@ -321,6 +323,8 @@ namespace ipu
             return {};
         }
     }
+
+    void idctForTest(const int32_t coefficients[64], uint8_t pixels[64]) { idct8x8(coefficients, pixels); }
 
     std::string selfTest()
     {

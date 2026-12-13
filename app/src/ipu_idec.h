@@ -36,6 +36,9 @@ namespace ipu
     IdecResult decodeIdec(const uint8_t *data, size_t size, size_t bitOffset, const IdecConfig &config,
                           uint32_t maxMacroblocks, uint8_t *rgba);
 
+    // The IDCT the decoder uses (natural-order coefficients in, 8x8 pixels clamped to 0..255 out), for tests.
+    void idctForTest(const int32_t coefficients[64], uint8_t pixels[64]);
+
     // Validates the VLC tables (prefix-free, complete). Returns an empty string when consistent.
     std::string selfTest();
 }
