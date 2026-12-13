@@ -21,10 +21,11 @@ These notices also remain at their original locations inside the runtime and in 
 ## Other vendored code
 
 - [xxHash](https://github.com/Cyan4973/xxHash) v0.8.2, by Yann Collet: BSD 2-Clause; the license text is at the top of `external/PS2Recomp/ps2xRuntime/src/lib/gs/third_party/xxhash.h`. Used to name textures the way PCSX2 does.
+- [NVIDIA Image Scaling](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) v1.0.3, by NVIDIA CORPORATION & AFFILIATES: MIT; the license text is at `external/PS2Recomp/ps2xRuntime/src/lib/third_party/nis/LICENSE.txt`. `nis_present.h` ports its scaler (NIS_Scaler.h) and filter tables (NIS_Config.h) to a fragment shader for PC SETTINGS' UPSCALER; `tools/debug/nis_check.py` compares it with NVIDIA's shader.
 
 ## Compatibility notes
 
-- Texture names follow [PCSX2](https://github.com/PCSX2/pcsx2)'s texture replacement naming (GPL-3.0) so PCSX2 texture packs can be used. The hashing in `gs_texture_replace.cpp` is written for this runtime from PCSX2's description of what it hashes; no PCSX2 source is copied.
+- Texture names follow [PCSX2](https://github.com/PCSX2/pcsx2)'s texture replacement naming (GPL-3.0) so PCSX2 texture packs can be used. The hashing in `gs_texture_replace.cpp` is written for this runtime; for region-clamped textures it follows PCSX2's `SourceRegion::Create` and `HashTextureLevel` (GPL-3.0, the same license) case for case, reimplemented over this runtime's memory shadow.
 
 ## Build dependencies
 

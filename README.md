@@ -100,7 +100,7 @@ Gamepads work too. Holding the gamepad's **Back** (Select) button for ¾ of a se
 ### PC SETTINGS
 
 **PC SETTINGS** is in the game's Options menu (where the PS2's SCREEN ADJUST was), in the game's own style. It is also in the in-play menu (below).
-Its pages: **GRAPHICS** (render scale, anti-aliasing, sharpen, field of view), **DISPLAY** (window or fullscreen, aspect ratio, vsync, FPS counter) and **GAMEPLAY** (C1 speed and run speed for your character; see [Player speed](#player-speed)).
+Its pages: **GRAPHICS** (render scale, anti-aliasing, upscaler, field of view), **DISPLAY** (window or fullscreen, aspect ratio, vsync, FPS counter) and **GAMEPLAY** (C1 speed and run speed for your character; see [Player speed](#player-speed)).
 
 ### In-play menu
 
@@ -113,9 +113,9 @@ Its pages: **GRAPHICS** (render scale, anti-aliasing, sharpen, field of view), *
 | Setting | Values |
 | --- | --- |
 | **GRAPHICS** | |
-| RENDER SCALE | 1×, 2×, 4×: how much detail the game draws |
+| RENDER SCALE | 1×, 2× (default), 4×: how much detail the game draws. 4× costs about four times the GPU work of 2× |
 | ANTI-ALIASING | Off, 2×, 4×, 8×, 16× |
-| SHARPEN | On / Off (above 1×): crisper edges, with some grain |
+| UPSCALER | On (default) / Off: NVIDIA Image Scaling (NIS) when the picture is enlarged to your screen, sharper than a plain stretch. Off: a plain smooth stretch |
 | FIELD OF VIEW | 80–130 %. How far you see in battle. |
 | DEFAULT | Restores this page's settings |
 | **DISPLAY** | |

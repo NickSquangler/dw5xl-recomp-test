@@ -311,6 +311,7 @@ void install(PS2Runtime &runtime)
     g_runtime = &runtime;
     std::string text;
     if (ps2x::settings::loadText("sharpen", text)) runtime.setPresentSharpen(text == "on");
+    if (ps2x::settings::loadText("upscaler", text)) runtime.setPresentUpscaler(text != "off");   // NIS unless turned off
     runtime.setPictureShape(kShapes[g_aspect.load()]);
 }
 } // namespace

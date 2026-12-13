@@ -546,6 +546,9 @@ public:
     // DW5XL issue 047: sharpen the picture as the window draws it, above 1x.
     void setPresentSharpen(bool on);
     bool presentSharpen() const;
+    // DW5XL: NVIDIA Image Scaling as the window enlarges the picture (PC SETTINGS' UPSCALER, on by default).
+    void setPresentUpscaler(bool on);
+    bool presentUpscaler() const;
     void pictureRect(float &x, float &y, float &w, float &h) const { x = m_pictureRect[0]; y = m_pictureRect[1]; w = m_pictureRect[2]; h = m_pictureRect[3]; }
     inline GS &gs() { return m_gs; }
     inline const GS &gs() const { return m_gs; }

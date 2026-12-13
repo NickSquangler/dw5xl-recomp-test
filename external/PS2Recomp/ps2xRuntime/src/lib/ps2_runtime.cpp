@@ -46,6 +46,7 @@
 #include <cmath>
 #include "runtime/hotkeys.h"
 #include "capture_key.h"
+#include "nis_present.h"
 #include "runtime/ps2_present_feedback.h"
 
 namespace ps2_stubs
@@ -440,6 +441,8 @@ namespace
 static std::atomic<float> s_pictureShape{0.0f};
 // DW5XL issue 047: PC SETTINGS' SHARPEN, contrast-adaptive sharpening of the picture as the window draws it (above 1x).
 static std::atomic<bool> s_presentSharpen{false};
+// DW5XL: PC SETTINGS' UPSCALER: NVIDIA Image Scaling (nis_present.h) when the picture is enlarged to the window.
+static std::atomic<bool> s_presentUpscaler{true};
 static const char *const kPresentSharpenShader = R"(#version 330
 in vec2 fragTexCoord; in vec4 fragColor; out vec4 finalColor; uniform sampler2D texture0; uniform vec2 texel;
 void main() {
@@ -821,16 +824,6 @@ namespace ps2x_dev
                     mask |= ev.mask;
             g_padPressedMask.store(mask, std::memory_order_relaxed);
 
-            // DW5XL-DEBUG: PS2X_DUMP_FROM=key: the dump window opens at F11 (capture_key.h) for PS2X_CAPTURE_TICKS fields
-            // unless PS2X_DUMP_TO says otherwise.
-            static const bool s_dumpKey = ps2x::capture_key::requested("PS2X_DUMP_FROM");
-            if (s_dumpKey)
-            {
-                const uint64_t start = ps2x::capture_key::startTick().load(std::memory_order_acquire);
-                dumpFrom = start;
-                if (start != UINT64_MAX && !std::getenv("PS2X_DUMP_TO"))
-                    dumpTo = start + ps2x::capture_key::length() - 1u;
-            }
             if (dumpEvery != 0u && tick >= dumpFrom && tick <= dumpTo)
             {
                 const uint64_t bucket = tick / dumpEvery;
@@ -935,7 +928,7 @@ static uint32_t loadIniValue(const char *wantedKey, std::initializer_list<uint32
     }
 }
 
-static uint32_t loadResolutionScaleFromIni() { return loadIniValue("resolution_scale", {1u, 2u, 4u}, 1u); }
+static uint32_t loadResolutionScaleFromIni() { return loadIniValue("resolution_scale", {1u, 2u, 4u}, 2u); }   // 2x by default (with the UPSCALER)
 static uint32_t loadAASamplesFromIni() { return loadIniValue("aa_samples", {1u, 2u, 4u, 8u, 16u}, 0u); }
 
 static void saveIniText(const std::string &wantedKey, const std::string &value)
@@ -1393,6 +1386,42 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     outDisplayWidth = s_lastDisplayWidth;
     outDisplayHeight = s_lastDisplayHeight;
     s_hasUploadedFrame = true;
+    // DW5XL-DEBUG: PS2X_DUMP_FROM=key: F11 keeps the next PS2X_CAPTURE_TICKS pictures the window receives (consecutive,
+    // in memory) and then writes them as capture_NN.png at their stored size, so a test sees picture-to-picture changes
+    // (the frame dumps of the dev harness poll about 10 times a second and miss most pictures).
+    {
+        static const bool s_dumpKey = ps2x::capture_key::requested("PS2X_DUMP_FROM");
+        static std::vector<std::vector<uint8_t>> s_captured;
+        static bool s_written = false;
+        if (s_dumpKey && !s_written && ps2x::capture_key::startTick().load(std::memory_order_acquire) != UINT64_MAX)
+        {
+            const size_t rowBytes = ps2x_dev::s_lastFrame.size() / std::max<size_t>(1u, ps2x_dev::s_lastFrameRows);
+            std::vector<uint8_t> px(static_cast<size_t>(copyWidth) * copyHeight * 4u);
+            for (uint32_t y = 0; y < copyHeight; ++y)
+                std::memcpy(px.data() + static_cast<size_t>(y) * copyWidth * 4u,
+                            ps2x_dev::s_lastFrame.data() + static_cast<size_t>(y) * rowBytes, static_cast<size_t>(copyWidth) * 4u);
+            for (size_t i = 3; i < px.size(); i += 4) px[i] = 0xFF;
+            s_captured.push_back(std::move(px));
+            if (s_captured.size() >= ps2x::capture_key::length())
+            {
+                for (size_t n = 0; n < s_captured.size(); ++n)
+                {
+                    Image img{};
+                    img.data = s_captured[n].data();
+                    img.width = static_cast<int>(copyWidth);
+                    img.height = static_cast<int>(copyHeight);
+                    img.mipmaps = 1;
+                    img.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                    char name[48];
+                    std::snprintf(name, sizeof(name), "/capture_%02zu.png", n);
+                    const std::string path = ps2x_dev::dumpDir() + name;
+                    std::fprintf(stderr, "[capture] picture %zu -> %s %s\n", n, path.c_str(), ExportImage(img, path.c_str()) ? "ok" : "FAILED");
+                }
+                s_captured.clear();
+                s_written = true;
+            }
+        }
+    }
     // DW5XL-DEBUG: PS2X_DRAW_TRACE=1 logs every upload whose image or display size differs from the previous one.
     static const bool s_drawTrace = [] { const char *e = std::getenv("PS2X_DRAW_TRACE"); return e && *e && *e != '0'; }();
     static uint32_t s_tw = 0, s_th = 0, s_tdw = 0, s_tdh = 0;
@@ -3183,6 +3212,8 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
 
 void PS2Runtime::setPresentSharpen(bool on) { s_presentSharpen.store(on, std::memory_order_relaxed); }
 bool PS2Runtime::presentSharpen() const { return s_presentSharpen.load(std::memory_order_relaxed); }
+void PS2Runtime::setPresentUpscaler(bool on) { s_presentUpscaler.store(on, std::memory_order_relaxed); }
+bool PS2Runtime::presentUpscaler() const { return s_presentUpscaler.load(std::memory_order_relaxed); }
 
 void PS2Runtime::setPictureShape(float widthOverHeight)
 {
@@ -3987,10 +4018,39 @@ void PS2Runtime::run()
             }
         }
         // DW5XL issue 047: above 1x the picture is scaled smoothly; nearest would repeat whole rows. 1x stays as it was.
-        SetTextureFilter(frameTex, m_gs.getResolutionScale() > 1u ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
-        const bool sharpen = s_presentSharpen.load(std::memory_order_relaxed) && m_gs.getResolutionScale() > 1u;
+        // UPSCALER (NIS) needs the smooth filter for its colour taps, at every scale.
+        const bool enlarged = dstWidth > srcWidth + 0.5f && dstHeight > srcHeight + 0.5f;
+        const bool nis = s_presentUpscaler.load(std::memory_order_relaxed) && enlarged;
+        SetTextureFilter(frameTex, (nis || m_gs.getResolutionScale() > 1u) ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+        const bool sharpen = !nis && s_presentSharpen.load(std::memory_order_relaxed) && m_gs.getResolutionScale() > 1u;
         static Shader s_sharpenShader{};
-        if (sharpen)
+        static Shader s_nisShader{};
+        if (nis)
+        {
+            if (!s_nisShader.id)
+            {
+                s_nisShader = LoadShaderFromMemory(nullptr, ps2x::nis::kNisPresentShader);
+                const ps2x::nis::Constants c = ps2x::nis::constants(0.5f);
+                const std::pair<const char *, float> values[] = {
+                    {"kDetectRatio", c.detectRatio}, {"kDetectThres", c.detectThres}, {"kMinContrastRatio", c.minContrastRatio},
+                    {"kRatioNorm", c.ratioNorm}, {"kContrastBoost", c.contrastBoost}, {"kEps", c.eps},
+                    {"kSharpStartY", c.sharpStartY}, {"kSharpScaleY", c.sharpScaleY}, {"kSharpStrengthScale", c.sharpStrengthScale},
+                    {"kSharpStrengthMin", c.sharpStrengthMin}, {"kSharpLimitScale", c.sharpLimitScale}, {"kSharpLimitMin", c.sharpLimitMin}};
+                for (const auto &[name, value] : values)
+                    SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, name), &value, SHADER_UNIFORM_FLOAT);
+                std::fprintf(stderr, "[present] upscaler: NVIDIA Image Scaling (shader %s)\n", s_nisShader.id ? "ready" : "FAILED");
+            }
+            // The window's pixel (gl_FragCoord, origin bottom left) -> the picture's texel position.
+            const float sx = srcWidth / dstWidth, sy = srcHeight / dstHeight;
+            const float fragToSrc[4] = {sx, -dstRect.x * sx, -sy, (screenHeight - dstRect.y) * sy};
+            const float srcSize[2] = {srcWidth, srcHeight};
+            const float texSize[2] = {static_cast<float>(frameTex.width), static_cast<float>(frameTex.height)};
+            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "fragToSrc"), fragToSrc, SHADER_UNIFORM_VEC4);
+            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "srcSize"), srcSize, SHADER_UNIFORM_VEC2);
+            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "texSize"), texSize, SHADER_UNIFORM_VEC2);
+            BeginShaderMode(s_nisShader);
+        }
+        else if (sharpen)
         {
             if (!s_sharpenShader.id) s_sharpenShader = LoadShaderFromMemory(nullptr, kPresentSharpenShader);
             const float texel[2] = {1.0f / static_cast<float>(frameTex.width), 1.0f / static_cast<float>(frameTex.height)};
@@ -3998,7 +4058,7 @@ void PS2Runtime::run()
             BeginShaderMode(s_sharpenShader);
         }
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
-        if (sharpen) EndShaderMode();
+        if (nis || sharpen) EndShaderMode();
         m_pictureRect[0] = dstRect.x; m_pictureRect[1] = dstRect.y;   // issue 023 3S: for overlays over the picture
         m_pictureRect[2] = dstRect.width; m_pictureRect[3] = dstRect.height;
         ps2_host_input::drawMouseCaptureIndicator(dstRect.x, dstRect.y, dstRect.width, dstRect.height);
