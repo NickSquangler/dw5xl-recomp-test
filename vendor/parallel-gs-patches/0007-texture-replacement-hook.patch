@@ -13,7 +13,7 @@ index f76c719..5b6604b 100644
 +		    !render_pass.is_potential_feedback && desc.rect.x == 0 && desc.rect.y == 0 &&
 +		    desc.rect.width == (1u << uint32_t(desc.tex0.desc.TW)) && desc.rect.height == (1u << uint32_t(desc.tex0.desc.TH)))
 +		{
-+			replacement = texture_replacement(desc, registers.texa.bits);
++			replacement = texture_replacement(desc, ctx.tex0.bits, registers.texa.bits);
 +		}
 +		if (!image && replacement)
 +		{
@@ -75,12 +75,12 @@ index cd8d2ad..860ae6d 100644
  	void set_signal_interface(SignalInterface *iface);
  
 +	// DW5XL: texture replacement. Asked once per new long-term cached texture that covers the whole texture with a
-+	// single level; the TEXA register is passed for 16/24-bit expansion. Returning an image (any size, RGBA8 or BC1-7,
++	// single level; the game's own TEX0 (desc.tex0 has CBP/CSA cleared) and TEXA are passed. Returning an image (RGBA8/BC,
 +	// VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, misc including kReplacementImageMisc) uses it instead of decoding GS memory:
 +	// it is sampled with the coordinates of the original texture, so a larger image only adds detail. Returning null
 +	// keeps the original. The application keeps its images alive; they are never recycled for decoded textures.
 +	static constexpr unsigned kReplacementImageMisc = 1u << 30; // marks them (a misc bit Granite does not use)
-+	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t texa)>;
++	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa)>;
 +	void set_texture_replacement(TextureReplacementFn fn) { texture_replacement = std::move(fn); }
 +
  	// GIF payload format.

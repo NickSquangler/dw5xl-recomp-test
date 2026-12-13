@@ -65,12 +65,16 @@ struct GSVulkanBackend::Impl
         if (texturesChecked || PS2Runtime::getIoPaths().elfPath.empty()) return;
         texturesChecked = true;
         textures = ps2x::gs::GSTextureReplacer::createFromEnvironment();
+        static_assert(ParallelGS::GSInterface::kReplacementImageMisc == ps2x::gs::kReplacementImageMisc,
+                      "patch 0007 and the texture replacer must mark replacement images the same way");
         if (textures)
-            static_assert(ParallelGS::GSInterface::kReplacementImageMisc == ps2x::gs::kReplacementImageMisc,
-                          "patch 0007 and the texture replacer must mark replacement images the same way");
-            gs.set_texture_replacement([this](const ParallelGS::TextureDescriptor &desc, uint64_t texa) {
-                return textures->lookup(device, desc.tex0.bits, texa);
+        {
+            // The game's own TEX0: the descriptor's copy has the palette address (CBP) and CSA cleared, and the
+            // PCSX2 name hashes the palette found there.
+            gs.set_texture_replacement([this](const ParallelGS::TextureDescriptor &, uint64_t tex0, uint64_t texa) {
+                return textures->lookup(device, tex0, texa);
             });
+        }
     }
     GSTransferCommand transfer{};
     GSTransferSnapshot transferState{};
