@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <numbers>
 #include <vector>
 
 namespace ipu
@@ -210,7 +211,7 @@ namespace ipu
                 t.dcChroma = buildVlc(kDcChroma, std::size(kDcChroma), false);
                 for (int x = 0; x < 8; ++x)
                     for (int u = 0; u < 8; ++u)
-                        t.idct[x][u] = (u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * x + 1) * u * M_PI / 16.0);
+                        t.idct[x][u] = (u == 0 ? std::sqrt(0.5) : 1.0) * 0.5 * std::cos((2 * x + 1) * u * std::numbers::pi / 16.0);   // M_PI is not standard (MSVC headers lack it)
             });
             return t;
         }
