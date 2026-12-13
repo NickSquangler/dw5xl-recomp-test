@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "runtime/gs/gs_vulkan_backend.h"
+// ps2_runtime.h before the renderer headers: on Windows they bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro
+// would break ps2_runtime.h's enum of the same name.
+#include "ps2_runtime.h"
 #include "gs_vulkan_scanout.h"
 #include "gs_texture_replace.h"
-#include "ps2_runtime.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/state_archive.h"

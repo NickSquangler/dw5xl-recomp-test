@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL: texture dumping and replacement with PCSX2's texture names (see gs_texture_replace.h).
+// ps2_runtime.h first: on Windows the renderer headers bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro would
+// break ps2_runtime.h's enum of the same name.
+#include "ps2_runtime.h"
 #include "gs_texture_replace.h"
 
-#include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
