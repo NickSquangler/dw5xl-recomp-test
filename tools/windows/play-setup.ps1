@@ -44,9 +44,10 @@ $launcher = Join-Path $Root "Play DW5XL.cmd"
 $lines = @(
     "@echo off",
     "rem Starts DW5XL from its game folder (saves: game\dw5xl\mc0, settings: game\dw5xl\dw5xl.ini).",
+    "rem The game's log (texture pack, Load Original, errors) goes to game\dw5xl\dw5xl.log, replaced each start.",
     "cd /d ""%~dp0game\dw5xl""",
-    """%~dp0app\build-windows\dw5xl.exe"" .\$discExe",
-    "if errorlevel 1 pause"
+    """%~dp0app\build-windows\dw5xl.exe"" .\$discExe > dw5xl.log 2>&1",
+    "if errorlevel 1 (echo The game stopped with an error. Its log: %~dp0game\dw5xl\dw5xl.log & pause)"
 )
 Set-Content -Path $launcher -Value $lines -Encoding ASCII
 Write-Host "Wrote $launcher" -ForegroundColor Green
@@ -63,8 +64,10 @@ if ($discExe -eq "SLUS_212.99") {
 $serial = if ($discExe -eq "SLUS_212.99") { "SLUS-21299" } else { "SLES-53860" }
 $replacements = Join-Path $game "textures\$serial\replacements"
 if (Test-Path $replacements) {
-    $count = @(Get-ChildItem -Path $replacements -Recurse -File -Filter *.png -ErrorAction SilentlyContinue).Count
-    Write-Host "Texture pack: $count PNG files in $replacements"
+    $files = @(Get-ChildItem -Path $replacements -Recurse -File -ErrorAction SilentlyContinue)
+    $png = @($files | Where-Object { $_.Extension -ieq ".png" }).Count
+    $dds = @($files | Where-Object { $_.Extension -ieq ".dds" }).Count
+    Write-Host "Texture pack: $dds DDS and $png PNG files in $replacements"
 }
 
 # 3. Steam
