@@ -301,7 +301,43 @@ def rebuild_spans(image, rows, spans, pointers):
     return fixed, len(added)
 
 
-def split_at_targets(rows, targets, report):
+def switch_targets(image, lo, hi):
+    """Case targets of the switch dispatches in [lo,hi), read from the US code itself: `lui r,hi; addiu r,r,lo`
+    (the table), `sltiu at,v,N` (its length) and `lw v,0(v); jr v` within a few instructions. The game's
+    recompiled code reaches a case only through the function table, so every case must start a function. The PAL
+    map's own case labels can land elsewhere in US functions that grew (FUN_0022f670: the US code has three more
+    calls before its switch, and every caseD_ label moved by 0x38..0x50)."""
+    w, base = image.w, image.base
+    found = {}
+    first, last = (lo - base) // 4, (hi - base) // 4
+    for i in range(max(first, 12), min(last, len(w))):
+        x = int(w[i])
+        rs = (x >> 21) & 31
+        if x & 0xFC1FFFFF != 0x8 or rs == 31:   # jr rs (not ra)
+            continue
+        lui, table, bound = {}, None, None
+        for k in range(i - 12, i):
+            y = int(w[k])
+            op, ys, yt, imm = y >> 26, (y >> 21) & 31, (y >> 16) & 31, y & 0xFFFF
+            simm = imm - 0x10000 if imm & 0x8000 else imm
+            if op == 0x0F:
+                lui[yt] = imm << 16
+            elif op == 0x09 and ys in lui:
+                table = (lui[ys] + simm) & 0xFFFFFFFF
+            elif op == 0x0B:
+                bound = simm & 0xFFFFFFFF
+        if table is None or not bound or bound > 512:
+            continue
+        j = (table - base) // 4
+        if table % 4 or j < 0 or j + bound > len(w):
+            continue
+        cases = [int(w[j + n]) for n in range(bound)]
+        if all(lo <= c < hi and c % 4 == 0 for c in cases):
+            found[base + 4 * i] = cases
+    return found
+
+
+def split_at_targets(rows, targets, report, label="call"):
     starts = {r[1] for r in rows}
     rows = sorted(rows, key=lambda r: r[1])
     for t in targets:
@@ -311,13 +347,13 @@ def split_at_targets(rows, targets, report):
         if k >= 0 and rows[k][1] < t < rows[k][2]:
             r = rows[k]
             rows[k] = (r[0], r[1], t, t - r[1], r[4])
-            rows.insert(k + 1, (f"FUN_{t:08x}", t, r[2], r[2] - t, "split-call"))
+            rows.insert(k + 1, (f"FUN_{t:08x}", t, r[2], r[2] - t, f"split-{label}"))
         else:
             nxt = rows[k + 1][1] if k + 1 < len(rows) else t + 8
-            rows.insert(k + 1, (f"FUN_{t:08x}", t, nxt, nxt - t, "call"))
+            rows.insert(k + 1, (f"FUN_{t:08x}", t, nxt, nxt - t, label))
         starts.add(t)
         if report is not None:
-            report.append(f"call target 0x{t:x} made a function start")
+            report.append(f"{label} target 0x{t:x} made a function start")
     return rows
 
 
@@ -595,6 +631,12 @@ def main():
     us_rows = split_at_targets(us_rows, sorted(t for t in image.jal if seg_addr <= t < code_hi), None)
     us_code_rows = close_new_gaps(us_code_rows, code_rows, fmap, image, report)
     us_rows = close_new_gaps(us_rows, rows, fmap, image, [])
+    # every switch case must start a function too (read from the US code: see switch_targets)
+    cases = switch_targets(image, seg_addr, code_hi)
+    case_targets = sorted({c for cs in cases.values() for c in cs})
+    report.append(f"main: {len(cases)} switch dispatches, {len(case_targets)} case targets")
+    us_code_rows = split_at_targets(us_code_rows, case_targets, report, "case")
+    us_rows = split_at_targets(us_rows, case_targets, None, "case")
     report.append(f"US-only spans: {len(spans)}, {n_us_code} functions found from US code")
     for d in dropped_code:
         report.append(f"drop {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
@@ -616,6 +658,10 @@ def main():
         om = Mapper({**fmap, **ofmap}, DATA_SHIFTS + [(PAL_OVERLAY_BASE, US_OVERLAY_BASE - PAL_OVERLAY_BASE)],
                     (seg_addr, 0x700000))
         orows_us, odrop = translate_rows(orows, ofmap, rename)
+        ocases = switch_targets(oimg, US_OVERLAY_BASE, oimg.end)
+        ocase_targets = sorted({c for cs in ocases.values() for c in cs})
+        report.append(f"{name}: {len(ocases)} switch dispatches, {len(ocase_targets)} case targets")
+        orows_us = split_at_targets(orows_us, ocase_targets, report, "case")
         for d in odrop:
             report.append(f"drop {name} {d[0]} (PAL 0x{d[1]:x}, {d[2]})")
         write_csv(US / "overlays" / name / "ghidra_functions.code.csv", orows_us)
