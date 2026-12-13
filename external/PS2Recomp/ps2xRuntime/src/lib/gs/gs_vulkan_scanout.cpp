@@ -196,6 +196,17 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     Circuit second = decodeCircuit(pmode.EN2 != 0, request.dispfb2, request.display2, frameFields);
     if (!first.enabled && !second.enabled) return;
     pmode.EN1 = first.enabled; pmode.EN2 = second.enabled;
+    // DW5XL-DEBUG: PS2X_SCANOUT_FBP=<page, e.g. 0x38> shows that frame buffer instead of the one the game displays
+    // (a battle draws into 0x38 and copies it to the displayed 0x0 each frame): tells whether detail is lost while
+    // drawing or in that copy. The picture may tear; it is a test, not a setting.
+    {
+        static const long forcedFbp = [] { const char *v = std::getenv("PS2X_SCANOUT_FBP"); return v && *v ? std::strtol(v, nullptr, 0) : -1L; }();
+        if (forcedFbp >= 0)
+        {
+            if (first.enabled) first.framebuffer.FBP = uint32_t(forcedFbp);
+            if (second.enabled) second.framebuffer.FBP = uint32_t(forcedFbp);
+        }
+    }
 
     const bool isPal = (first.enabled && (first.height > 224 || (first.display.DH + 1u) > 480)) ||
                        (second.enabled && (second.height > 224 || (second.display.DH + 1u) > 480)) ||
