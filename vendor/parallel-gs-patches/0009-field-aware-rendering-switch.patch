@@ -1,0 +1,39 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index 7a39549..121c08d 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -4732,7 +4732,7 @@ ScanoutResult GSInterface::vsync(const VSyncInfo &info_)
+ 	// snap to field resolution rather than native pixels.
+ 	// Ideally we should be able to achieve a "perfect" deinterlacer this way,
+ 	// since we can jitter a full pixel rather than half pixel.
+-	render_pass.field_aware_rendering = info.high_resolution_scanout &&
++	render_pass.field_aware_rendering = !info.disable_field_aware_rendering && info.high_resolution_scanout &&
+ 	                                    sampling_rate_y_log2 &&
+ 	                                    priv_registers.smode2.FFMD &&
+ 	                                    priv_registers.smode2.INT &&
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index d3939fa..61108d5 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -211,6 +211,8 @@ struct VSyncInfo
+ 	// DW5XL: with high_resolution_vertical_only, average the horizontal super samples of each output pixel
+ 	// instead of reading one sample column (the native column, as sharp as single sampling).
+ 	bool high_resolution_vertical_only_average_x = false;
++	// DW5XL: no field-aware rendering (snap to field lines) for interlaced field pictures; an A/B test switch.
++	bool disable_field_aware_rendering = false;
+ };
+ 
+ struct GSOptions
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index 597ea76..06b0f17 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -4327,7 +4327,7 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
+ 		high_resolution_scanout = false;
+ 	}
+ 
+-	bool field_aware_rendering = high_resolution_scanout &&
++	bool field_aware_rendering = !info.disable_field_aware_rendering && high_resolution_scanout &&
+ 	                             sampling_rate_y_log2 &&
+ 	                             priv.smode2.FFMD &&
+ 	                             priv.smode2.INT &&

@@ -240,7 +240,15 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     info.anti_blur = true;
     info.overscan = false;
     info.crtc_offsets = false;
-    info.adapt_to_internal_horizontal_resolution = false;
+    // DW5XL: keep the picture at the game's own width (battles: 512, MAGH 4) instead of resampling it to the 640 dots
+    // of a TV line inside the renderer; the window gives it its shape, so it is scaled once (by the UPSCALER).
+    // Measured on a 2x battle capture: the resample left two of every five columns smeared.
+    info.adapt_to_internal_horizontal_resolution = true;
+    // DW5XL-DEBUG: PS2X_FIELD_AWARE=0 renders interlaced field pictures without field-aware snapping (A/B test).
+    {
+        static const bool noFieldAware = [] { const char *v = std::getenv("PS2X_FIELD_AWARE"); return v && *v == '0'; }();
+        info.disable_field_aware_rendering = noFieldAware;
+    }
     info.raw_circuit_scanout = true;
     info.skip_deinterlace = true;
     // Issue 009 v4: at 1x too, interlaced frame-mode fields come out at full height (native width), so no two fields
