@@ -119,7 +119,7 @@ Its pages: **GRAPHICS** (render scale, anti-aliasing, sharpen, field of view), *
 | DEFAULT | Restores this page's settings |
 | **DISPLAY** | |
 | DISPLAY | Window / Fullscreen |
-| ASPECT RATIO | 4:3, 16:9, 21:9. The shape of the whole game; in battle, wide shapes show more. |
+| ASPECT RATIO | 4:3, 16:9 (default), 21:9. The shape of the whole game; in battle, wide shapes show more. |
 | VSYNC | On / Off |
 | SHOW FPS | On / Off |
 | DEFAULT | Restores this page's settings |

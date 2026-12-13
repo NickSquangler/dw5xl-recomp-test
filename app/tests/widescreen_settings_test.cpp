@@ -31,10 +31,10 @@ int main()
 #endif
     const auto write = [&](const char *text) { std::ofstream(path, std::ios::trunc) << text; };
 
-    require(savedAspect() == Aspect4x3 && savedFov() == 100, "no file: 4:3 and 100 %");
+    require(savedAspect() == Aspect16x9 && savedFov() == 100, "no file: 16:9 and 100 %");
 
     write("vsync=on\nscale=4\n");
-    require(savedAspect() == Aspect4x3 && savedFov() == 100, "an old file without the keys: 4:3 and 100 %");
+    require(savedAspect() == Aspect16x9 && savedFov() == 100, "an old file without the keys: 16:9 and 100 %");
 
     saveAspect(Aspect16x9);
     saveFov(120);
@@ -53,7 +53,7 @@ int main()
 
     for (const char *bad : {"aspect=5:4\nfov=117\n", "aspect=\nfov=135\n", "aspect=16:10\nfov=75\n"}) {
         write(bad);
-        require(savedAspect() == Aspect4x3 && savedFov() == 100, "a value the menu cannot show: the default");
+        require(savedAspect() == Aspect16x9 && savedFov() == 100, "a value the menu cannot show: the default (16:9)");
     }
 
     std::error_code ignored;

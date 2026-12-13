@@ -26,7 +26,7 @@ inline Aspect savedAspect()
     if (ps2x::settings::loadText("aspect", text))
         for (int i = 0; i < kAspects; ++i)
             if (text == kAspectNames[i]) return Aspect(i);
-    return Aspect4x3;
+    return Aspect16x9;   // default: 16:9 (a saved 4:3 stays 4:3)
 }
 inline int savedFov()
 {
