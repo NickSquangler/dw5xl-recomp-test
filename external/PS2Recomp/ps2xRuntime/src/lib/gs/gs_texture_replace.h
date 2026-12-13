@@ -23,7 +23,15 @@
 #pragma once
 
 #include "runtime/gs/gs_types.h"
+#include "gs_texture_dds.h"
 #include "image.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include <cstdint>
 #include <filesystem>
@@ -116,11 +124,15 @@ public:
 
     GSMemoryShadow &memory() { return m_memory; }
 
+    ~GSTextureReplacer();
+
     // TEX0 / TEXA / CLAMP register bits of a texture about to be decoded, and the texels the renderer decodes
     // (x, y, width, height) -> its replacement image, or null. A replacement covers exactly those texels, so a
     // region texture is used only when the renderer's rectangle is PCSX2's region (otherwise counted, kept original).
+    // Files are read on background threads: until one is ready, null comes back with pending set (the renderer then
+    // draws the original and asks again). GPU uploads are spread out (a few milliseconds per frame).
     Vulkan::ImageHandle lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
-                               uint32_t y, uint32_t w, uint32_t h);
+                               uint32_t y, uint32_t w, uint32_t h, bool &pending);
 
     // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
     // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
@@ -131,17 +143,61 @@ public:
 private:
     GSTextureReplacer(std::filesystem::path replacements, std::filesystem::path dumps, bool dump);
     void scan();
-    Vulkan::ImageHandle load(Vulkan::Device &device, const std::filesystem::path &file);
-    Vulkan::ImageHandle loadDds(Vulkan::Device &device, const std::filesystem::path &file);
+    // A replacement file read into memory (background threads), waiting for its GPU upload (the renderer's thread).
+    struct Parsed
+    {
+        bool ok = false, dds = false;
+        DdsImage image;             // DDS (any format) or a PNG as RGBA8
+        size_t bytes() const { return image.data.size(); }
+    };
+    static Parsed parse(const std::filesystem::path &file);
+    Vulkan::ImageHandle upload(Vulkan::Device &device, const TextureName &n, Parsed &p);
+    void worker();
+    void request(const TextureName &n, bool urgent);    // m_lock held
+    void prefetchAfter(const TextureName &n);          // m_lock held
+    void loadHistory();
+    void recordFirstUse(const TextureName &n);
+    void evictGpu();
     std::unordered_set<int> m_unsupportedFormats;    // DDS formats this GPU cannot sample (logged once each)
 
     GSMemoryShadow m_memory;
     std::filesystem::path m_replacements, m_dumps;
     bool m_dump = false;
     std::unordered_map<TextureName, std::filesystem::path, TextureNameHash> m_files;
-    std::unordered_map<TextureName, Vulkan::ImageHandle, TextureNameHash> m_loaded;
+    struct Loaded
+    {
+        Vulkan::ImageHandle image;
+        size_t bytes = 0;
+        uint64_t lastUse = 0;
+    };
+    std::unordered_map<TextureName, Loaded, TextureNameHash> m_loaded;
     std::unordered_set<TextureName, TextureNameHash> m_dumped, m_failed;
-    uint64_t m_lookups = 0, m_hits = 0, m_rectMismatches = 0;
+    uint64_t m_lookups = 0, m_hits = 0, m_rectMismatches = 0, m_useCounter = 0;
+    size_t m_gpuBytes = 0;
+
+    // Background reading: requested files first (urgent), then files a remembered history says come next.
+    std::mutex m_lock;
+    std::condition_variable m_wake;
+    std::deque<TextureName> m_urgent, m_prefetch;
+    std::unordered_set<TextureName, TextureNameHash> m_queued;          // in a queue or being read
+    std::unordered_map<TextureName, Parsed, TextureNameHash> m_ready;    // read, not yet uploaded
+    std::deque<TextureName> m_readyOrder;                               // m_ready, oldest first (may hold stale names)
+    size_t m_readyBytes = 0;
+    bool m_stop = false;
+    std::vector<std::thread> m_workers;
+
+    // GPU uploads per frame: at most kUploadBudgetMs of upload work in each kUploadWindowMs.
+    std::chrono::steady_clock::time_point m_windowStart{};
+    double m_windowUsedMs = 0.0;
+
+    // History (textures/<SERIAL>/history.txt): the order in which replacements were first used in recent sessions.
+    // When a texture that came first somewhere is used again, the ones that followed it are read ahead of time,
+    // so a level's textures are ready from its second visit on.
+    std::vector<std::vector<TextureName>> m_history;                    // earlier sessions, oldest first
+    std::unordered_map<TextureName, std::vector<std::pair<uint32_t, uint32_t>>, TextureNameHash> m_historyIndex;
+    std::unordered_set<uint64_t> m_prefetchedFrom;                      // (session << 32 | position) already used
+    std::unordered_set<TextureName, TextureNameHash> m_firstUsed;       // this session
+    std::FILE *m_historyFile = nullptr;
 };
 
 } // namespace ps2x::gs

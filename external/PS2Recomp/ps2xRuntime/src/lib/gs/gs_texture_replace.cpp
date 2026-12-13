@@ -66,6 +66,20 @@ Format format(uint32_t psm)
 
 constexpr uint32_t kMask = GSMemoryShadow::kBytes - 1u;
 
+// Replacement loading (see GSTextureReplacer::lookup).
+constexpr int kReadThreads = 2;
+constexpr double kUploadBudgetMs = 4.0, kUploadWindowMs = 16.7;   // GPU upload work allowed per frame
+constexpr size_t kReadAheadBytes = size_t(1536) << 20;           // files read ahead and waiting, at most
+constexpr uint32_t kReadAheadCount = 96;                          // followers read ahead from a remembered history
+constexpr size_t kHistorySessions = 8;
+
+size_t gpuBudgetBytes()
+{
+    const char *v = std::getenv("PS2X_TEXTURE_VRAM_MB");   // replacement images kept on the GPU (default 6 GB)
+    const unsigned long long mb = (v && *v) ? std::strtoull(v, nullptr, 10) : 6144ull;
+    return size_t(std::max<unsigned long long>(mb, 256ull)) << 20;
+}
+
 // PCSX2 GSClut::Expand16 / GSBlock::ExpandBlock16: 5 bits per channel shifted up, alpha TA1 with the top bit set,
 // else TA0, and with AEM a fully zero colour gets alpha 0.
 uint32_t expand16(uint32_t c, uint32_t ta0, bool aem, uint32_t ta1)
@@ -298,6 +312,12 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
                  dump ? ", dumping new textures" : "");
     if (!dump && r->m_files.empty())
         return nullptr;
+    if (!r->m_files.empty())
+    {
+        r->loadHistory();
+        for (int i = 0; i < kReadThreads; ++i)
+            r->m_workers.emplace_back([p = r.get()] { p->worker(); });
+    }
     return r;
 }
 
@@ -559,17 +579,35 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
     return true;
 }
 
-Vulkan::ImageHandle GSTextureReplacer::loadDds(Vulkan::Device &device, const std::filesystem::path &file)
+GSTextureReplacer::Parsed GSTextureReplacer::parse(const std::filesystem::path &file)
 {
-    DdsImage dds;
-    std::string error;
-    if (!ps2x::gs::loadDds(file.string(), dds, error))
+    Parsed p;
+    if (lower(file.extension().string()) == ".dds")
     {
-        std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
-        return {};
+        std::string error;
+        p.dds = true;
+        p.ok = ps2x::gs::loadDds(file.string(), p.image, error);
+        if (!p.ok) std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
+        return p;
     }
+    int w = 0, h = 0;
+    if (!loadPngRgba8(file.string(), p.image.data, w, h))
+    {
+        std::fprintf(stderr, "[gs:textures] cannot read %s\n", file.string().c_str());
+        return p;
+    }
+    p.image.format = DdsFormat::RGBA8;
+    p.image.width = uint32_t(w);
+    p.image.height = uint32_t(h);
+    p.ok = true;
+    return p;
+}
+
+Vulkan::ImageHandle GSTextureReplacer::upload(Vulkan::Device &device, const TextureName &, Parsed &p)
+{
+    if (!p.ok) return {};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-    switch (dds.format)
+    switch (p.image.format)
     {
     case DdsFormat::RGBA8: format = VK_FORMAT_R8G8B8A8_UNORM; break;
     case DdsFormat::BC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;   // with 1-bit alpha, as DXT1 files may have
@@ -577,40 +615,170 @@ Vulkan::ImageHandle GSTextureReplacer::loadDds(Vulkan::Device &device, const std
     case DdsFormat::BC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
     case DdsFormat::BC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
     }
-    if (!device.image_format_is_supported(format, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+    if (p.dds && !device.image_format_is_supported(format, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
     {
-        if (m_unsupportedFormats.insert(int(dds.format)).second)
+        if (m_unsupportedFormats.insert(int(p.image.format)).second)
             std::fprintf(stderr, "[gs:textures] this GPU cannot sample %s textures: those DDS files are not used\n",
-                         ddsFormatName(dds.format));
+                         ddsFormatName(p.image.format));
         return {};
     }
-    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(dds.width, dds.height, format);
+    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(p.image.width, p.image.height, format);
     info.misc |= kReplacementImageMisc;
     Vulkan::ImageInitialData initial = {};
-    initial.data = dds.data.data();
+    initial.data = p.image.data.data();
     return device.create_image(info, &initial);
 }
 
-Vulkan::ImageHandle GSTextureReplacer::load(Vulkan::Device &device, const std::filesystem::path &file)
+GSTextureReplacer::~GSTextureReplacer()
 {
-    if (lower(file.extension().string()) == ".dds") return loadDds(device, file);
-    std::vector<uint8_t> rgba;
-    int w = 0, h = 0;
-    if (!loadPngRgba8(file.string(), rgba, w, h))
     {
-        std::fprintf(stderr, "[gs:textures] cannot read %s\n", file.string().c_str());
-        return {};
+        std::lock_guard<std::mutex> lock(m_lock);
+        m_stop = true;
     }
-    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(unsigned(w), unsigned(h), VK_FORMAT_R8G8B8A8_UNORM);
-    info.misc |= kReplacementImageMisc;
-    Vulkan::ImageInitialData initial = {};
-    initial.data = rgba.data();
-    return device.create_image(info, &initial);
+    m_wake.notify_all();
+    for (auto &t : m_workers) t.join();
+    if (m_historyFile) std::fclose(m_historyFile);
+}
+
+void GSTextureReplacer::worker()
+{
+    for (;;)
+    {
+        TextureName n;
+        {
+            std::unique_lock<std::mutex> lock(m_lock);
+            m_wake.wait(lock, [&] {
+                return m_stop || !m_urgent.empty() || (!m_prefetch.empty() && m_readyBytes < kReadAheadBytes);
+            });
+            if (m_stop) return;
+            if (!m_urgent.empty()) { n = m_urgent.front(); m_urgent.pop_front(); }
+            else { n = m_prefetch.front(); m_prefetch.pop_front(); }
+        }
+        const auto file = m_files.find(n);   // m_files does not change after scan()
+        Parsed p;
+        if (file != m_files.end()) p = parse(file->second);
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            m_queued.erase(n);
+            m_readyBytes += p.bytes();
+            m_ready[n] = std::move(p);
+            m_readyOrder.push_back(n);
+        }
+    }
+}
+
+void GSTextureReplacer::request(const TextureName &n, bool urgent)
+{
+    if (m_queued.count(n) || m_ready.count(n) || m_loaded.count(n) || m_failed.count(n) || !m_files.count(n)) return;
+    m_queued.insert(n);
+    (urgent ? m_urgent : m_prefetch).push_back(n);
+    m_wake.notify_one();
+}
+
+void GSTextureReplacer::prefetchAfter(const TextureName &n)
+{
+    const auto it = m_historyIndex.find(n);
+    if (it == m_historyIndex.end()) return;
+    // A new stretch to read ahead (usually a new level): make room by forgetting the oldest files read ahead and
+    // still unused (they are read again if wanted after all).
+    while (m_readyBytes > kReadAheadBytes / 2u && !m_readyOrder.empty())
+    {
+        const auto old = m_ready.find(m_readyOrder.front());
+        m_readyOrder.pop_front();
+        if (old == m_ready.end()) continue;
+        m_readyBytes -= old->second.bytes();
+        m_ready.erase(old);
+    }
+    if (m_readyOrder.size() > m_ready.size() * 2u + 64u)   // drop names already taken out of m_ready
+    {
+        std::deque<TextureName> kept;
+        for (const auto &name : m_readyOrder)
+            if (m_ready.count(name)) kept.push_back(name);
+        m_readyOrder.swap(kept);
+    }
+    for (const auto &[session, position] : it->second)
+    {
+        if (!m_prefetchedFrom.insert((uint64_t(session) << 32) | position).second) continue;
+        const auto &list = m_history[session];
+        const uint32_t end = std::min<uint32_t>(uint32_t(list.size()), position + 1u + kReadAheadCount);
+        for (uint32_t i = position + 1u; i < end; ++i) request(list[i], false);
+    }
+}
+
+void GSTextureReplacer::loadHistory()
+{
+    const auto path = m_replacements.parent_path() / "history.txt";
+    {
+        std::FILE *f = std::fopen(path.string().c_str(), "rb");
+        if (f)
+        {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f))
+            {
+                std::string text(line);
+                while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+                if (text == "session") { m_history.emplace_back(); continue; }
+                TextureName n;
+                if (!m_history.empty() && parseFileName(text, n)) m_history.back().push_back(n);
+            }
+            std::fclose(f);
+        }
+    }
+    while (!m_history.empty() && m_history.back().empty()) m_history.pop_back();
+    if (m_history.size() > kHistorySessions - 1)
+        m_history.erase(m_history.begin(), m_history.end() - std::ptrdiff_t(kHistorySessions - 1));
+    for (uint32_t sIdx = 0; sIdx < m_history.size(); ++sIdx)
+        for (uint32_t i = 0; i < m_history[sIdx].size(); ++i)
+            m_historyIndex[m_history[sIdx][i]].emplace_back(sIdx, i);
+    // rewrite it with the sessions kept, and start this one
+    m_historyFile = std::fopen(path.string().c_str(), "wb");
+    if (!m_historyFile) return;
+    for (const auto &session : m_history)
+    {
+        std::fputs("session\n", m_historyFile);
+        for (const auto &n : session) std::fprintf(m_historyFile, "%s\n", fileName(n).c_str());
+    }
+    std::fputs("session\n", m_historyFile);
+    std::fflush(m_historyFile);
+    size_t remembered = 0;
+    for (const auto &session : m_history) remembered += session.size();
+    std::fprintf(stderr, "[gs:textures] history: %zu earlier sessions, %zu textures to read ahead from\n", m_history.size(),
+                 remembered);
+}
+
+void GSTextureReplacer::recordFirstUse(const TextureName &n)
+{
+    if (!m_firstUsed.insert(n).second || !m_historyFile) return;
+    std::fprintf(m_historyFile, "%s\n", fileName(n).c_str());
+    std::fflush(m_historyFile);
+}
+
+void GSTextureReplacer::evictGpu()
+{
+    const size_t budget = gpuBudgetBytes();
+    if (m_gpuBytes <= budget) return;
+    std::vector<std::pair<uint64_t, TextureName>> byAge;
+    byAge.reserve(m_loaded.size());
+    for (const auto &[n, l] : m_loaded) byAge.emplace_back(l.lastUse, n);
+    std::sort(byAge.begin(), byAge.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    size_t freed = 0, count = 0;
+    for (const auto &[age, n] : byAge)
+    {
+        if (m_gpuBytes <= budget / 10u * 8u) break;
+        const auto it = m_loaded.find(n);
+        m_gpuBytes -= it->second.bytes;
+        freed += it->second.bytes;
+        m_loaded.erase(it);   // the renderer may still hold it until it drops that texture; then it is freed
+        ++count;
+    }
+    std::fprintf(stderr, "[gs:textures] GPU budget: released %zu least recently used replacements (%zu MB)\n", count,
+                 freed >> 20);
 }
 
 Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp,
-                                              uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+                                              uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool &pending)
 {
+    pending = false;
     ++m_lookups;
     // A replacement covers exactly the texels the renderer decodes: they must be PCSX2's.
     const TextureRegion region = TextureRegion::fromClamp(tex0, clamp);
@@ -639,21 +807,68 @@ Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t t
     }
     const auto file = m_files.find(n);
     if (file == m_files.end() || m_failed.count(n)) return {};
-    auto loaded = m_loaded.find(n);
-    if (loaded == m_loaded.end())
+    if (const auto loaded = m_loaded.find(n); loaded != m_loaded.end())
     {
-        Vulkan::ImageHandle image = load(device, file->second);
-        if (!image)
-        {
-            m_failed.insert(n);
-            return {};
-        }
-        loaded = m_loaded.emplace(n, std::move(image)).first;
-        std::fprintf(stderr, "[gs:textures] replaced %s (%ux%u)\n", file->second.filename().string().c_str(),
-                     loaded->second->get_width(), loaded->second->get_height());
+        loaded->second.lastUse = ++m_useCounter;
+        ++m_hits;
+        return loaded->second.image;
     }
+    recordFirstUse(n);
+
+    // Read already (by a request or ahead of time)? Otherwise ask the readers and draw the original meanwhile.
+    Parsed parsed;
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (const auto ready = m_ready.find(n); ready != m_ready.end())
+        {
+            parsed = std::move(ready->second);
+            m_readyBytes -= parsed.bytes();
+            m_ready.erase(ready);
+            have = true;
+        }
+        else
+            request(n, true);
+        prefetchAfter(n);
+    }
+    if (!have)
+    {
+        pending = true;
+        return {};
+    }
+
+    // Spread GPU uploads: a few milliseconds per frame, the rest waits for the next frames.
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (std::chrono::duration<double, std::milli>(now - m_windowStart).count() > kUploadWindowMs)
+    {
+        m_windowStart = now;
+        m_windowUsedMs = 0.0;
+    }
+    if (parsed.ok && m_windowUsedMs >= kUploadBudgetMs)
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        m_readyBytes += parsed.bytes();
+        m_ready[n] = std::move(parsed);
+        m_readyOrder.push_back(n);
+        pending = true;
+        return {};
+    }
+    const size_t bytes = parsed.bytes();
+    Vulkan::ImageHandle image = upload(device, n, parsed);
+    m_windowUsedMs += std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+    if (!image)
+    {
+        m_failed.insert(n);
+        return {};
+    }
+    m_loaded[n] = Loaded{image, bytes, ++m_useCounter};
+    m_gpuBytes += bytes;
+    std::fprintf(stderr, "[gs:textures] replaced %s (%ux%u)\n", file->second.filename().string().c_str(), image->get_width(),
+                 image->get_height());
+    evictGpu();
     ++m_hits;
-    return loaded->second;
+    return image;
 }
 
 } // namespace ps2x::gs

@@ -1,0 +1,87 @@
+Replacements that are still loading
+
+Patch 0007 asks the application for a replacement once and then caches the decoded original for good. DW5XL now
+reads replacement files on background threads (a synchronous read of a 2k-4k DDS stalled battles by up to 181 ms),
+so the hook can answer "pending": the original is then drawn and cached for the render pass only, and the hook is
+asked again on a later pass, when the replacement is ready.
+
+Applies on top of 0001 to 0010.
+
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index 447ece8..7610cbb 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -1737,12 +1737,16 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		auto image = tracker.find_cached_texture(hasher.get());
+ 		// DW5XL: a replacement takes the place of the decoded texture (see set_texture_replacement).
+ 		Vulkan::ImageHandle replacement;
++		// DW5XL: a replacement still loading: the original is drawn this time, but only cached for this render
++		// pass, so the replacement is asked for again (and used once it is ready) instead of never.
++		bool replacement_pending = false;
+ 		// Whole textures and region-clamped parts of one (desc.rect); the application checks the rectangle.
+ 		if (!image && texture_replacement && long_term_cache_texture && desc.samples == 1 && desc.rect.levels == 1 &&
+ 		    !render_pass.is_potential_feedback)
+ 		{
+-			replacement = texture_replacement(desc, ctx.tex0.bits, registers.texa.bits, ctx.clamp.bits);
++			replacement = texture_replacement(desc, ctx.tex0.bits, registers.texa.bits, ctx.clamp.bits, replacement_pending);
+ 		}
++		const bool cache_long_term = long_term_cache_texture && !replacement_pending;
+ 		if (!image && replacement)
+ 		{
+ 			image = replacement;
+@@ -1760,7 +1764,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 
+ 			// Long-term references can persist across render passes, and intended for normal resource textures.
+ 			// They will generally be invalidated when it's overwritten by a copy or FB write.
+-			if (long_term_cache_texture)
++			if (cache_long_term)
+ 			{
+ 				if (desc.rect.levels == 1 &&
+ 				    state_tracker.tex.page_rects[0].page_width == 1 &&
+@@ -1791,7 +1795,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 			}
+ 
+ 			renderer.commit_cached_texture(render_pass.tex_infos.size(),
+-			                               desc.rect.levels == 1 && !long_term_cache_texture &&
++			                               desc.rect.levels == 1 && !cache_long_term &&
+ 			                               !debug_mode.disable_sampler_feedback);
+ 		}
+ 
+@@ -1806,7 +1810,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		else
+ 		{
+ 			render_pass.texture_map.emplace_replace(hasher.get(), texture_index,
+-				state_tracker.texflush_counter, long_term_cache_texture);
++				state_tracker.texflush_counter, cache_long_term);
+ 		}
+ 
+ 		TextureInfo info = {};
+@@ -1843,7 +1847,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		info.info.bias.y = -float(desc.rect.y) * info.info.sizes.w;
+ 
+ 		info.info.arrayed = int(desc.samples > 1);
+-		info.info.flags = long_term_cache_texture ? TEX_INFO_LONG_TERM_REFERENCE : 0;
++		info.info.flags = cache_long_term ? TEX_INFO_LONG_TERM_REFERENCE : 0;
+ 		if (info.info.arrayed)
+ 			render_pass.tex_infos_has_super_samples = true;
+ 
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index 61108d5..441f1f0 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -284,12 +284,13 @@ public:
+ 
+ 	// DW5XL: texture replacement. Asked once per new long-term cached single-level texture, whole or a region-clamped
+ 	// part (desc.rect: the texels decoded); the game's own TEX0 (desc.tex0 has CBP/CSA cleared), TEXA and CLAMP
+-	// (desc.clamp may be narrowed) are passed. An image must then cover exactly desc.rect. Returning an image (RGBA8/BC,
++	// (desc.clamp may be narrowed) are passed. An image must then cover exactly desc.rect. Setting pending (with no
++	// image) says a replacement is on its way: the original is then cached for the render pass only and asked again. Returning an image (RGBA8/BC,
+ 	// VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, misc including kReplacementImageMisc) uses it instead of decoding GS memory:
+ 	// it is sampled with the coordinates of the original texture, so a larger image only adds detail. Returning null
+ 	// keeps the original. The application keeps its images alive; they are never recycled for decoded textures.
+ 	static constexpr unsigned kReplacementImageMisc = 1u << 30; // marks them (a misc bit Granite does not use)
+-	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa, uint64_t clamp)>;
++	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa, uint64_t clamp, bool &pending)>;
+ 	void set_texture_replacement(TextureReplacementFn fn) { texture_replacement = std::move(fn); }
+ 
+ 	// GIF payload format.
