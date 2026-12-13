@@ -8,6 +8,7 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "device.hpp"
+#include "gs_texture_dds.h"
 #include "gs_texture_png.h"
 
 #define XXH_INLINE_ALL
@@ -319,14 +320,19 @@ void GSTextureReplacer::scan()
     {
         if (!it->is_regular_file(ec)) continue;
         TextureName n;
-        if (lower(it->path().extension().string()) == ".png" && parseFileName(it->path().filename().string(), n))
-            m_files.emplace(n, it->path());
+        const std::string ext = lower(it->path().extension().string());
+        if ((ext == ".png" || ext == ".dds") && parseFileName(it->path().filename().string(), n))
+        {
+            // One file per texture: a DDS wins over a PNG of the same name (smaller on the GPU, as PCSX2 packs ship).
+            auto [entry, added] = m_files.emplace(n, it->path());
+            if (!added && ext == ".dds") entry->second = it->path();
+        }
         else
             ++skipped;
     }
     if (skipped)
-        std::fprintf(stderr, "[gs:textures] %zu files not used (only whole-texture PNG replacements are supported: no "
-                             "DDS, region or mip-level files yet)\n", skipped);
+        std::fprintf(stderr, "[gs:textures] %zu files not used (whole-texture PNG and DDS replacements are used: no "
+                             "region or mip-level files yet)\n", skipped);
 }
 
 std::string GSTextureReplacer::fileName(const TextureName &n)
@@ -456,8 +462,41 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
     return true;
 }
 
+Vulkan::ImageHandle GSTextureReplacer::loadDds(Vulkan::Device &device, const std::filesystem::path &file)
+{
+    DdsImage dds;
+    std::string error;
+    if (!ps2x::gs::loadDds(file.string(), dds, error))
+    {
+        std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
+        return {};
+    }
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    switch (dds.format)
+    {
+    case DdsFormat::RGBA8: format = VK_FORMAT_R8G8B8A8_UNORM; break;
+    case DdsFormat::BC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;   // with 1-bit alpha, as DXT1 files may have
+    case DdsFormat::BC2: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+    case DdsFormat::BC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
+    case DdsFormat::BC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
+    }
+    if (!device.image_format_is_supported(format, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+    {
+        if (m_unsupportedFormats.insert(int(dds.format)).second)
+            std::fprintf(stderr, "[gs:textures] this GPU cannot sample %s textures: those DDS files are not used\n",
+                         ddsFormatName(dds.format));
+        return {};
+    }
+    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(dds.width, dds.height, format);
+    info.misc |= kReplacementImageMisc;
+    Vulkan::ImageInitialData initial = {};
+    initial.data = dds.data.data();
+    return device.create_image(info, &initial);
+}
+
 Vulkan::ImageHandle GSTextureReplacer::load(Vulkan::Device &device, const std::filesystem::path &file)
 {
+    if (lower(file.extension().string()) == ".dds") return loadDds(device, file);
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
     if (!loadPngRgba8(file.string(), rgba, w, h))
@@ -466,7 +505,7 @@ Vulkan::ImageHandle GSTextureReplacer::load(Vulkan::Device &device, const std::f
         return {};
     }
     auto info = Vulkan::ImageCreateInfo::immutable_2d_image(unsigned(w), unsigned(h), VK_FORMAT_R8G8B8A8_UNORM);
-    info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;   // ParallelGS::GSInterface::kReplacementImageUsage
+    info.misc |= kReplacementImageMisc;
     Vulkan::ImageInitialData initial = {};
     initial.data = rgba.data();
     return device.create_image(info, &initial);

@@ -64,6 +64,8 @@ struct GSVulkanBackend::Impl
         texturesChecked = true;
         textures = ps2x::gs::GSTextureReplacer::createFromEnvironment();
         if (textures)
+            static_assert(ParallelGS::GSInterface::kReplacementImageMisc == ps2x::gs::kReplacementImageMisc,
+                          "patch 0007 and the texture replacer must mark replacement images the same way");
             gs.set_texture_replacement([this](const ParallelGS::TextureDescriptor &desc, uint64_t texa) {
                 return textures->lookup(device, desc.tex0.bits, texa);
             });

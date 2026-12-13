@@ -18,8 +18,8 @@ if(PS2X_ENABLE_VULKAN_GS)
     string(FIND "${PS2X_PARALLEL_GS_UBERSHADER}" "issue 009 v4.3" PS2X_PARALLEL_GS_CLAMP_PATCHED)
     # DW5XL: and pictures at the output scale (issue 047).
     string(FIND "${PS2X_PARALLEL_GS_INTERFACE}" "set_smooth_sprites" PS2X_PARALLEL_GS_SMOOTH_PATCHED)
-    # DW5XL: and the texture replacement hook (patch 0007).
-    string(FIND "${PS2X_PARALLEL_GS_INTERFACE}" "set_texture_replacement" PS2X_PARALLEL_GS_REPLACE_PATCHED)
+    # DW5XL: and the texture replacement hook (patch 0007; kReplacementImageMisc since DDS support).
+    string(FIND "${PS2X_PARALLEL_GS_INTERFACE}" "kReplacementImageMisc" PS2X_PARALLEL_GS_REPLACE_PATCHED)
     if(PS2X_PARALLEL_GS_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_SPRITE_PATCHED EQUAL -1 OR
        PS2X_PARALLEL_GS_FIELDS_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_CLAMP_PATCHED EQUAL -1 OR
        PS2X_PARALLEL_GS_SMOOTH_PATCHED EQUAL -1 OR PS2X_PARALLEL_GS_REPLACE_PATCHED EQUAL -1)
@@ -35,7 +35,7 @@ if(PS2X_ENABLE_VULKAN_GS)
     endif()
     add_subdirectory("${PS2X_PARALLEL_GS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
     target_sources(ps2_runtime PRIVATE src/lib/gs/gs_vulkan_backend.cpp src/lib/gs/gs_vulkan_scanout.cpp
-        src/lib/gs/gs_texture_replace.cpp src/lib/gs/gs_texture_png.cpp)
+        src/lib/gs/gs_texture_replace.cpp src/lib/gs/gs_texture_png.cpp src/lib/gs/gs_texture_dds.cpp)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_VULKAN_GS=1)
 endif()

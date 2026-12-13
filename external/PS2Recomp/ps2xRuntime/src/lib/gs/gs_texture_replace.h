@@ -15,7 +15,8 @@
 //
 // Folders (PCSX2's layout): <textures>/<SERIAL>/replacements (searched recursively) and <textures>/<SERIAL>/dumps,
 // <textures> = PS2X_TEXTURES or "textures" next to the game files, SERIAL like "SLUS-21299". PS2X_TEXTURE_DUMP=1
-// writes every new texture. Only PNG replacements of whole, single-level textures are used for now.
+// writes every new texture (PNG). Replacements: PNG, and DDS (BC1/BC2/BC3/BC7 go to the GPU compressed; see
+// gs_texture_dds.h) of whole textures; with both for one name, the DDS is used. Region and mip-level names are not.
 #pragma once
 
 #include "runtime/gs/gs_types.h"
@@ -32,6 +33,10 @@
 namespace Vulkan { class Device; }
 
 namespace ps2x::gs {
+
+// Marks replacement images (ImageCreateInfo::misc; the same bit as ParallelGS::GSInterface::kReplacementImageMisc,
+// patch 0007): a misc bit Granite does not use, so it fits every format, compressed ones included.
+constexpr unsigned kReplacementImageMisc = 1u << 30;
 
 struct TextureName
 {
@@ -101,6 +106,8 @@ private:
     GSTextureReplacer(std::filesystem::path replacements, std::filesystem::path dumps, bool dump);
     void scan();
     Vulkan::ImageHandle load(Vulkan::Device &device, const std::filesystem::path &file);
+    Vulkan::ImageHandle loadDds(Vulkan::Device &device, const std::filesystem::path &file);
+    std::unordered_set<int> m_unsupportedFormats;    // DDS formats this GPU cannot sample (logged once each)
 
     GSMemoryShadow m_memory;
     std::filesystem::path m_replacements, m_dumps;

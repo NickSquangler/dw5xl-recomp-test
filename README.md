@@ -24,7 +24,7 @@ A native PC port of **Dynasty Warriors 5: Xtreme Legends** for the PlayStation 2
 This fork adds three things to the upstream port:
 
 - **The US release** (`SLUS-21299`, *Dynasty Warriors 5 Xtreme Legends* NTSC-U) can be built and played, alongside the PAL one. The US profile in `recomp/dw5xl_us/` was derived from the PAL profile without a PAL disc: `tools/us/pal_to_us.py` finds where each PAL function and data block moved in the US program and checks the result (call targets, jump tables, copied SDK blocks, VU microcode checksums, the overrides' expected instructions). See [tools/us/README.md](tools/us/README.md). Load Original happens by itself on boot when a US *Dynasty Warriors 5* disc image (`SLUS-21153`) is next to the game: any `.iso` in `game/dw5xl/`, `game/`, or `game/dw5/`, or the file named by `PS2X_DW5_ISO`. The image is checked (its `SYSTEM.CNF` must boot `SLUS_211.53`, which must be a PS2 executable) but never copied or extracted; the log shows which image was used.
-- **Texture dumping and replacement** with PCSX2's texture names, so a PCSX2 texture pack for the same disc can be dropped in. See [Texture packs](#texture-packs).
+- **Texture dumping and replacement** with PCSX2's texture names (PNG and DDS), so a PCSX2 texture pack for the same disc can be dropped in. See [Texture packs](#texture-packs).
 - **Faster player characters**: the characters the players control play C1 (charge attack 1, Triangle from standing or running) at 1.25x speed, so its hits land sooner, and run 20% faster (PC SETTINGS -> GAMEPLAY). Enemies and allies keep the game's speeds. See [Player speed](#player-speed).
 
 The installer window (release builds) still knows only the PAL disc. To build for Windows from the US disc, use the two scripts in [tools/windows/README.md](tools/windows/README.md#quick-path-two-scripts) (WSL2 for the code generation, then a native Windows build).
@@ -34,7 +34,9 @@ The installer window (release builds) still knows only the PAL disc. To build fo
 Put the pack's files in `textures/<SERIAL>/replacements/` next to the game files (for the US disc: `game/dw5xl/textures/SLUS-21299/replacements/`; subfolders are fine), the folder PCSX2 uses. A different place can be set with `PS2X_TEXTURES=<folder>` (the serial folder goes inside it). The game logs how many replacements it found and each one it uses (`[gs:textures]`).
 
 - `PS2X_TEXTURE_DUMP=1` writes every texture the game uses to `textures/<SERIAL>/dumps/`, named the way the replacements are looked up: edit a dump (any size, for example 4x) and put it in `replacements/` with the same name.
-- Supported now: PNG replacements of whole textures without mipmaps. Not yet: DDS files, PCSX2's region (`-r...`) and mip-level (`-mip...`) names, and textures the game draws itself (render targets).
+- Supported now: whole-texture replacements as **PNG** or **DDS**. DDS files in BC1/DXT1, BC2/DXT3, BC3/DXT5 and BC7 go to the GPU still compressed, as in PCSX2, so large packs stay small in video memory; uncompressed 32-bit DDS files work too. If a texture has both a PNG and a DDS, the DDS is used. The log names any DDS file it can't use and why.
+- Only the full-size image of a replacement is used: mipmaps stored in DDS files are skipped (the game samples its textures at full size). Higher render scales keep large replacements from shimmering.
+- Not yet: PCSX2's region (`-r...`) and mip-level (`-mip...`) file names, and textures the game draws itself (render targets).
 - Replacements are sampled with the original texture's coordinates, so a larger image only adds detail; the game's own filtering, wrapping and clamping still apply.
 - Do not commit or redistribute texture packs or dumps: they are made from the game's art.
 
