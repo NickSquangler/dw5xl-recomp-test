@@ -23,6 +23,11 @@ function(dw5xl_windows_target_options target)
         return()
     endif()
     get_target_property(target_type ${target} TYPE)
+    # Only targets that compile: custom targets (dw5xl_build_id, dw5xl_vu_identity) and interface libraries take no
+    # compile options, and CMake stops on them ("non-compilable target type").
+    if(NOT target_type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
+        return()
+    endif()
     if(MSVC)
         # Unity batches of generated code exceed the default COFF section limit.
         target_compile_options(${target} PRIVATE /bigobj)
