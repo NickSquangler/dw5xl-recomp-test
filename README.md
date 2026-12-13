@@ -11,6 +11,9 @@
   <img alt="disc: PAL SLES-53860" src="https://img.shields.io/badge/disc-PAL%20SLES--53860-555">
 </p>
 
+> [!NOTE]
+> **This is a fork.** All credit for the original port goes to **[TheSlackbringer](https://github.com/TheSlackbringer)**, whose project is at [TheSlackbringer/dw5xl-recomp](https://github.com/TheSlackbringer/dw5xl-recomp). This fork, by [NickSquangler](https://github.com/NickSquangler), only adds the changes listed under [This fork](#this-fork-us-disc-and-texture-packs). For the original project, its releases and its issues, go to the upstream repository.
+
 A native PC port of **Dynasty Warriors 5: Xtreme Legends** for the PlayStation 2, built with PS2Recomp: the game's code is translated into C++ and runs natively, with graphics on **Vulkan through paraLLEl-GS**. Windows and Linux releases build the game on your PC from your own disc.
 
 > [!IMPORTANT]
@@ -147,6 +150,8 @@ See [BUILDING.md](BUILDING.md) for building on Linux from source, the developer 
 ## License and attribution
 
 The port's own source and tools are licensed under GPL-3.0; see [LICENSE](LICENSE). This license grants no rights to the original games or their assets.
+
+The original port is the work of [TheSlackbringer](https://github.com/TheSlackbringer) ([dw5xl-recomp](https://github.com/TheSlackbringer/dw5xl-recomp)); this fork's additions are by [NickSquangler](https://github.com/NickSquangler) and are under the same license.
 
 The vendored [PS2Recomp](https://github.com/ran-j/PS2Recomp) runtime and recompiler are modified versions of the upstream project by ran-j and contributors. Revision and maintenance details are in [DW5XL_VENDORED.md](external/PS2Recomp/DW5XL_VENDORED.md). Third-party code retains its applicable licenses; see [THIRD_PARTY.md](THIRD_PARTY.md) and the accompanying notices.
 
