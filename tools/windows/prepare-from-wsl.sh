@@ -2,7 +2,11 @@
 # One-step preparation for a Windows build, run in WSL2 (Ubuntu 24.04) from the repository root.
 #
 #   tools/windows/prepare-from-wsl.sh --xl "/mnt/c/Games/DW5XL.iso" \
-#       [--dw5 "/mnt/c/Games/DW5.iso"] [--textures "/mnt/c/Games/dw5 textures"] [--dest /mnt/c/src/dw5xl]
+#       [--dw5 "/mnt/c/Games/DW5.iso"] [--textures "/mnt/c/Games/dw5 textures"] [--dest /mnt/c/src/dw5xl] [--no-build]
+#
+# Disc paths are WSL paths (/mnt/d/...); a Windows path (D:\...) is converted. At the end it also runs the Windows
+# build (play-setup.ps1 through powershell.exe), so the game always matches the sources just copied; --no-build skips
+# that and prints the command instead.
 #
 # It installs the Linux build tools (asks for your password once), extracts your Xtreme Legends disc into
 # game/dw5xl, builds the recompiler and the VU/IOP translators, generates the game code from your disc, and
@@ -14,17 +18,24 @@
 # Everything it writes from your disc stays on your PC: never publish the Windows folder or the game folder.
 set -euo pipefail
 
-xl="" dw5="" textures="" dest="/mnt/c/src/dw5xl"
+xl="" dw5="" textures="" dest="/mnt/c/src/dw5xl" build=1
 while (($#)); do
     case "$1" in
         --xl) xl=$2; shift 2 ;;
         --dw5) dw5=$2; shift 2 ;;
         --textures) textures=$2; shift 2 ;;
         --dest) dest=$2; shift 2 ;;
-        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+        --no-build) build=0; shift ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "Unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
+
+# Windows paths (D:\Games\x.iso) work too: convert them to WSL paths.
+topath() { case "$1" in [A-Za-z]:\\*|[A-Za-z]:/*) wslpath -u "$1" ;; *) printf '%s' "$1" ;; esac; }
+[[ -n "$xl" ]] && xl=$(topath "$xl")
+[[ -n "$dw5" ]] && dw5=$(topath "$dw5")
+[[ -n "$textures" ]] && textures=$(topath "$textures")
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
@@ -146,12 +157,22 @@ if [[ -n "$textures" ]]; then
 fi
 
 win=$(wslpath -w "$dest" 2>/dev/null || echo "$dest")
-cat <<EOF
+if ((build)) && command -v powershell.exe >/dev/null 2>&1; then
+    step "Building the game on Windows (play-setup.ps1)"
+    # Run from the Windows folder, so powershell.exe starts in a Windows directory.
+    if (cd "$dest" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'tools\windows\play-setup.ps1'); then
+        exe="$dest/app/build-windows/dw5xl.exe"
+        printf '\n\033[32mThe game is built: %s (%s)\033[0m\n' "$(wslpath -w "$exe")" "$(date -r "$exe" '+%Y-%m-%d %H:%M')"
+        exit 0
+    fi
+    fail "the Windows build failed: see the output above. By hand, in PowerShell: cd \"$win\"; powershell -ExecutionPolicy Bypass -File tools\\windows\\play-setup.ps1"
+fi
+cat <<MSG
 
-Done. On Windows, open PowerShell and run:
+Done. The game is NOT rebuilt yet. On Windows, open PowerShell and run:
 
     cd "$win"
     powershell -ExecutionPolicy Bypass -File tools\\windows\\play-setup.ps1
 
 It builds the game and makes a "Play DW5XL" launcher, then prints the Steam settings for your controller.
-EOF
+MSG
