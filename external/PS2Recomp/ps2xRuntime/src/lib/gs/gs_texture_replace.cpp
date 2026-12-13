@@ -380,6 +380,7 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
 {
     const uint32_t tbp = uint32_t(tex0 & 0x3FFFu), tbw = uint32_t((tex0 >> 14) & 0x3Fu), psm = uint32_t((tex0 >> 20) & 0x3Fu);
     const uint32_t twl = uint32_t((tex0 >> 26) & 0xFu), thl = uint32_t((tex0 >> 30) & 0xFu);
+    const uint32_t tcc = uint32_t((tex0 >> 34) & 1u);
     const uint32_t cbp = uint32_t((tex0 >> 37) & 0x3FFFu), cpsm = uint32_t((tex0 >> 51) & 0xFu), csm = uint32_t((tex0 >> 55) & 1u);
     const uint32_t ta0 = uint32_t(texa & 0xFFu), ta1 = uint32_t((texa >> 32) & 0xFFu);
     const bool aem = ((texa >> 15) & 1u) != 0;
@@ -447,7 +448,7 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
     }
     out.tex0Hash = XXH3_64bits_digest(&st);
     out.clutHash = f.pal ? XXH3_64bits(pal.data(), pal.size() * 4u) : 0u;
-    out.bits = psm | (twl << 6) | (thl << 10);
+    out.bits = psm | (twl << 6) | (thl << 10) | (tcc << 14);   // PCSX2 TextureName: TEX0 PSM, TW, TH, TCC
     if (f.expandsWithTexa) out.bits |= (ta0 << 15) | (uint32_t(aem) << 23) | (ta1 << 24);
 
     if (rgba)

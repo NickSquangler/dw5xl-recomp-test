@@ -70,6 +70,10 @@ int main()
     CHECK(same);   // texels come back through the swizzle and the palette in index order
     TextureName again;
     CHECK(r->name(t8, 0x12345678ull, again) && again == n);   // TEXA is not part of an indexed texture's name
+    // TCC (TEX0 bit 34) is name bit 14, as in PCSX2: the same texels with TCC=1 end in ...-00005xxx
+    TextureName withTcc;
+    CHECK(r->name(t8 | (1ull << 34), 0, withTcc));
+    CHECK(withTcc.tex0Hash == n.tex0Hash && withTcc.clutHash == n.clutHash && withTcc.bits == (n.bits | 0x4000u));
 
     // the same texels elsewhere in memory: the same name (content, not place)
     r->memory().beginTransfer(upload(0x1400, 2, 0x13, 0, 0, 32, 32));
