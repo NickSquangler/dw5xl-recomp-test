@@ -67,10 +67,10 @@ Format format(uint32_t psm)
 constexpr uint32_t kMask = GSMemoryShadow::kBytes - 1u;
 
 // Replacement loading (see GSTextureReplacer::lookup).
-constexpr int kReadThreads = 2;
+constexpr int kReadThreads = 3;
 constexpr double kUploadBudgetMs = 4.0, kUploadWindowMs = 16.7;   // GPU upload work allowed per frame
 constexpr size_t kReadAheadBytes = size_t(1536) << 20;           // files read ahead and waiting, at most
-constexpr uint32_t kReadAheadCount = 96;                          // followers read ahead from a remembered history
+constexpr uint32_t kReadAheadCount = 512;                         // followers read ahead from a remembered history
 constexpr size_t kHistorySessions = 8;
 
 size_t gpuBudgetBytes()
@@ -834,18 +834,14 @@ Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t t
     if (!have)
     {
         pending = true;
+        uploadAhead(device);
         return {};
     }
 
     // Spread GPU uploads: a few milliseconds per frame, the rest waits for the next frames.
     using Clock = std::chrono::steady_clock;
     const auto now = Clock::now();
-    if (std::chrono::duration<double, std::milli>(now - m_windowStart).count() > kUploadWindowMs)
-    {
-        m_windowStart = now;
-        m_windowUsedMs = 0.0;
-    }
-    if (parsed.ok && m_windowUsedMs >= kUploadBudgetMs)
+    if (parsed.ok && !uploadBudgetLeft())
     {
         std::lock_guard<std::mutex> lock(m_lock);
         m_readyBytes += parsed.bytes();
@@ -868,7 +864,53 @@ Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t t
                  image->get_height());
     evictGpu();
     ++m_hits;
+    uploadAhead(device);
     return image;
+}
+
+bool GSTextureReplacer::uploadBudgetLeft()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double, std::milli>(now - m_windowStart).count() > kUploadWindowMs)
+    {
+        m_windowStart = now;
+        m_windowUsedMs = 0.0;
+    }
+    return m_windowUsedMs < kUploadBudgetMs;
+}
+
+void GSTextureReplacer::uploadAhead(Vulkan::Device &device)
+{
+    // Files read ahead (remembered history) are put on the GPU before the game asks for them, so they appear in
+    // full detail from their first frame instead of after one more upload.
+    while (uploadBudgetLeft())
+    {
+        TextureName n;
+        Parsed parsed;
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            while (!m_readyOrder.empty() && !m_ready.count(m_readyOrder.front())) m_readyOrder.pop_front();
+            if (m_readyOrder.empty()) return;
+            n = m_readyOrder.front();
+            m_readyOrder.pop_front();
+            const auto it = m_ready.find(n);
+            parsed = std::move(it->second);
+            m_readyBytes -= parsed.bytes();
+            m_ready.erase(it);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t bytes = parsed.bytes();
+        Vulkan::ImageHandle image = upload(device, n, parsed);
+        m_windowUsedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!image)
+        {
+            m_failed.insert(n);
+            continue;
+        }
+        m_loaded[n] = Loaded{image, bytes, ++m_useCounter};
+        m_gpuBytes += bytes;
+        evictGpu();
+    }
 }
 
 } // namespace ps2x::gs

@@ -438,7 +438,8 @@ void testRealVuDmaCancellation(bool lifted)
 // program through the real dispatch, lifted and interpreted.
 void benchSegment(const std::string &key, uint32_t entryPc, int iterations, bool liftedOnly)
 {
-    const auto &code = discImage(key);
+    // a census image file (PS2X_VU1_CENSUS writes <file>.<hash>.bin) or a disc image key
+    const std::vector<uint8_t> code = key.find('/') != std::string::npos ? loadFile(key) : discImage(key);
     for (int lifted : {1, 0})
     {
         if (liftedOnly && !lifted)
@@ -580,6 +581,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "benchcap")
         {
             benchCaptured(argv[2], std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 2000, argc >= 6);
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "benchimage")
+        {
+            benchSegment(argv[2], uint32_t(std::strtoul(argv[3], nullptr, 0)), argc >= 5 ? std::atoi(argv[4]) : 20000, argc >= 6);
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "bench")

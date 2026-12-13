@@ -158,6 +158,8 @@ private:
     void loadHistory();
     void recordFirstUse(const TextureName &n);
     void evictGpu();
+    void uploadAhead(Vulkan::Device &device);   // files read ahead go to the GPU while the frame's budget lasts
+    bool uploadBudgetLeft();
     std::unordered_set<int> m_unsupportedFormats;    // DDS formats this GPU cannot sample (logged once each)
 
     GSMemoryShadow m_memory;
