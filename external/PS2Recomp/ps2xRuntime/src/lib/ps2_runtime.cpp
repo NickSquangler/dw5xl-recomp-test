@@ -821,6 +821,16 @@ namespace ps2x_dev
                     mask |= ev.mask;
             g_padPressedMask.store(mask, std::memory_order_relaxed);
 
+            // DW5XL-DEBUG: PS2X_DUMP_FROM=key: the dump window opens at F11 (capture_key.h) for PS2X_CAPTURE_TICKS fields
+            // unless PS2X_DUMP_TO says otherwise.
+            static const bool s_dumpKey = ps2x::capture_key::requested("PS2X_DUMP_FROM");
+            if (s_dumpKey)
+            {
+                const uint64_t start = ps2x::capture_key::startTick().load(std::memory_order_acquire);
+                dumpFrom = start;
+                if (start != UINT64_MAX && !std::getenv("PS2X_DUMP_TO"))
+                    dumpTo = start + ps2x::capture_key::length() - 1u;
+            }
             if (dumpEvery != 0u && tick >= dumpFrom && tick <= dumpTo)
             {
                 const uint64_t bucket = tick / dumpEvery;
