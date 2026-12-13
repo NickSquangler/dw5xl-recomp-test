@@ -1,0 +1,51 @@
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index f2dc8f0..7a39549 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -4,6 +4,9 @@
+ // SPDX-License-Identifier: LGPL-3.0+
+ 
+ #include "page_tracker.hpp"
++#include <unordered_set>
++#include <cstdio>
++#include <cstdlib>
+ #include "gs_interface.hpp"
+ #include "gs_util.hpp"
+ #include "shaders/swizzle_utils.h"
+@@ -1604,6 +1607,36 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode,
+ 		desc.samples = 1u << (sampling_rate_x_log2 + sampling_rate_y_log2);
+ 	}
+ 
++	// DW5XL-DEBUG: PS2X_SS_TEXTURE_TRACE=1 prints, once per distinct case, whether a texture read from GS-drawn
++	// memory (a render target used as a texture) is read at full super-sampled detail, and what decided it.
++	{
++		static const bool ss_trace = getenv("PS2X_SS_TEXTURE_TRACE") != nullptr;
++		if (ss_trace)
++		{
++			const bool may_ss = tracker.texture_may_super_sample(state_tracker.tex.page_rects[0]);
++			const bool fb_like = may_ss || uint32_t(desc.tex0.desc.TBP0) / PGS_BLOCKS_PER_PAGE == uint32_t(ctx.frame.desc.FBP);
++			if (fb_like)
++			{
++				static std::unordered_set<uint64_t> seen;
++				const uint64_t key = uint64_t(desc.tex0.desc.TBP0) | (uint64_t(ctx.frame.desc.FBP) << 14) |
++				                     (uint64_t(prim.desc.PRIM & 7) << 23) | (uint64_t(desc.samples) << 26) |
++				                     (uint64_t(may_ss) << 32) | (uint64_t(long_term_cache_texture) << 33) |
++				                     (uint64_t(feedback_mode) << 34) | (uint64_t(desc.rect.levels) << 38) |
++				                     (uint64_t(desc.tex0.desc.PSM) << 42);
++				if (seen.size() < 256 && seen.insert(key).second)
++					fprintf(stderr, "[ss-texture] tbp0=0x%x psm=0x%x tw=%u th=%u fbp=0x%x prim=%u levels=%u bpp=%u "
++					        "ss_textures=%d may_super_sample=%d samples=%u long_term=%d feedback=%u "
++					        "rect=%u,%u %ux%u uv_bb=%d,%d..%d,%d bb=%d,%d..%d,%d\n",
++					        uint32_t(desc.tex0.desc.TBP0), uint32_t(desc.tex0.desc.PSM), 1u << uint32_t(desc.tex0.desc.TW),
++					        1u << uint32_t(desc.tex0.desc.TH), uint32_t(ctx.frame.desc.FBP), uint32_t(prim.desc.PRIM & 7),
++					        desc.rect.levels, get_bits_per_pixel(desc.tex0.desc.PSM), int(super_sampled_textures),
++					        int(may_ss), desc.samples, int(long_term_cache_texture), uint32_t(feedback_mode),
++					        desc.rect.x, desc.rect.y, desc.rect.width, desc.rect.height,
++					        uv_bb.x, uv_bb.y, uv_bb.z, uv_bb.w, bb.x, bb.y, bb.z, bb.w);
++			}
++		}
++	}
++
+ 	Util::Hasher hasher;
+ 	hasher.u64(desc.tex0.bits);
+ 	hasher.u64(desc.tex1.bits);
