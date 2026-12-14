@@ -724,11 +724,11 @@ void nativeCheck(const std::string &prefix, int count)
     require(runs > 0 && within == vertices, "native decode matches the program");
 }
 
-// Issue 101 phase 3: the world programs (terrain, buildings) decoded from captured runs and checked against what
+// Issue 101 phase 3: the world programs (terrain, buildings, trees and fences) decoded from captured runs and checked against what
 // they send: screen position (spec: at least 99 % of drawn vertices within 1 px), depth and vertex colour.
 void worldCheck(const std::string &prefix, int count)
 {
-    int runs[3] = {}, refused = 0;
+    int runs[4] = {}, refused = 0;
     long vertices = 0, within = 0, zWithin = 0, colorExact = 0, colorWithin = 0, culled = 0;
     double worst = 0, zWorst = 0;
     int colorWorst = 0;
@@ -840,13 +840,13 @@ void worldCheck(const std::string &prefix, int count)
             colorWorst = std::max(colorWorst, d);
         }
     }
-    std::cout << "world decode: " << runs[1] << " terrain and " << runs[2] << " building runs (" << refused
+    std::cout << "world decode: " << runs[1] << " terrain, " << runs[2] << " building and " << runs[3] << " tree/fence runs (" << refused
               << " not decodable), " << culled << " vertices culled or behind the camera\n";
     std::cout << "  position: " << within << "/" << vertices << " drawn vertices within 1 px, worst " << worst << " px\n";
     std::cout << "  depth: " << zWithin << "/" << vertices << " within 1, worst " << zWorst << "\n";
     std::cout << "  colour from the decoded lighting: " << colorExact << "/" << vertices << " exact, " << colorWithin
               << " within 1 (worst " << colorWorst << ")\n";
-    const bool pass = runs[1] + runs[2] > 0 && within * 100 >= vertices * 99;
+    const bool pass = runs[1] + runs[2] + runs[3] > 0 && within * 100 >= vertices * 99;
     std::cout << (pass ? "PASS" : "FAIL") << " (spec: at least 99 % of drawn vertices within 1 px)\n";
     require(pass, "world decode matches the programs");
 }

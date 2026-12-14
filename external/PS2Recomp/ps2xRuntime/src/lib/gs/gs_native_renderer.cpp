@@ -470,8 +470,10 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (c.fba & 1u) flags |= 1u << 10;
     // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour).
     // Phase 3: the world programs light the vertex's own colour (flag 18: that colour comes in place of the output).
-    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !character;
-    if (native::Scene::perPixelLighting() && s.prim.iip)
+    // Props (trees, fences) are not lit by their program: they keep their output colours.
+    const bool lightable = draw.mesh->kind != native::Kind::Prop;
+    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !character && lightable;
+    if (native::Scene::perPixelLighting() && s.prim.iip && lightable)
     {
         const native::Batch &b = *draw.mesh;
         flags |= 1u << 16;

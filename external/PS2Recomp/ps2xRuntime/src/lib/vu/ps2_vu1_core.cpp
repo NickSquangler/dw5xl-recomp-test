@@ -2202,7 +2202,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         // Phase 3: the terrain and buildings, the same way (each with its own switch under NEW RENDERER).
         m_nativeBatch.reset();
         const bool wanted = kind == ps2x::native::Kind::Terrain ? ps2x::native::Scene::nativeTerrain()
-                                                                 : ps2x::native::Scene::nativeBuildings();
+                            : kind == ps2x::native::Kind::Prop  ? ps2x::native::Scene::nativeProps()
+                                                                : ps2x::native::Scene::nativeBuildings();
         ps2x::native::Batch batch;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
         if (wanted && ps2x::native::decodeWorldBatch(vuData, m_state, kind, batch))

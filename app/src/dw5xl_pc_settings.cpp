@@ -1090,7 +1090,7 @@ const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How 
                             "Characters cast shadows from the sun on the ground and each other (NEW RENDERER).",
                             "Soft darkening in corners and where things meet (NEW RENDERER).",
                             "Light bounces off nearby surfaces and tints them (NEW RENDERER).",
-                            "Draws the ground and buildings with the PC renderer too (NEW RENDERER).",
+                            "Draws the ground, buildings, trees and fences with the PC renderer too (NEW RENDERER).",
                             "Restores this page's settings."};
 constexpr uint32_t kScales[3] = {1, 2, 4}, kSamples[5] = {1, 2, 4, 8, 16};
 
@@ -1523,6 +1523,8 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::native::Scene::setNativeBuildings(s.values.world == 0);
     ps2x::settings::saveText("native_terrain", s.values.world == 0 ? "on" : "off");
     ps2x::settings::saveText("native_buildings", s.values.world == 0 ? "on" : "off");
+    ps2x::native::Scene::setNativeProps(s.values.world == 0);
+    ps2x::settings::saveText("native_props", s.values.world == 0 ? "on" : "off");
     clearChanged();
 }
 }
@@ -1576,7 +1578,7 @@ void drawOverlay()
         v.shadows = ps2x::native::Scene::shadows() ? 0 : 1;
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
-        v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() ? 0 : 1;
+        v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() || ps2x::native::Scene::nativeProps() ? 0 : 1;
         setValues(v);
         s = snapshot();
     }

@@ -206,7 +206,8 @@ GSVertex gsVertex(const StripVertex &x)
 // strip, the vertex colours being what the program's formula gives (so both paths must agree)
 // wrongColors: the vertex colours are not the formula's: per-pixel lighting must replace them (the paths differ)
 // world (phase 3): a terrain batch, lit the world programs' way (the vertex's own colour times the light)
-bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false, bool world = false)
+// prop: a trees/fences batch, which its program does not light: per-pixel lighting must keep its colours
+bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false, bool world = false, bool prop = false)
 {
     ps2x::native::Scene::setPerPixelLighting(lit);
     ps2x::native::Scene::setShadows(false);
@@ -272,6 +273,7 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
         litMesh->maxColor[k] = 255.0f;
     }
     if (world) litMesh->kind = ps2x::native::Kind::Terrain;
+    if (prop) litMesh->kind = ps2x::native::Kind::Prop;
     for (size_t i = 0; i < litMesh->vertices.size(); ++i)
     {
         auto &mv = litMesh->vertices[i];
@@ -334,9 +336,9 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             zOff += (za > zb ? za - zb : zb - za) > 2u;
         }
     std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
-                int(fog), texture, int(lit), wrongColors ? ", game colours replaced" : "", world ? ", world" : "", pixels, colorOff, maxDiff, zOff);
+                int(fog), texture, int(lit), wrongColors ? (prop ? ", game colours kept (prop)" : ", game colours replaced") : "", world ? ", world" : "", pixels, colorOff, maxDiff, zOff);
     // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
-    if (wrongColors)
+    if (wrongColors && !prop)
         CHECK(colorOff * 10u > pixels);   // the strip covers about a quarter of the picture
     else
         CHECK(colorOff * 100u <= pixels);
@@ -555,6 +557,7 @@ int main()
         vulkanChecks(false, false, 0, true, true);
         vulkanChecks(false, true, 1, true, false, true);    // phase 3: terrain lit per pixel
         vulkanChecks(false, false, 0, true, true, true);    // its game colours replaced by the world lighting
+        vulkanChecks(false, false, 0, true, true, false, true);   // trees and fences: their colours stay
         shadowChecks();
         occlusionChecks();
         bounceChecks();

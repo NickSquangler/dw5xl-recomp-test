@@ -33,6 +33,7 @@ namespace ps2x::native
         Character = 0, // the character program (soldiers, officers, horses)
         Terrain = 1,   // the ground and hills
         Building = 2,  // walls, gates, towers
+        Prop = 3,      // trees, fences, distant camps: no normals, colour = vertex colour * ambient (unlit)
     };
 
     // One run of a decoded program: the character program's textured, Gouraud-shaded, fogged, blended triangle
@@ -60,12 +61,13 @@ namespace ps2x::native
     bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out);
 
     // Phase 3: is this one of the world programs whose inputs are decoded (the terrain program entered at 0x0800,
-    // two building programs at 0x2400)? kind: which. Cached per code image.
+    // two building programs at 0x2400, the trees and fences program at 0x0800)? kind: which. Cached per code image.
     bool isWorldProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
 
     // Phase 3: decodes one run of a world program (tools/debug/vu1_actor_check.py: at TOP a batch count, then per
     // batch a GIF tag, positions, normals, colours and texture coordinates; the clip matrix in vf1-vf4, the light
-    // in vf5-vf7 (x), its colour in vf8, the ambient light in vf11). false: not decodable.
+    // in vf5-vf7 (x), its colour in vf8, the ambient light in vf11; props have no normals and no light: colour =
+    // floor(vertex colour * vf11)). false: not decodable.
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
 
     // The batches of recent fields, for the renderer (thread safe; written by the VU1 thread).
@@ -93,6 +95,8 @@ namespace ps2x::native
         static void setNativeTerrain(bool on);
         static bool nativeBuildings();
         static void setNativeBuildings(bool on);
+        static bool nativeProps();   // trees and fences
+        static void setNativeProps(bool on);
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

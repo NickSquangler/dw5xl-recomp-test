@@ -320,6 +320,7 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
     if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");
+    if (ps2x::settings::loadText("native_props", text)) ps2x::native::Scene::setNativeProps(text != "off");
     runtime.setPictureShape(kShapes[g_aspect.load()]);
 }
 } // namespace

@@ -104,6 +104,7 @@ namespace ps2x::native
             {0x0800, 0x0C48, 0x6086210887cf982cull, Kind::Terrain},  // the ground and hills
             {0x2400, 0x27E0, 0x871dd9aa513d6534ull, Kind::Building}, // walls, gates, towers
             {0x2400, 0x2750, 0x1924deb5ab14f303ull, Kind::Building}, // buildings further away
+            {0x0800, 0x0B18, 0x10f49d7f316905c0ull, Kind::Prop},     // trees, fences, distant camps
         };
     } // namespace
 
@@ -171,15 +172,19 @@ namespace ps2x::native
             ++p;
             if (n > 1024u || out.vertices.size() + n > 4096u)
                 return false;
+            // per batch: n positions, [n normals], n colours, n texture coordinates
+            const bool normals = kind != Kind::Prop;
+            const uint32_t colors = p + (normals ? 2u : 1u) * n, uvs = colors + n;
             for (uint32_t i = 0; i < n; ++i)
             {
-                const Q pos = qw(vuData, p + i), nrm = qw(vuData, p + n + i), col = qw(vuData, p + 2u * n + i),
-                        uv = qw(vuData, p + 3u * n + i);
+                const Q pos = qw(vuData, p + i), nrm = qw(vuData, p + n + i), col = qw(vuData, colors + i),
+                        uv = qw(vuData, uvs + i);
                 Vertex vx{};
                 for (int r = 0; r < 3; ++r)
                 {
                     vx.pos[r] = s.sr[r][0] * pos.f[0] + s.sr[r][1] * pos.f[1] + s.sr[r][2] * pos.f[2] + s.t[r];
-                    vx.normal[r] = (s.sr[r][0] * nrm.f[0] + s.sr[r][1] * nrm.f[1] + s.sr[r][2] * nrm.f[2]) / s.scale;
+                    if (normals)
+                        vx.normal[r] = (s.sr[r][0] * nrm.f[0] + s.sr[r][1] * nrm.f[1] + s.sr[r][2] * nrm.f[2]) / s.scale;
                 }
                 for (int k = 0; k < 4; ++k)
                     vx.color[k] = col.f[k];
@@ -187,15 +192,16 @@ namespace ps2x::native
                 vx.uv[1] = uv.f[1];
                 out.vertices.push_back(vx);
             }
-            p += 4u * n;
+            p += (normals ? 4u : 3u) * n;
         }
         // The light in model space (vf5-vf7, x) turned into view space: the program lights with N.L in model space,
         // the same number in view space (the rotation keeps lengths and angles).
+        const bool lit = kind != Kind::Prop;   // props: colour = floor(vertex colour * vf11), no light
         const float L[3] = {state.vf[5][0], state.vf[6][0], state.vf[7][0]};
         for (int r = 0; r < 3; ++r)
         {
-            out.light[r] = (s.sr[r][0] * L[0] + s.sr[r][1] * L[1] + s.sr[r][2] * L[2]) / s.scale;
-            out.lightColor[r] = state.vf[8][r];
+            out.light[r] = lit ? (s.sr[r][0] * L[0] + s.sr[r][1] * L[1] + s.sr[r][2] * L[2]) / s.scale : 0.0f;
+            out.lightColor[r] = lit ? state.vf[8][r] : 0.0f;
             out.ambient[r] = state.vf[11][r];
             out.maxColor[r] = 255.0f;
         }
@@ -294,7 +300,9 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_gi{true}; }
     bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
     void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
-    namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}; }
+    namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}, g_props{true}; }
+    bool Scene::nativeProps() { return g_props.load(std::memory_order_relaxed); }
+    void Scene::setNativeProps(bool on) { g_props.store(on, std::memory_order_relaxed); }
     bool Scene::nativeTerrain() { return g_terrain.load(std::memory_order_relaxed); }
     void Scene::setNativeTerrain(bool on) { g_terrain.store(on, std::memory_order_relaxed); }
     bool Scene::nativeBuildings() { return g_buildings.load(std::memory_order_relaxed); }
