@@ -1,0 +1,208 @@
+// DW5XL fork, issue 101: see runtime/native/native_scene.h.
+#include "runtime/native/native_scene.h"
+#include "runtime/ps2_vu1.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace ps2x::native
+{
+    namespace
+    {
+        // The character program's own code (entry 0x0010 up to 0x0950), wherever its microcode image puts it.
+        constexpr uint32_t kEntry = 0x0010, kEnd = 0x0950;
+        constexpr uint64_t kCodeHash = 0x0064f9db3e75f3ebull;
+
+        uint64_t fnv(const uint8_t *data, size_t size)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < size; ++i)
+                h = (h ^ data[i]) * 1099511628211ull;
+            return h;
+        }
+
+        struct Q { float f[4]; int32_t i[4]; };
+        Q qw(const uint8_t *data, uint32_t address)
+        {
+            Q q;
+            std::memcpy(q.f, data + (address & 0x3FFu) * 16u, 16);
+            std::memcpy(q.i, data + (address & 0x3FFu) * 16u, 16);
+            return q;
+        }
+
+        // One bone: its clip matrix (4 column qwords at base + 296) split into the projection and the bone's
+        // view-space transform (scaled rotation sr, translation t); see tools/debug/vu1_scene_export.py split().
+        struct Bone { float sr[3][3]; float t[3]; Camera cam; float lightLocal[3]; bool ok; };
+
+        Bone bone(const uint8_t *data, uint32_t base)
+        {
+            Bone b{};
+            float m[4][4]; // m[row][column]
+            for (int c = 0; c < 4; ++c)
+            {
+                const Q col = qw(data, base + 296u + uint32_t(c));
+                for (int r = 0; r < 4; ++r)
+                    m[r][c] = col.f[r];
+            }
+            const float rw[3] = {m[3][0], m[3][1], m[3][2]};
+            const float tw = m[3][3];
+            const float sc = std::sqrt(rw[0] * rw[0] + rw[1] * rw[1] + rw[2] * rw[2]);
+            if (!(sc > 1e-6f))
+                return b;
+            const float u[3] = {rw[0] / sc, rw[1] / sc, rw[2] / sc};
+            auto dot = [&](int row) { return (m[row][0] * u[0] + m[row][1] * u[1] + m[row][2] * u[2]) / sc; };
+            const float cx = dot(0), cy = dot(1), za = dot(2);
+            float rx[3], ry[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                rx[k] = m[0][k] - cx * rw[k];
+                ry[k] = m[1][k] - cy * rw[k];
+            }
+            const float fx = std::sqrt(rx[0] * rx[0] + rx[1] * rx[1] + rx[2] * rx[2]) / sc;
+            const float fy = std::sqrt(ry[0] * ry[0] + ry[1] * ry[1] + ry[2] * ry[2]) / sc;
+            if (!(fx > 1e-6f) || !(fy > 1e-6f))
+                return b;
+            for (int k = 0; k < 3; ++k)
+            {
+                b.sr[0][k] = rx[k] / fx;
+                b.sr[1][k] = ry[k] / fy;
+                b.sr[2][k] = rw[k];
+            }
+            b.t[0] = (m[0][3] - cx * tw) / fx;
+            b.t[1] = (m[1][3] - cy * tw) / fy;
+            b.t[2] = tw;
+            b.cam = Camera{fx, fy, cx, cy, za, m[2][3] - za * tw};
+            for (int k = 0; k < 3; ++k)
+                b.lightLocal[k] = qw(data, base + 16u + uint32_t(k)).f[0];
+            b.ok = true;
+            return b;
+        }
+    } // namespace
+
+    bool isCharacterProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration)
+    {
+        if (pc != kEntry || !vuCode)
+            return false;
+        thread_local uint64_t s_generation = ~0ull;
+        thread_local const uint8_t *s_code = nullptr;
+        thread_local bool s_match = false;
+        if (codeGeneration != s_generation || vuCode != s_code)
+        {
+            s_generation = codeGeneration;
+            s_code = vuCode;
+            s_match = fnv(vuCode + kEntry, kEnd - kEntry) == kCodeHash;
+        }
+        return s_match;
+    }
+
+    bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out)
+    {
+        const uint32_t top = state.top & 0x3FFu;
+        const uint32_t count = uint32_t(qw(vuData, top + 3u).i[0]) & 0x7FFFu;
+        if (count == 0 || count > 256)
+            return false;
+        for (uint32_t k = 0; k < 4; ++k)
+            std::memcpy(&out.header[2 * k], vuData + ((top + k) & 0x3FFu) * 16u, 16);
+        out.vertices.clear();
+        out.vertices.reserve(count);
+        uint32_t p = top + 4u;
+        bool haveCamera = false;
+        float lightSum[3] = {}, lightWeight = 0;
+        for (uint32_t v = 0; v < count; ++v)
+        {
+            const Q h = qw(vuData, p++);
+            const int bones = h.i[3];
+            if (bones < 1 || bones > 3)
+                return false;
+            Vertex vx{};
+            vx.uv[0] = h.f[0];
+            vx.uv[1] = h.f[1];
+            vx.noKick = (h.i[2] & 0x8000) != 0;
+            for (int k = 0; k < bones; ++k)
+            {
+                const Q n = qw(vuData, p), pos = qw(vuData, p + 1u);
+                p += 2u;
+                const Bone b = bone(vuData, uint32_t(n.i[3]));
+                if (!b.ok)
+                    return false;
+                if (!haveCamera)
+                {
+                    out.camera = b.cam;
+                    haveCamera = true;
+                }
+                for (int r = 0; r < 3; ++r)
+                {
+                    vx.pos[r] += b.sr[r][0] * pos.f[0] + b.sr[r][1] * pos.f[1] + b.sr[r][2] * pos.f[2] + b.t[r] * pos.f[3];
+                    vx.normal[r] += b.sr[r][0] * n.f[0] + b.sr[r][1] * n.f[1] + b.sr[r][2] * n.f[2];
+                    // the bone-space light direction back to view space (R orthonormal: R * l)
+                    lightSum[r] += b.sr[r][0] * b.lightLocal[0] + b.sr[r][1] * b.lightLocal[1] + b.sr[r][2] * b.lightLocal[2];
+                }
+                lightWeight += 1.0f;
+            }
+            const float len = std::sqrt(vx.normal[0] * vx.normal[0] + vx.normal[1] * vx.normal[1] + vx.normal[2] * vx.normal[2]);
+            if (len > 1e-6f)
+                for (float &c : vx.normal)
+                    c /= len;
+            out.vertices.push_back(vx);
+        }
+        const float l = std::sqrt(lightSum[0] * lightSum[0] + lightSum[1] * lightSum[1] + lightSum[2] * lightSum[2]);
+        for (int k = 0; k < 3; ++k)
+        {
+            out.light[k] = l > 1e-6f ? lightSum[k] / l : 0.0f;
+            out.lightColor[k] = state.vf[12][k];
+            out.ambient[k] = state.vf[15][k];
+        }
+        (void)lightWeight;
+        return true;
+    }
+
+    Scene &Scene::instance()
+    {
+        static Scene scene;
+        return scene;
+    }
+
+    bool Scene::enabled()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_NATIVE_SCENE");
+            return v && v[0] == '1';
+        }();
+        return on;
+    }
+
+    void Scene::add(Batch &&batch)
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (batch.field != m_currentField)
+        {
+            if (m_currentField != UINT64_MAX)
+            {
+                m_completed.swap(m_current);
+                m_completedField = m_currentField;
+                m_completedFresh = true;
+            }
+            m_current.clear();
+            m_currentField = batch.field;
+            m_sequence = 0;
+        }
+        batch.sequence = m_sequence++;
+        m_current.push_back(std::move(batch));
+        ++m_seen;
+    }
+
+    bool Scene::takeCompletedField(std::vector<Batch> &out, uint64_t &field)
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (!m_completedFresh)
+            return false;
+        out.swap(m_completed);
+        m_completed.clear();
+        field = m_completedField;
+        m_completedFresh = false;
+        return true;
+    }
+} // namespace ps2x::native

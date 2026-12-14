@@ -1,4 +1,5 @@
 // Unit test for lifted VU1 microprograms in DW5XL battle.
+#include "runtime/native/native_scene.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_lift.h"
 #include "ps2_runtime.h"
@@ -614,6 +615,85 @@ void benchFast(const std::string &prefix, int count, int iterations)
               << ", cycle counts in " << cycleDiffs << ")\n";
 }
 
+// Issue 101: the native character decode (runtime/native/native_scene.h) against what the program draws: every
+// captured run of the character program is decoded, each vertex projected with the decoded camera, and compared
+// with the XYZ the program sent to the GS (12.4 fixed point; off-screen values wrap at 4096 pixels).
+void nativeCheck(const std::string &prefix, int count)
+{
+    int runs = 0, vertices = 0, within = 0;
+    double worst = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        const std::string stem = prefix + "." + std::to_string(capture);
+        const auto code = loadFile(stem + ".code"), image = loadFile(stem + ".data"), stateBytes = loadFile(stem + ".state");
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        if (!ps2x::native::isCharacterProgram(code.data(), initial.pc, uint64_t(capture) + 1u))
+            continue;
+        ps2x::native::Batch batch;
+        require(ps2x::native::decodeCharacterBatch(image.data(), initial, batch), "character run decodes");
+        PS2Runtime rt;
+        require(rt.memory().initialize(), "memory init");
+        std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+        uint8_t *data = rt.memory().getVU1Data();
+        std::memcpy(data, image.data(), 16384);
+        std::vector<uint8_t> gif;
+        auto &vu = rt.vu1();
+        vu.state() = initial;
+        vl::LiftAccess::captureGifForTest(vu, &gif);
+        vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), initial.pc, initial.top, initial.itop, 100000);
+        vl::LiftAccess::captureGifForTest(vu, nullptr);
+        // XYZF2 of each vertex: after the 4-word header packet, per vertex ST, RGBAQ, XYZF2 (PACKED).
+        std::vector<std::pair<int, int>> sent;
+        size_t off = 0;
+        while (off + 4 <= gif.size())
+        {
+            uint32_t size = 0;
+            std::memcpy(&size, gif.data() + off, 4);
+            off += 4;
+            const uint8_t *pk = gif.data() + off;
+            size_t p = 0;
+            while (p + 16 <= size)
+            {
+                uint64_t lo = 0, hi = 0;
+                std::memcpy(&lo, pk + p, 8);
+                std::memcpy(&hi, pk + p + 8, 8);
+                p += 16;
+                const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+                for (uint32_t l = 0; l < nloop; ++l)
+                    for (uint32_t r = 0; r < nreg; ++r, p += 16)
+                        if (((hi >> (4 * r)) & 15) == 4)
+                        {
+                            uint32_t xy[2];
+                            std::memcpy(&xy[0], pk + p, 4);
+                            std::memcpy(&xy[1], pk + p + 4, 4);
+                            sent.emplace_back(int(xy[0] & 0xFFFF), int(xy[1] & 0xFFFF));
+                        }
+                if ((lo >> 15) & 1)
+                    break;
+            }
+            off += size;
+        }
+        require(sent.size() == batch.vertices.size(), "one sent vertex per decoded vertex");
+        ++runs;
+        for (size_t i = 0; i < sent.size(); ++i)
+        {
+            const auto &v = batch.vertices[i];
+            const ps2x::native::Camera &c = batch.camera;
+            const double x = (c.fx * v.pos[0] / v.pos[2] + c.cx) * 16.0, y = (c.fy * v.pos[1] / v.pos[2] + c.cy) * 16.0;
+            auto wrap = [](double e) { return std::fabs(std::fmod(e + 32768.0 + 655360.0, 65536.0) - 32768.0); };
+            const double err = std::max(wrap(x - sent[i].first), wrap(y - sent[i].second)) / 16.0;
+            ++vertices;
+            within += err <= 1.0;
+            worst = std::max(worst, err);
+        }
+    }
+    std::cout << "native character decode: " << runs << " runs, " << within << "/" << vertices
+              << " vertices within 1 px of the program's output, worst " << worst << " px\n";
+    require(runs > 0 && within == vertices, "native decode matches the program");
+}
+
 // Issue 018: replays one saved run (PS2X_VU1_VERIFY_DUMP or PS2X_VU1_RUN_CAPTURE files) through the native code
 // and the interpreter and compares registers, flags, VU memory and the cycle count. Returns false on a difference.
 bool replayCaptured(const std::string &stem)
@@ -664,6 +744,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "benchcap")
         {
             benchCaptured(argv[2], std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 2000, argc >= 6);
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "nativecheck")
+        {
+            nativeCheck(argv[2], std::atoi(argv[3]));
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "benchfast")

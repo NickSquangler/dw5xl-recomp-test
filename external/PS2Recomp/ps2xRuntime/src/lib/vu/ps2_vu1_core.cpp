@@ -1,5 +1,6 @@
 #include "runtime/ps2_vu1.h"
 #include "../capture_key.h"
+#include "runtime/native/native_scene.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
@@ -2175,6 +2176,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             dump(".idle", &idle, 1);
             }
         }
+    }
+    // DW5XL fork, issue 101: the character batches as 3D meshes for the modern renderer.
+    if (m_unit == Unit::VU1 && memory && !m_verifyShadow && ps2x::native::Scene::enabled() &&
+        ps2x::native::isCharacterProgram(vuCode, m_state.pc, memory->getVU1CodeGeneration()))
+    {
+        ps2x::native::Batch batch;
+        batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
+        if (ps2x::native::decodeCharacterBatch(vuData, m_state, batch))
+            ps2x::native::Scene::instance().add(std::move(batch));
     }
     m_lastRunLifted = false;
     if (!m_verifyShadow && runLiftedChecked(vuCode, codeSize, vuData, dataSize, gs, memory))
