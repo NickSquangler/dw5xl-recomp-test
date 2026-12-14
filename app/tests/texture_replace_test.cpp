@@ -45,19 +45,25 @@ int main()
     {
         TextureName n{0x1234abcdull, 0, 0x00004d93u}, back;
         CHECK(GSTextureReplacer::fileName(n) == "1234abcd-00004d93.png");
-        CHECK(GSTextureReplacer::parseFileName("1234abcd-00004d93.png", back) && back == n);
+        // bit 14 (TCC in older PCSX2 versions) is dropped when reading, as PCSX2's RemoveUnusedBits does
+        CHECK(GSTextureReplacer::parseFileName("1234abcd-00004d93.png", back) && back.tex0Hash == n.tex0Hash &&
+              back.bits == 0x0d93u);
+        CHECK(GSTextureReplacer::parseFileName("1234abcd-00000d93.png", back) && back.bits == 0x0d93u);
+        // an upscaler's tag after the name is ignored
+        CHECK(GSTextureReplacer::parseFileName("1234abcd-00000d93_upscayl_8x_high-fidelity-4x.dds", back) &&
+              back.tex0Hash == 0x1234abcdull && back.bits == 0x0d93u);
         TextureName p{0xffeeddccbbaa9988ull, 0x0102030405060708ull, 0x00002513u};
         CHECK(GSTextureReplacer::fileName(p) == "ffeeddccbbaa9988-102030405060708-00002513.png");
         CHECK(GSTextureReplacer::parseFileName(GSTextureReplacer::fileName(p), back) && back == p);
         CHECK(!GSTextureReplacer::parseFileName("1234abcd-00004d93-mip1.png", back));   // mip levels: not used
         // region names: PCSX2's current -r<w>x<h>- and the older -r<SourceRegion bits>- (only width/height count)
         CHECK(GSTextureReplacer::parseFileName("1234abcd-r64x64-00004d93.png", back) && back.tex0Hash == 0x1234abcdull &&
-              back.clutHash == 0 && back.regionWidth == 64 && back.regionHeight == 64 && back.bits == 0x4d93u);
+              back.clutHash == 0 && back.regionWidth == 64 && back.regionHeight == 64 && back.bits == 0x0d93u);
         CHECK(GSTextureReplacer::parseFileName("1064590e18b8c785-5ef5da5c9df4eef2-r400000-00005dd4.dds", back) &&
-              back.clutHash == 0x5ef5da5c9df4eef2ull && back.regionWidth == 64 && back.regionHeight == 0 && back.bits == 0x5dd4u);
+              back.clutHash == 0x5ef5da5c9df4eef2ull && back.regionWidth == 64 && back.regionHeight == 0 && back.bits == 0x1dd4u);
         CHECK(GSTextureReplacer::parseFileName("102f131b9a3aba63-83a23cab3c0b61dd-r1cc01b800800000-00006a94.dds", back) &&
               back.regionWidth == 128 && back.regionHeight == 0x1cc - 0x1b8);   // 0x01cc01b8'00800000
-        CHECK(GSTextureReplacer::fileName(back) == "102f131b9a3aba63-83a23cab3c0b61dd-r128x20-00006a94.png");
+        CHECK(GSTextureReplacer::fileName(back) == "102f131b9a3aba63-83a23cab3c0b61dd-r128x20-00002a94.png");
         TextureName q;
         CHECK(GSTextureReplacer::parseFileName(GSTextureReplacer::fileName(back), q) && q == back);
         CHECK(!(q == p));
@@ -108,10 +114,10 @@ int main()
     CHECK(same);   // texels come back through the swizzle and the palette in index order
     TextureName again;
     CHECK(r->name(t8, 0x12345678ull, again) && again == n);   // TEXA is not part of an indexed texture's name
-    // TCC (TEX0 bit 34) is name bit 14, as in PCSX2: the same texels with TCC=1 end in ...-00005xxx
+    // TCC (TEX0 bit 34) is not part of the name, as in current PCSX2: one replacement serves both kinds of draw
     TextureName withTcc;
     CHECK(r->name(t8 | (1ull << 34), 0, withTcc));
-    CHECK(withTcc.tex0Hash == n.tex0Hash && withTcc.clutHash == n.clutHash && withTcc.bits == (n.bits | 0x4000u));
+    CHECK(withTcc == n);
 
     // the same texels elsewhere in memory: the same name (content, not place)
     r->memory().beginTransfer(upload(0x1400, 2, 0x13, 0, 0, 32, 32));

@@ -420,7 +420,10 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     // PCSX2's TEXTURE_FILENAME_(CLUT_)FORMAT_STRING and the region forms (GSTextureReplacements.cpp): the current
     // -r<width>x<height>- and the older -r<hex>- (a SourceRegion's 64 bits: only its width and height are the name).
     // Mip-level names ("-mip") are not used.
-    const std::string name = lower(file.substr(0, file.find('.')));
+    // Some packs add text after the name (an upscaler's "_upscayl_8x_..."): PCSX2 skips such files; here the part
+    // before the first underscore (never part of a PCSX2 name) is the name.
+    const std::string base = file.substr(0, file.find('.'));
+    const std::string name = lower(base.substr(0, base.find('_')));
     if (name.find("-mip") != std::string::npos) return false;
     std::vector<std::string> parts;
     size_t start = 0;
@@ -471,7 +474,7 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     else if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
         ok = true;
     if (!ok || (region && !regionWidth && !regionHeight)) return false;
-    out = {a, b, uint32_t(bits), regionWidth, regionHeight};
+    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight};   // bit 14: the old TCC (see name())
     return true;
 }
 
@@ -561,7 +564,10 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
     }
     out.tex0Hash = XXH3_64bits_digest(&st);
     out.clutHash = f.pal ? XXH3_64bits(pal.data(), pal.size() * 4u) : 0u;
-    out.bits = psm | (twl << 6) | (thl << 10) | (tcc << 14);   // TEX0 PSM, TW, TH, TCC (the packs' PCSX2 version)
+    // TEX0 PSM, TW, TH. Bit 14 was TCC in older PCSX2 versions; PCSX2 now leaves it out of names and clears it when
+    // it reads older files (TextureName::RemoveUnusedBits), so one replacement serves draws with and without TCC.
+    out.bits = psm | (twl << 6) | (thl << 10);
+    (void)tcc;
     if (f.expandsWithTexa) out.bits |= (ta0 << 15) | (uint32_t(aem) << 23) | (ta1 << 24);
     out.regionWidth = region.hasX ? uint32_t(uint16_t(region.maxX - region.minX)) : 0u;   // HashCacheKey: u16 of GetWidth
     out.regionHeight = region.hasY ? uint32_t(uint16_t(region.maxY - region.minY)) : 0u;
