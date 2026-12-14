@@ -367,10 +367,22 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
     for (float &x : u) x /= ul;
     const float v[3] = {d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]};
-    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
-    for (size_t i = 0; i + 3 < m_shadowCasters.size() + 1; i += 4)
+    // Phase 3: the casters near the characters (up to half as far again as the farthest of them) make the map, so
+    // its resolution stays on what is around the soldiers; farther buildings and trees cast no shadow.
+    const float reach = std::max(m_shadowCharactersFar * 1.5f, 1.0f);
+    m_shadowDraw.clear();
+    for (size_t i = 0; i + 12 <= m_shadowCasters.size(); i += 12)
     {
-        const float *p = &m_shadowCasters[i];
+        const float *t = &m_shadowCasters[i];
+        bool near = true;
+        for (int k = 0; k < 3; ++k) near = near && t[4 * k + 2] > 1e-3f && t[4 * k + 2] <= reach;
+        if (near) m_shadowDraw.insert(m_shadowDraw.end(), t, t + 12);
+    }
+    if (m_shadowDraw.empty()) return;
+    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    for (size_t i = 0; i + 4 <= m_shadowDraw.size(); i += 4)
+    {
+        const float *p = &m_shadowDraw[i];
         const float q[3] = {u[0] * p[0] + u[1] * p[1] + u[2] * p[2], v[0] * p[0] + v[1] * p[1] + v[2] * p[2],
                             d[0] * p[0] + d[1] * p[1] + d[2] * p[2]};
         for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], q[k]); hi[k] = std::max(hi[k], q[k]); }
@@ -381,6 +393,7 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     const float rows[12] = {u[0] / hu, u[1] / hu, u[2] / hu, -cu / hu, v[0] / hv, v[1] / hv, v[2] / hv, -cv / hv,
                             d[0] / range, d[1] / range, d[2] / range, -d0 / range};
     std::memcpy(m_shadow.rows, rows, sizeof(rows));
+    m_shadow.range = range;
     m_shadow.valid = true;
 }
 
@@ -423,6 +436,8 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
         m_field = draw.mesh->field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
+        m_shadowCharactersFar = m_charactersFar;
+        m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
     }
@@ -561,10 +576,16 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     }
     m_stats.triangles += draw.triangles.size();
     ++m_stats.draws;
-    if (native::Scene::shadows() && character)   // the world gets its shadows from the ground pass (phase 3)
+    // Shadows: characters, buildings, trees and fences cast them (the terrain only receives: the ground pass). Characters
+    // receive them while drawn; the world drawn before the first character group gets them from the ground pass,
+    // the world drawn after it (flag 19) as the ground does.
+    if (native::Scene::shadows())
     {
-        for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
-        if (m_shadow.valid) d.push.flags |= 1u << 17;
+        if (draw.mesh->kind != native::Kind::Terrain)
+            for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
+        if (character)
+            for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
+        if (m_shadow.valid && (character || m_frameBuilt)) d.push.flags |= (1u << 17) | (character ? 0u : 1u << 19);
     }
     m_draws.push_back(std::move(d));
     return true;
@@ -616,10 +637,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         };
         ShadowBlock block{};
         std::memcpy(block.rows, m_shadow.rows, sizeof(block.rows));
-        block.params[0] = 0.6f;                         // the ground keeps 60 % of its light in a character's shadow
-        block.params[1] = 0.004f;                       // depth biases (of the casters' depth range)
+        block.params[0] = 0.6f;                         // the ground keeps 60 % of its light in a shadow
+        // depth biases (fractions of the casters' depth range): the phase 2 values, at most 2 and 6 view-space
+        // units once buildings make the range large (phase 3)
+        block.params[1] = std::min(0.004f, 2.0f / m_shadow.range);
         block.params[2] = 1.0f / float(kShadowSize);
-        block.params[3] = 0.015f;
+        block.params[3] = std::min(0.015f, 6.0f / m_shadow.range);
         const auto bindShadow = [&] {
             cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
@@ -668,13 +691,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         }
         if (ground && m_shadow.valid)
         {
-            // 0a. the shadow map: last frame's characters seen from the light
-            const VkDeviceSize bytes = m_shadowCasters.size() * sizeof(float);
+            // 0a. the shadow map: last frame's casters near the characters seen from the light
+            const VkDeviceSize bytes = m_shadowDraw.size() * sizeof(float);
             BufferCreateInfo binfo{};
             binfo.size = bytes;
             binfo.domain = BufferDomain::Host;
             binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-            BufferHandle casters = impl.device.create_buffer(binfo, m_shadowCasters.data());
+            BufferHandle casters = impl.device.create_buffer(binfo, m_shadowDraw.data());
             RenderPassInfo srp;
             srp.num_color_attachments = 0;
             srp.depth_stencil = &impl.shadowMap->get_view();
@@ -692,7 +715,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_vertex_binding(0, *casters, 0, 16);
             cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
             cmd.push_constants(m_shadow.rows, 0, sizeof(m_shadow.rows));
-            cmd.draw(uint32_t(m_shadowCasters.size() / 4u));
+            cmd.draw(uint32_t(m_shadowDraw.size() / 4u));
             cmd.end_render_pass();
             fullBarrier();
             // 0b. the ground: every pixel drawn so far, through its Z, against the shadow map

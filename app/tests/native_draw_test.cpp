@@ -347,7 +347,8 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
 }
 // Phase 2 shadows: frame 1 draws a floating quad natively (it becomes the caster); frame 2 draws a flat ground with
 // the GS, then the quad again: the ground behind the quad, along the light, must darken (only with SHADOWS on).
-std::vector<uint32_t> shadowFrame(bool on)
+// building (phase 3): the quad is a building; a small character in the top right corner starts the ground pass
+std::vector<uint32_t> shadowFrame(bool on, bool building = false)
 {
     ps2x::native::Scene::setShadows(on);
     ps2x::native::Scene::setAmbientOcclusion(false);
@@ -381,22 +382,31 @@ std::vector<uint32_t> shadowFrame(bool on)
                 b.Submit(p);
             }
         }
-        auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
-        mesh->field = field;
-        mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;   // towards the light: right of the camera
-        GSNativeDraw draw;
-        draw.mesh = mesh;
-        const uint16_t ends[] = {2, 3};
-        for (uint16_t e : ends)
+        const std::vector<StripVertex> small = {{240.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
+                                                {240.f, 12.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
+                                                {247.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
+                                                {247.f, 12.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false}};
+        for (int part = 0; part < (building ? 2 : 1); ++part)
         {
-            GSPrimitiveBatch p{};
-            p.state = drawState(fb, zb);
-            p.vertexCount = 3;
-            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(quad[e - 2 + i]);
-            draw.triangles.push_back(p);
-            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+            const std::vector<StripVertex> &shape = part == 0 ? quad : small;
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(shape));
+            mesh->field = field;
+            if (building && part == 0) mesh->kind = ps2x::native::Kind::Building;
+            mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;   // towards the light: right of the camera
+            GSNativeDraw draw;
+            draw.mesh = mesh;
+            const uint16_t ends[] = {2, 3};
+            for (uint16_t e : ends)
+            {
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb, zb);
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(shape[e - 2 + i]);
+                draw.triangles.push_back(p);
+                draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+            }
+            CHECK(b.SubmitNative(draw));
         }
-        CHECK(b.SubmitNative(draw));
         b.Flush();
     }
     std::vector<uint8_t> mem;
@@ -511,9 +521,9 @@ void occlusionChecks()
     CHECK(openChanged == 0u && topChanged == 0u);
 }
 
-void shadowChecks()
+void shadowChecks(bool building = false)
 {
-    const std::vector<uint32_t> off = shadowFrame(false), on = shadowFrame(true);
+    const std::vector<uint32_t> off = shadowFrame(false, building), on = shadowFrame(true, building);
     if (off.empty() || on.empty()) return;
     // the quad (x 0.89..1.42, y 0.53..1.07 units at depth 8.9) sits 7.1 units in front of the ground (depth 16); the
     // light leans 0.05 to the right, so its shadow covers x and y 0.53..1.07 units on the ground: 33..67 px
@@ -530,7 +540,8 @@ void shadowChecks()
             if (x >= 200 || y >= 160)
                 changedFar += c != a;
         }
-    std::printf("shadows: %u/%u ground pixels behind the quad darkened, %u changed far from it\n", shadowed, region, changedFar);
+    std::printf("shadows%s: %u/%u ground pixels behind the quad darkened, %u changed far from it\n", building ? " (the quad a building)" : "",
+                shadowed, region, changedFar);
     CHECK(shadowed * 10u >= region * 9u);
     CHECK(changedFar == 0u);
 }
@@ -559,6 +570,7 @@ int main()
         vulkanChecks(false, false, 0, true, true, true);    // its game colours replaced by the world lighting
         vulkanChecks(false, false, 0, true, true, false, true);   // trees and fences: their colours stay
         shadowChecks();
+        shadowChecks(true);   // phase 3: buildings cast shadows too
         occlusionChecks();
         bounceChecks();
     }

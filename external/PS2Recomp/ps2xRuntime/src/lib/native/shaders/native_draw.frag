@@ -33,7 +33,8 @@ layout(push_constant) uniform Registers
 	vec2 scale;
 	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11 clamp S, 12 clamp T,
 	                    // 13-14 blend factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows,
-	                    // 18 world lighting (the vertex colour is the program's input colour)
+	                    // 18 world lighting (the vertex colour is the program's input colour),
+	                    // 19 world drawn after the ground pass: shadowed as the ground is
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -59,7 +60,7 @@ void main()
 		float len = length(vNormal);
 		vec3 n = len > 1e-6 ? vNormal * (vNormalLength / len) : vec3(0.0);
 		float nl = max(dot(n, registers.light.xyz), 0.0);
-		if (flag(17))
+		if (flag(17) && !flag(19))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
 		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
 			cv.rgb = min(floor(cv.rgb * (registers.ambient.rgb + registers.light_color.rgb * nl)), registers.max_color.rgb);
@@ -95,8 +96,8 @@ void main()
 			c.a = tcc ? (tfx == 2u ? min(ct.a + cv.a, 255.0) : ct.a) : cv.a;
 		}
 	}
-	if (flag(17) && !flag(16))
-		c.rgb *= mix(shadow.params.x, 1.0, shadow_lit());   // corner colours: darkened as the ground is
+	if (flag(17) && (!flag(16) || flag(19)))
+		c.rgb *= mix(shadow.params.x, 1.0, shadow_lit());   // corner colours, and the world (19): darkened as the ground is
 	c = floor(c);   // the GS works in whole 8-bit steps
 
 	if (flag(4))

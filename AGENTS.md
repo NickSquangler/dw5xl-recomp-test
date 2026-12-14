@@ -260,7 +260,7 @@ a glTF scene in view space; `tools/debug/vu1_da28_check.py` checks the decoded i
 `tools/native_shaders.sh <parallel-gs checkout>`); `PS2X_NATIVE_POSITIONS=ps2` takes positions from the PS2 output
 instead of the 3D mesh (A/B); `[native]` counts with `PS2X_STATS=1`. PC SETTINGS -> GRAPHICS -> NEW RENDERER
 switches it live (dw5xl.ini `new_renderer`); the RENDERER page also has SHADING (per-pixel lighting, `smooth_lighting`)
-and SHADOWS (`shadows`: last frame's characters seen from the game's light make a shadow map; at a frame's first
+and SHADOWS (`shadows`: last frame's characters (phase 3: also buildings, trees and fences near them) seen from the game's light make a shadow map; at a frame's first
 character group the ground gets the shadows through its Z, then the characters receive them), OCCLUSION
 (`occlusion`, screen-space ambient occlusion) and BOUNCE LIGHT (`bounce_light`, screen-space one-bounce global
 illumination), both over what the GS drew before the characters (shaders `native_ao.comp`, `native_gi.comp`). Issue 101 phase 3: WORLD (`native_terrain`, `native_buildings`, `native_props` in dw5xl.ini) also draws the terrain program (0x0800), two building programs (0x2400) and the trees/fences program (0x0800, unlit), recognised by their code (`isWorldProgram`), natively; `dw5xl_vu1_lift_test worldcheck <capture prefix> <count>` checks their decode against what the programs send. A GS recording made with it on keeps each native batch whole

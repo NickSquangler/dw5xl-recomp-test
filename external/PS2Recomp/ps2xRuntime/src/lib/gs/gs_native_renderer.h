@@ -81,13 +81,17 @@ private:
         bool ao = false;             // ambient occlusion on the ground
         bool gi = false;             // bounce light (screen-space global illumination) on the ground
         float rows[12] = {};         // view -> shadow map x, y (-1..1), depth (0..1)
+        float range = 1.0f;          // the casters' depth range (view-space units), for the biases
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)
         float ofx = 0, ofy = 0;
         float camera[6] = {};
     };
     uint64_t m_field = ~0ull;
     bool m_frameBuilt = false;   // this field's ground passes are set up (at its first character draw)
-    std::vector<float> m_casters, m_shadowCasters;   // xyzw per vertex, 3 per triangle
+    // xyzw per vertex, 3 per triangle: this frame's casters (characters; phase 3 also buildings, trees and fences),
+    // last frame's, and those of last frame's that make this frame's shadow map (near the characters)
+    std::vector<float> m_casters, m_shadowCasters, m_shadowDraw;
+    float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
 };
