@@ -37,7 +37,7 @@ public:
 
     struct Stats
     {
-        uint64_t draws = 0, refused = 0, groups = 0, triangles = 0, shadowFrames = 0;
+        uint64_t draws = 0, refused = 0, groups = 0, triangles = 0, shadowFrames = 0, aoFrames = 0, giFrames = 0;
     };
     const Stats &stats() const { return m_stats; }
 
@@ -65,7 +65,7 @@ private:
     };
     struct Draw;
     struct Impl;
-    void buildShadowFrame(const GSContext &c, const native::Batch &mesh);
+    void buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi);
     std::unique_ptr<Impl> m_impl;
     std::vector<Draw> m_draws;
     Target m_target{};
@@ -77,7 +77,9 @@ private:
     struct ShadowFrame
     {
         bool valid = false;          // a shadow map for this frame (casters from the last one)
-        bool groundPending = false;  // the ground pass still to do (the first group of the frame)
+        bool groundPending = false;  // the ground passes still to do (the first group of the frame)
+        bool ao = false;             // ambient occlusion on the ground
+        bool gi = false;             // bounce light (screen-space global illumination) on the ground
         float rows[12] = {};         // view -> shadow map x, y (-1..1), depth (0..1)
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)
         float ofx = 0, ofy = 0;

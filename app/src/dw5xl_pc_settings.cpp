@@ -594,7 +594,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {2, 3, 5, 2, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 0};
+constexpr int kValueCount[kRows] = {2, 3, 5, 2, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -624,7 +624,7 @@ bool input(Input in)
     Snapshot &s = g_state;
     const Snapshot before = s;
     int *value[kRows] = {&s.values.vsync, &s.values.resolution, &s.values.antiAliasing, &s.values.display, &s.values.showFps, &s.values.aspect, &s.values.fov, &s.values.upscaler,
-                         &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, nullptr};
+                         &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, nullptr};
     const int rows = s.page == PageMenu ? kMenuChoices : pageRows(s.page);
     int *current = s.page == PageMenu ? nullptr : value[kPages[s.page - 1][s.row]];
     const int count = s.page == PageMenu ? 0 : kValueCount[kPages[s.page - 1][s.row]];
@@ -641,7 +641,8 @@ bool input(Input in)
                     : row == RowDisplay ? defaults.display : row == RowShowFps ? defaults.showFps : row == RowAspect ? defaults.aspect : row == RowFov ? defaults.fov
                     : row == RowC1Speed ? defaults.c1Speed : row == RowRunSpeed ? defaults.runSpeed
                     : row == RowNewRenderer ? defaults.newRenderer : row == RowLighting ? defaults.lighting
-                    : row == RowShadows ? defaults.shadows : defaults.upscaler;
+                    : row == RowShadows ? defaults.shadows : row == RowOcclusion ? defaults.occlusion
+                    : row == RowBounce ? defaults.bounce : defaults.upscaler;
             s.changed = true;
         }
         break;
@@ -1073,7 +1074,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {18, "SOUND TEST"}, {19, "SAVE"}, {20, "LOAD"}, {22, "ENDING - WEI"}, {23, "ENDING - WU"}, {24, "ENDING - SHU"},
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RENDER SCALE", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
-                                                     "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS"};
+                                                     "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS", "OCCLUSION", "BOUNCE LIGHT"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1085,8 +1086,10 @@ const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How 
                             "Charge attack 1 (Triangle from standing or running): its speed, hits included.",
                             "Your character's running speed.",
                             "Draws the characters with the PC renderer (test: they should look as before).",
-                            "With NEW RENDERER: lights the characters at every pixel, not only at their corners (smoother).",
-                            "With NEW RENDERER: the characters cast shadows from the sun on the ground and on each other.",
+                            "Lights the characters at every pixel, not only at their corners (NEW RENDERER).",
+                            "Characters cast shadows from the sun on the ground and each other (NEW RENDERER).",
+                            "Soft darkening in corners and where things meet (NEW RENDERER).",
+                            "Light bounces off nearby surfaces and tints them (NEW RENDERER).",
                             "Restores this page's settings."};
 constexpr uint32_t kScales[3] = {1, 2, 4}, kSamples[5] = {1, 2, 4, 8, 16};
 
@@ -1511,6 +1514,10 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("smooth_lighting", s.values.lighting == 0 ? "on" : "off");
     ps2x::native::Scene::setShadows(s.values.shadows == 0);
     ps2x::settings::saveText("shadows", s.values.shadows == 0 ? "on" : "off");
+    ps2x::native::Scene::setAmbientOcclusion(s.values.occlusion == 0);
+    ps2x::settings::saveText("occlusion", s.values.occlusion == 0 ? "on" : "off");
+    ps2x::native::Scene::setGlobalIllumination(s.values.bounce == 0);
+    ps2x::settings::saveText("bounce_light", s.values.bounce == 0 ? "on" : "off");
     clearChanged();
 }
 }
@@ -1562,6 +1569,8 @@ void drawOverlay()
         v.newRenderer = ps2x::native::Scene::drawNative() ? 0 : 1;
         v.lighting = ps2x::native::Scene::perPixelLighting() ? 0 : 1;
         v.shadows = ps2x::native::Scene::shadows() ? 0 : 1;
+        v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
+        v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
         setValues(v);
         s = snapshot();
     }
@@ -1632,7 +1641,7 @@ void drawOverlay()
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
-                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows};
+                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce};
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
@@ -1649,7 +1658,7 @@ void drawOverlay()
         const int count = r == RowScale || r == RowAspect ? 3 : r == RowAntiAliasing ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
-            if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || (r == RowAntiAliasing && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing)
+            if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || (r == RowAntiAliasing && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing)
                 const Tex &t = A.onOff[r == RowAntiAliasing ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {

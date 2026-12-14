@@ -10,9 +10,10 @@ namespace dw5xl::pcsettings {
 // UPSCALER (ON, OFF: NVIDIA Image Scaling to the window), C1 SPEED (100 %..200 %) and RUN SPEED (100 %..150 %) in 5 % steps (the players' characters,
 // dw5xl_player_speed.h), NEW RENDERER (ON, OFF: characters drawn by the fork's native renderer, issue 101),
 // SHADING (ON, OFF: that renderer lights them per pixel, issue 101 phase 2), SHADOWS (ON, OFF: characters cast
-// real-time shadows), DEFAULT (its page only). Values are indices into those lists.
+// real-time shadows), OCCLUSION (ON, OFF: ambient occlusion), BOUNCE LIGHT (ON, OFF: screen-space global
+// illumination), DEFAULT (its page only). Values are indices into those lists.
 enum Row { RowVsync, RowScale, RowAntiAliasing, RowDisplay, RowShowFps, RowAspect, RowFov, RowUpscaler, RowC1Speed, RowRunSpeed,
-           RowNewRenderer, RowLighting, RowShadows, RowDefault };
+           RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowDefault };
 constexpr int kRows = RowDefault + 1, kLabelRows = RowDefault, kFovValues = 11, kFovDefault = 4;
 constexpr int kC1Values = 21, kC1Default = 5, kRunValues = 11, kRunDefault = 4;   // 125 %, 120 %
 inline int speedPercent(int index) { return 100 + index * 5; }
@@ -23,7 +24,7 @@ constexpr int kPageRows = 6, kMenuChoices = 4;
 constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowUpscaler, RowFov, RowDefault, RowDefault},
                                                  {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault},
                                                  {RowC1Speed, RowRunSpeed, RowDefault, RowDefault, RowDefault, RowDefault},
-                                                 {RowNewRenderer, RowLighting, RowShadows, RowDefault, RowDefault, RowDefault}};
+                                                 {RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowDefault}};
 constexpr int pageRows(int page)
 {
     int n = 0;
@@ -31,11 +32,11 @@ constexpr int pageRows(int page)
     return n + 1;
 }
 static_assert(pageRows(PageGraphics) == 5 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 3 &&
-              pageRows(PageRenderer) == 4);
+              pageRows(PageRenderer) == 6);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 1, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
-                c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0; };   // the new renderer OFF until it is verified
+                c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0, occlusion = 0, bounce = 0; };   // the new renderer OFF until it is verified
 // Options: opened from the game's Options menu (the game runs the screen). InPlay: opened with Esc or Back held
 // during play; the game is paused and its input blocked, the window thread runs the screen.
 enum class Mode { Closed, Options, InPlay };

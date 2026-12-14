@@ -209,6 +209,8 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
 {
     ps2x::native::Scene::setPerPixelLighting(lit);
     ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
     GSVulkanBackend b;
     std::vector<uint8_t> vram(4u << 20);
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
@@ -332,6 +334,8 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
 std::vector<uint32_t> shadowFrame(bool on)
 {
     ps2x::native::Scene::setShadows(on);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
     ps2x::native::Scene::setPerPixelLighting(false);
     GSVulkanBackend b;
     std::vector<uint8_t> vram(4u << 20);
@@ -388,6 +392,109 @@ std::vector<uint32_t> shadowFrame(bool on)
     return out;
 }
 
+// Phase 2 ambient occlusion: a GS-drawn floor (view depth 1000, 1 px = 1 unit) with a box 20 units nearer at
+// x 120..200; one native draw starts the frame's ground passes. The floor right next to the box darkens; open floor
+// and the box's flat top stay as they are.
+// (also bounce light: gi with a red box)
+std::vector<uint32_t> occlusionFrame(bool on, bool gi = false)
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(on && !gi);
+    ps2x::native::Scene::setGlobalIllumination(on && gi);
+    ps2x::native::Scene::setPerPixelLighting(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return {}; }
+    const uint32_t fb = 0, zb = 100, floorZ = 8000u, boxZ = 8163u;   // depth 8e6 / Z: 1000 and 980
+    GSDrawState s = drawState(fb, zb);
+    s.context.test = (1ull << 16) | (2ull << 17);   // GEQUAL: the box covers the floor
+    s.prim.type = GS_PRIM_TRIANGLE;
+    const auto rect = [&](float x0, float y0, float x1, float y1, uint32_t z, uint8_t shade, uint8_t g = 0) {
+        const uint8_t r = shade, gg = g ? g : shade, bb = g ? g : shade;
+        const StripVertex q[4] = {{x0, y0, z, r, gg, bb, 128}, {x1, y0, z, r, gg, bb, 128},
+                                  {x0, y1, z, r, gg, bb, 128}, {x1, y1, z, r, gg, bb, 128}};
+        const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+        for (auto &t : tris)
+        {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[i]]);
+            b.Submit(p);
+        }
+    };
+    rect(0, 0, 256, 192, floorZ, gi ? 90 : 120);
+    if (gi) rect(120, 40, 200, 150, boxZ, 230, 30);   // a bright red box
+    else rect(120, 40, 200, 150, boxZ, 160);
+    // the camera of the test meshes is fx 1000, zb 8e6; a small native quad in a corner starts the ground passes
+    const std::vector<StripVertex> quad = {{230.f, 5.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {230.f, 15.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {250.f, 5.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {250.f, 15.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
+    mesh->field = 1;
+    GSNativeDraw draw;
+    draw.mesh = mesh;
+    for (uint16_t e : {uint16_t(2), uint16_t(3)})
+    {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zb);
+        p.vertexCount = 3;
+        for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(quad[e - 2 + i]);
+        draw.triangles.push_back(p);
+        draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+    }
+    CHECK(b.SubmitNative(draw));
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    std::vector<uint32_t> out(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    return out;
+}
+
+void bounceChecks()
+{
+    const std::vector<uint32_t> off = occlusionFrame(false, true), on = occlusionFrame(true, true);
+    if (off.empty() || on.empty()) return;
+    uint32_t reddened = 0, count = 0, openChanged = 0, topChanged = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const uint32_t a = off[y * 256u + x], c = on[y * 256u + x];
+            const int dr = int(c & 0xFFu) - int(a & 0xFFu), dg = int((c >> 8) & 0xFFu) - int((a >> 8) & 0xFFu);
+            if (x >= 100 && x <= 117 && y >= 70 && y <= 120) { ++count; reddened += dr >= 4 && dr > dg; }
+            if (x <= 40 && y >= 40 && y <= 150) openChanged += c != a;
+            if (x >= 150 && x <= 170 && y >= 80 && y <= 110) topChanged += c != a;
+        }
+    std::printf("bounce light: %u/%u floor pixels beside the red box turned redder, %u changed on open floor, %u on the box top\n",
+                reddened, count, openChanged, topChanged);
+    CHECK(reddened * 10u >= count * 9u);
+    CHECK(openChanged == 0u && topChanged == 0u);
+}
+
+void occlusionChecks()
+{
+    const std::vector<uint32_t> off = occlusionFrame(false), on = occlusionFrame(true);
+    if (off.empty() || on.empty()) return;
+    uint32_t nearBox = 0, nearCount = 0, openChanged = 0, topChanged = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const uint32_t a = off[y * 256u + x] & 0xFFu, c = on[y * 256u + x] & 0xFFu;
+            if (x >= 106 && x <= 117 && y >= 70 && y <= 120) { ++nearCount; nearBox += c * 100u < a * 95u; }   // > 5 % darker
+            if (x <= 60 && y >= 40 && y <= 150) openChanged += c != a;
+            if (x >= 150 && x <= 170 && y >= 80 && y <= 110) topChanged += c != a;
+        }
+    std::printf("occlusion: %u/%u floor pixels beside the box darkened, %u changed on open floor, %u on the box top\n",
+                nearBox, nearCount, openChanged, topChanged);
+    CHECK(nearBox * 10u >= nearCount * 9u);
+    CHECK(openChanged == 0u && topChanged == 0u);
+}
+
 void shadowChecks()
 {
     const std::vector<uint32_t> off = shadowFrame(false), on = shadowFrame(true);
@@ -433,6 +540,8 @@ int main()
         vulkanChecks(false, true, 1, true);
         vulkanChecks(false, false, 0, true, true);
         shadowChecks();
+        occlusionChecks();
+        bounceChecks();
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

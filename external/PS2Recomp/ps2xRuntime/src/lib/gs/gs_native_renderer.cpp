@@ -78,8 +78,11 @@ struct ApplyPush
     uint32_t size[2];
     uint32_t fbp, fbw, fpsm, zbp, zpsm, numSamples, vramWords, xLog2, yLog2;
     float ofx, ofy, fx, fy, cx, cy, za, zb;
+    float aoRadius, aoStrength;
+    float giRadius, giStrength;
+    uint32_t giStep;
 };
-static_assert(sizeof(ApplyPush) == 84, "ApplyPush must match native_shadow_apply.comp");
+static_assert(sizeof(ApplyPush) == 104, "ApplyPush must match native_apply_common.h");
 // The shadow uniform block (native_draw.frag, native_shadow_apply.comp): rows, then strength, ground bias, texel,
 // character bias.
 struct ShadowBlock
@@ -97,6 +100,23 @@ ResourceLayout shadowApplyLayout()
     l.sets[0].uniform_buffer_mask = 4u;
     l.sets[0].fp_mask = 2u;
     for (int i = 0; i < 3; ++i) l.sets[0].meta[i].array_size = 1;
+    l.push_constant_size = sizeof(ApplyPush);
+    return l;
+}
+ResourceLayout aoLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 1u;
+    l.sets[0].meta[0].array_size = 1;
+    l.push_constant_size = sizeof(ApplyPush);
+    return l;
+}
+ResourceLayout giLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 3u;   // VRAM, the scratch buffer
+    l.sets[0].meta[0].array_size = 1;
+    l.sets[0].meta[1].array_size = 1;
     l.push_constant_size = sizeof(ApplyPush);
     return l;
 }
@@ -181,7 +201,7 @@ struct NativeRenderer::Draw
 struct NativeRenderer::Impl
 {
     Device &device;
-    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr;
+    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr;
     ImageHandle shadowMap;
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
@@ -202,7 +222,10 @@ struct NativeRenderer::Impl
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
-        const ResourceLayout sal = shadowApplyLayout(), svl = shadowVertexLayout(), sfl{};
+        const ResourceLayout sal = shadowApplyLayout(), svl = shadowVertexLayout(), sfl{}, aol = aoLayout();
+        ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &aol));
+        const ResourceLayout gil = giLayout();
+        gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &gil));
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &sal));
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
@@ -320,11 +343,24 @@ void NativeRenderer::samplePosition(uint32_t s, uint32_t xLog2, uint32_t yLog2, 
 
 // An orthographic view from the game's light over last frame's characters: rows map view space to the shadow
 // map's x, y (-1..1) and depth (0..1 over the casters, nearest to the light first).
-void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &mesh)
+void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi)
 {
+    // the frame: its rectangle and camera, for the ground passes (bounce light, ambient occlusion, shadows)
+    if (!(mesh.camera.fx != 0.0f) || !(mesh.camera.zb != 0.0f) || !(shadows || ao || gi)) return;
+    m_shadow.gi = gi;
+    m_shadow.frame[0] = c.scissor.x0; m_shadow.frame[1] = c.scissor.y0;
+    m_shadow.frame[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
+    m_shadow.frame[3] = c.scissor.y1;
+    m_shadow.ofx = c.xyoffset.ofx / 16.0f;
+    m_shadow.ofy = c.xyoffset.ofy / 16.0f;
+    const float cam[6] = {mesh.camera.fx, mesh.camera.fy, mesh.camera.cx, mesh.camera.cy, mesh.camera.za, mesh.camera.zb};
+    std::memcpy(m_shadow.camera, cam, sizeof(cam));
+    m_shadow.ao = ao;
+    m_shadow.groundPending = true;
+    if (!shadows) return;
     float L[3] = {mesh.light[0], mesh.light[1], mesh.light[2]};
     const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
-    if (!(ll > 1e-6f) || !(mesh.camera.fx != 0.0f) || !(mesh.camera.zb != 0.0f)) return;
+    if (!(ll > 1e-6f)) return;
     const float d[3] = {-L[0] / ll, -L[1] / ll, -L[2] / ll};   // the way the light travels
     const float a[3] = {std::fabs(d[1]) < 0.9f ? 0.0f : 1.0f, std::fabs(d[1]) < 0.9f ? 1.0f : 0.0f, 0.0f};
     float u[3] = {a[1] * d[2] - a[2] * d[1], a[2] * d[0] - a[0] * d[2], a[0] * d[1] - a[1] * d[0]};
@@ -345,15 +381,7 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     const float rows[12] = {u[0] / hu, u[1] / hu, u[2] / hu, -cu / hu, v[0] / hv, v[1] / hv, v[2] / hv, -cv / hv,
                             d[0] / range, d[1] / range, d[2] / range, -d0 / range};
     std::memcpy(m_shadow.rows, rows, sizeof(rows));
-    m_shadow.frame[0] = c.scissor.x0; m_shadow.frame[1] = c.scissor.y0;
-    m_shadow.frame[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
-    m_shadow.frame[3] = c.scissor.y1;
-    m_shadow.ofx = c.xyoffset.ofx / 16.0f;
-    m_shadow.ofy = c.xyoffset.ofy / 16.0f;
-    const float cam[6] = {mesh.camera.fx, mesh.camera.fy, mesh.camera.cx, mesh.camera.cy, mesh.camera.za, mesh.camera.zb};
-    std::memcpy(m_shadow.camera, cam, sizeof(cam));
     m_shadow.valid = true;
-    m_shadow.groundPending = true;
 }
 
 bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
@@ -395,8 +423,9 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
         m_shadow = {};
-        if (native::Scene::shadows() && !m_shadowCasters.empty())
-            buildShadowFrame(draw.triangles.front().state.context, *draw.mesh);
+        buildShadowFrame(draw.triangles.front().state.context, *draw.mesh,
+                         native::Scene::shadows() && !m_shadowCasters.empty(), native::Scene::ambientOcclusion(),
+                         native::Scene::globalIllumination());
         std::memcpy(m_light, draw.mesh->light, sizeof(m_light));
     }
 
@@ -532,7 +561,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     ++m_stats.groups;
     const Target t = m_target;
     // the frame's first group with shadows: the whole frame (the ground gets its shadows first)
-    const bool ground = m_shadow.valid && m_shadow.groundPending && t.zbp != ~0u && m_shadow.frame[0] <= m_shadow.frame[2] &&
+    const bool ground = m_shadow.groundPending && t.zbp != ~0u && m_shadow.frame[0] <= m_shadow.frame[2] &&
                         m_shadow.frame[1] <= m_shadow.frame[3];
     m_shadow.groundPending = false;
     if (ground)
@@ -580,7 +609,49 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
         };
-        if (ground)
+        ApplyPush ap{};
+        ap.base[0] = int32_t(x0); ap.base[1] = int32_t(y0);
+        ap.size[0] = w; ap.size[1] = h;
+        ap.fbp = t.fbp; ap.fbw = t.fbw; ap.fpsm = t.fpsm; ap.zbp = t.zbp; ap.zpsm = t.zpsm;
+        ap.numSamples = samples;
+        ap.vramWords = pass.vram_size / 4u;
+        ap.xLog2 = pass.sampling_rate_x_log2; ap.yLog2 = pass.sampling_rate_y_log2;
+        ap.ofx = m_shadow.ofx; ap.ofy = m_shadow.ofy;
+        ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
+        ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
+        // ambient occlusion: a radius of about a sixth of a soldier's height, at most 60 % darker
+        ap.aoRadius = 30.0f;
+        ap.aoStrength = 0.6f;
+        // one bounce of light from what is up to about half a soldier's height away
+        ap.giRadius = 80.0f;
+        ap.giStrength = 0.6f;
+        if (ground && m_shadow.gi && VkDeviceSize(w) * h * 4u <= impl.scratch->get_create_info().size)
+        {
+            // 0. bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
+            computeState(impl.gi);
+            cmd.set_storage_buffer(0, 0, *pass.vram);
+            cmd.set_storage_buffer(0, 1, *impl.scratch);
+            ap.giStep = 0;
+            cmd.push_constants(&ap, 0, sizeof(ap));
+            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            fullBarrier();
+            ap.giStep = 1;
+            cmd.push_constants(&ap, 0, sizeof(ap));
+            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            fullBarrier();
+            ++m_stats.giFrames;
+        }
+        if (ground && m_shadow.ao)
+        {
+            // 0. ambient occlusion of the ground, from its Z (before the shadows: they darken it further)
+            computeState(impl.ao);
+            cmd.set_storage_buffer(0, 0, *pass.vram);
+            cmd.push_constants(&ap, 0, sizeof(ap));
+            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            fullBarrier();
+            ++m_stats.aoFrames;
+        }
+        if (ground && m_shadow.valid)
         {
             // 0a. the shadow map: last frame's characters seen from the light
             const VkDeviceSize bytes = m_shadowCasters.size() * sizeof(float);
@@ -610,16 +681,6 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.end_render_pass();
             fullBarrier();
             // 0b. the ground: every pixel drawn so far, through its Z, against the shadow map
-            ApplyPush ap{};
-            ap.base[0] = int32_t(x0); ap.base[1] = int32_t(y0);
-            ap.size[0] = w; ap.size[1] = h;
-            ap.fbp = t.fbp; ap.fbw = t.fbw; ap.fpsm = t.fpsm; ap.zbp = t.zbp; ap.zpsm = t.zpsm;
-            ap.numSamples = samples;
-            ap.vramWords = pass.vram_size / 4u;
-            ap.xLog2 = pass.sampling_rate_x_log2; ap.yLog2 = pass.sampling_rate_y_log2;
-            ap.ofx = m_shadow.ofx; ap.ofy = m_shadow.ofy;
-            ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
-            ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
             computeState(impl.shadowApply);
             cmd.set_storage_buffer(0, 0, *pass.vram);
             bindShadow();

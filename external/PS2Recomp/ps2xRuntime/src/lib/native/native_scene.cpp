@@ -183,6 +183,12 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_shadows{true}; }
     bool Scene::shadows() { return g_shadows.load(std::memory_order_relaxed); }
     void Scene::setShadows(bool on) { g_shadows.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_ao{true}; }
+    bool Scene::ambientOcclusion() { return g_ao.load(std::memory_order_relaxed); }
+    void Scene::setAmbientOcclusion(bool on) { g_ao.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_gi{true}; }
+    bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
+    void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

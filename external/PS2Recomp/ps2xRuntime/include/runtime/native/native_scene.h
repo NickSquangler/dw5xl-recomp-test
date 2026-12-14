@@ -60,6 +60,12 @@ namespace ps2x::native
         // Phase 2: characters cast real-time shadows (default on)
         static bool shadows();
         static void setShadows(bool on);
+        // Phase 2: ambient occlusion on what the GS drew before the characters (default on)
+        static bool ambientOcclusion();
+        static void setAmbientOcclusion(bool on);
+        // Phase 2: one bounce of light between what is on screen (screen-space global illumination; default on)
+        static bool globalIllumination();
+        static void setGlobalIllumination(bool on);
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

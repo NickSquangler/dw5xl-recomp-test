@@ -261,7 +261,9 @@ a glTF scene in view space; `tools/debug/vu1_da28_check.py` checks the decoded i
 instead of the 3D mesh (A/B); `[native]` counts with `PS2X_STATS=1`. PC SETTINGS -> GRAPHICS -> NEW RENDERER
 switches it live (dw5xl.ini `new_renderer`); the RENDERER page also has SHADING (per-pixel lighting, `smooth_lighting`)
 and SHADOWS (`shadows`: last frame's characters seen from the game's light make a shadow map; at a frame's first
-character group the ground gets the shadows through its Z, then the characters receive them). A GS recording made with it on keeps each native batch whole
+character group the ground gets the shadows through its Z, then the characters receive them), OCCLUSION
+(`occlusion`, screen-space ambient occlusion) and BOUNCE LIGHT (`bounce_light`, screen-space one-bounce global
+illumination), both over what the GS drew before the characters (shaders `native_ao.comp`, `native_gi.comp`). A GS recording made with it on keeps each native batch whole
 (`SubmitNative` record): `dw5xl_gsrender <rec> vulkan <out> <ticks>` replays them as the PS2 triangles, `--native`
 through the native renderer, so one frame compares both ways (`tools/debug/compare_frames.py`). `PS2X_ALLOW_SOFTWARE_VULKAN=1` lets tools and
 tests use a CPU Vulkan driver (lavapipe; descriptor buffers off there), e.g. `ctest -R native_draw` in the cloud. Translator: `DW5XL_VU1_STATIC=all|none|<segments>` (static timing, default all);
