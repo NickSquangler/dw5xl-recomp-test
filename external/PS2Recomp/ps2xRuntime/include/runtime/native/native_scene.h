@@ -92,6 +92,8 @@ namespace ps2x::native
         // shadow maps drawn, and the fewest / most caster triangles in one (a map per game frame, all of the last
         // frame's casters near the characters: a frame split in two shows as a small map)
         std::atomic<uint64_t> shadowMaps{0};
+        // issue 101 M1: high-resolution pictures read from VRAM / written back to VRAM (each a full copy)
+        std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch

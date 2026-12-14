@@ -38,9 +38,23 @@ public:
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
-    bool pending() const { return !m_draws.empty(); }
+    bool pending() const { return !m_draws.empty() || m_needWriteBack; }
     // Draws everything queued (inside the GS stream, through GSInterface::native_draw).
     void flush(ParallelGS::GSInterface &gs);
+
+    // Issue 101 M1 step 2: every frame buffer the renderer draws into keeps a high-resolution picture (and its Z)
+    // between groups; VRAM gets it (resampled to paraLLEl-GS's samples) only when something else reads VRAM.
+    // Writes every picture newer than VRAM back (call before paraLLEl-GS draws, reads VRAM or shows it).
+    void writeBack(ParallelGS::GSInterface &gs);
+    bool hasNewerPictures() const { return m_dirtyPages.any(); }
+    // An upload into these VRAM pages: pictures there are written back first, then reloaded from VRAM when used.
+    void uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command);
+    // paraLLEl-GS draws this (after writeBack): pictures under its frame and Z buffers read VRAM again when next used.
+    void drawnElsewhere(const GSPrimitiveBatch &batch);
+    // VRAM pages changed (a local copy, a reset): pictures there are read again when next used.
+    void invalidatePages(const std::bitset<512> &pages);
+    // High-resolution pixels per PS2 pixel (the RENDER SCALE until the RESOLUTION setting; PS2X_NATIVE_SCALE wins).
+    void setScale(float k) { m_scale = k; }
 
     // PS2X_NATIVE_POSITIONS=ps2: positions from the PS2 output instead of the 3D mesh (A/B checks).
     static bool usePs2Positions();
@@ -85,6 +99,10 @@ private:
     std::vector<State> m_states;     // the GS state of each queued draw (consecutive equal ones share an entry)
     std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
+    std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
+    bool m_needWriteBack = false;    // a draw reads VRAM under such a picture: written back at the next flush
+    float m_scale = 1.0f;
+    void updateDirtyPages();
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;

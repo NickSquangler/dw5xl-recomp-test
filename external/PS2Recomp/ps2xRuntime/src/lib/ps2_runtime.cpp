@@ -752,7 +752,8 @@ namespace ps2x_dev
                 if (ps2x::native::Scene::enabled())
                     std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu "
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
-                                 "accepted=%llu refused=%llu (last at line %u) plain=%llu fallback=%llu groups=%llu drawCalls=%llu\n",
+                                 "accepted=%llu refused=%llu (last at line %u) plain=%llu fallback=%llu groups=%llu drawCalls=%llu "
+                                 "pictureLoads=%llu pictureStores=%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
                                  (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
@@ -761,7 +762,8 @@ namespace ps2x_dev
                                  n.lastKicks.load(), n.lastVertices.load(), (unsigned long long)n.accepted.load(),
                                  (unsigned long long)n.refused.load(), n.refuseLine.load(), (unsigned long long)n.plain.load(),
                                  (unsigned long long)n.fallback.load(), (unsigned long long)n.groups.load(),
-                                 (unsigned long long)n.drawCalls.load());
+                                 (unsigned long long)n.drawCalls.load(), (unsigned long long)n.pictureLoads.load(),
+                                 (unsigned long long)n.pictureStores.load());
             }
             statsStart = now;
             statsTick = tick;

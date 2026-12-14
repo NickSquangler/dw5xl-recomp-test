@@ -51,14 +51,14 @@ static_assert(sizeof(VramPush) == 76, "VramPush must match native_common.h");
 
 // Issue 101 M1: high-resolution pixels per PS2 pixel. DW5XL-DEBUG: PS2X_NATIVE_SCALE=<k> overrides it (experiments;
 // the window still shows paraLLEl-GS's scanout until the present step).
-float nativeScale(uint32_t grid)
+float nativeScale(float base)
 {
     static const float forced = [] {
         const char *v = std::getenv("PS2X_NATIVE_SCALE");
         const float k = v ? float(std::atof(v)) : 0.0f;
         return k > 0.0f && k <= 16.0f ? k : 0.0f;
     }();
-    return forced > 0.0f ? forced : float(grid);
+    return forced > 0.0f ? forced : std::max(1.0f, base);
 }
 
 ResourceLayout computeLayout()
@@ -254,6 +254,122 @@ struct NativeRenderer::Impl
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     SamplerHandle filtered[5];         // M2: trilinear HD-texture samplers with 1, 2, 4, 8, 16 anisotropic taps
+
+    // M1 step 2: a frame buffer's high-resolution picture, kept between groups.
+    struct Surface
+    {
+        uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = ~0u, zpsm = 0;
+        uint32_t pw = 0, ph = 0;      // the PS2 pixels it covers, from (0, 0)
+        float k = 1.0f;               // high-resolution pixels per PS2 pixel
+        uint32_t W = 0, H = 0;
+        ImageHandle color, depth;
+        bool valid = false;           // holds VRAM's content (or newer)
+        bool dirty = false;           // newer than VRAM
+        std::bitset<512> pages;       // its colour and Z pages
+    };
+    std::vector<Surface> surfaces;
+
+    static void computeProgram(CommandBuffer &cmd, Program *program)
+    {
+        // paraLLEl-GS leaves its own pipeline state (subgroup size control, specialization constants) set
+        cmd.set_program(program);
+        cmd.enable_subgroup_size_control(false);
+        cmd.set_subgroup_size_log2(false, 0, 0);
+        cmd.set_specialization_constant_mask(0);
+    }
+    static void barrierAll(CommandBuffer &cmd)
+    {
+        cmd.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    }
+    void ensureScratch(VkDeviceSize bytes)
+    {
+        if (!scratch || scratch->get_create_info().size < bytes)
+        {
+            BufferCreateInfo info{};
+            info.size = std::max<VkDeviceSize>(bytes, 4u << 20);
+            info.domain = BufferDomain::Device;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            scratch = device.create_buffer(info);
+        }
+    }
+    void createImages(Surface &s)
+    {
+        ImageCreateInfo info{};
+        info.width = s.W;
+        info.height = s.H;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.layout = ImageLayout::General;
+        s.color = device.create_image(info);
+        info.format = VK_FORMAT_D32_SFLOAT;
+        info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        s.depth = device.create_image(info);
+    }
+    VramPush surfacePush(const Surface &s, const ParallelGS::GSInterface::NativePass &pass) const
+    {
+        VramPush vp{};
+        vp.size[0] = s.pw; vp.size[1] = s.ph;
+        vp.fbp = s.fbp; vp.fbw = s.fbw; vp.fpsm = s.fpsm; vp.zbp = s.zbp; vp.zpsm = s.zpsm;
+        vp.numSamples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);
+        vp.vramWords = pass.vram_size / 4u;
+        vp.xLog2 = pass.sampling_rate_x_log2; vp.yLog2 = pass.sampling_rate_y_log2;
+        vp.kx = s.k; vp.ky = s.k;
+        vp.hiresW = s.W; vp.hiresH = s.H;
+        return vp;
+    }
+    // VRAM -> the picture (each high-resolution pixel takes the sample nearest to it)
+    void loadSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s)
+    {
+        const VkDeviceSize plane = VkDeviceSize(s.W) * s.H * 4u;
+        ensureScratch(plane * 2u);
+        VramPush vp = surfacePush(s, pass);
+        computeProgram(cmd, load);
+        cmd.set_storage_buffer(0, 0, *pass.vram);
+        cmd.set_storage_buffer(0, 1, *scratch);
+        cmd.push_constants(&vp, 0, sizeof(vp));
+        cmd.dispatch((s.W + 7u) / 8u, (s.H + 7u) / 8u, 1u);
+        barrierAll(cmd);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {s.W, s.H, 1};
+        cmd.copy_buffer_to_image(*s.color, *scratch, 1, &copy);
+        copy.bufferOffset = plane;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        cmd.copy_buffer_to_image(*s.depth, *scratch, 1, &copy);
+        barrierAll(cmd);
+        s.valid = true;
+        s.dirty = false;
+        ++native::counters().pictureLoads;
+    }
+    // the picture -> VRAM (every sample from the high-resolution pixel at its point, and the single-rate resolve)
+    void storeSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s)
+    {
+        const VkDeviceSize plane = VkDeviceSize(s.W) * s.H * 4u;
+        ensureScratch(plane * 2u);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {s.W, s.H, 1};
+        cmd.copy_image_to_buffer(*scratch, *s.color, 1, &copy);
+        copy.bufferOffset = plane;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        cmd.copy_image_to_buffer(*scratch, *s.depth, 1, &copy);
+        barrierAll(cmd);
+        VramPush vp = surfacePush(s, pass);
+        vp.writeColor = 1u;
+        vp.writeZ = s.zbp != ~0u ? 1u : 0u;
+        computeProgram(cmd, store);
+        cmd.set_storage_buffer(0, 0, *pass.vram);
+        cmd.set_storage_buffer(0, 1, *scratch);
+        cmd.push_constants(&vp, 0, sizeof(vp));
+        cmd.dispatch((s.pw + 7u) / 8u, (s.ph + 7u) / 8u, 1u);
+        barrierAll(cmd);
+        s.dirty = false;
+        ++native::counters().pictureStores;
+    }
     // The HD replacements of the queued draws: one bindless array per group, a draw's state holds its index
     std::vector<ImageHandle> hdImages;
     std::unordered_map<const Image *, uint32_t> hdIndex;
@@ -880,6 +996,13 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         native::counters().endReason = 0u;
         return Add::Flush;
     }
+    // ... or VRAM under a high-resolution picture that is newer? Then the picture is written back first.
+    if ((m_dirtyPages & texPages).any())
+    {
+        native::counters().endReason = 0u;
+        m_needWriteBack = true;
+        return Add::Flush;
+    }
 
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
     if (!m_draws.empty() && !(target == m_target))
@@ -946,7 +1069,15 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
-    if (m_draws.empty()) return;
+    if (m_draws.empty())
+    {
+        if (m_needWriteBack)   // a draw waits for a picture to reach VRAM
+        {
+            m_needWriteBack = false;
+            writeBack(gs);
+        }
+        return;
+    }
     ++m_stats.groups;
     ++native::counters().groups;
     ++native::counters().ended[std::min<uint32_t>(native::counters().endReason.exchange(4u), 4u)];
@@ -964,32 +1095,45 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     const uint32_t x0 = uint32_t(m_rect[0]), y0 = uint32_t(m_rect[1]);
     const uint32_t w = uint32_t(m_rect[2] - m_rect[0] + 1), h = uint32_t(m_rect[3] - m_rect[1] + 1);
     Impl &impl = *m_impl;
-    gs.native_draw(t.fbp, t.fbw, t.fpsm, t.zbp, t.zpsm, x0, y0, uint32_t(m_rect[2]), uint32_t(m_rect[3]),
+    // M1 step 2: the frame buffer's high-resolution picture, from (0, 0): its width, and the rows drawn so far
+    const float kSetting = nativeScale(m_scale);
+    const uint32_t pw = t.fbw * 64u;
+    uint32_t ph = std::min<uint32_t>((uint32_t(m_rect[3]) + 16u) & ~15u, 2048u);
+    Impl::Surface *found = nullptr;
+    for (Impl::Surface &c : impl.surfaces)
+        if (c.fbp == t.fbp && c.fbw == t.fbw && c.fpsm == t.fpsm) found = &c;
+    if (found) ph = std::max(ph, found->ph);
+    if (!found)
+    {
+        impl.surfaces.emplace_back();
+        found = &impl.surfaces.back();
+        found->fbp = t.fbp; found->fbw = t.fbw; found->fpsm = t.fpsm;
+    }
+    Impl::Surface &s = *found;
+    gs.native_draw(t.fbp, t.fbw, t.fpsm, t.zbp, t.zpsm, 0, 0, pw - 1u, ph - 1u,
                    [&](const ParallelGS::GSInterface::NativePass &pass) {
         CommandBuffer &cmd = *pass.cmd;
         const uint32_t samples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);
-        // Issue 101 M1: the draws go once into one image of k x k pixels per PS2 pixel (k: the sample grid's size,
-        // so its pixels are paraLLEl-GS's sample points; PS2X_NATIVE_SCALE sets another for experiments), not once
-        // per sample into a stack of PS2-sized images.
-        const float k = nativeScale(1u << pass.sampling_rate_y_log2);
-        const uint32_t W = uint32_t(std::ceil(float(w) * k)), H = uint32_t(std::ceil(float(h) * k));
+        // M1: the draws go once into the frame buffer's high-resolution picture (k x k pixels per PS2 pixel), kept
+        // between groups. A picture of another size or scale, or with another Z buffer, is written back first. It is
+        // never coarser than paraLLEl-GS's sample grid, whose samples it is written back to.
+        const float k = std::max(kSetting, std::max(s.k, float(1u << pass.sampling_rate_y_log2)));
+        const uint32_t W = uint32_t(std::ceil(float(pw) * k)), H = uint32_t(std::ceil(float(ph) * k));
         if (W > kMaxSide || H > kMaxSide) return;
-        const VkDeviceSize planeBytes = VkDeviceSize(W) * H * 4u;
-        impl.ensureTargets(W, H, planeBytes * 2u);
-
-        VramPush vp{};
-        vp.base[0] = int32_t(x0); vp.base[1] = int32_t(y0);
-        vp.size[0] = w; vp.size[1] = h;
-        vp.fbp = t.fbp; vp.fbw = t.fbw; vp.fpsm = t.fpsm; vp.zbp = t.zbp; vp.zpsm = t.zpsm;
-        vp.numSamples = samples;
-        vp.vramWords = pass.vram_size / 4u;
-        vp.xLog2 = pass.sampling_rate_x_log2; vp.yLog2 = pass.sampling_rate_y_log2;
-        vp.kx = k; vp.ky = k;
-        vp.hiresW = W; vp.hiresH = H;
-        const auto fullBarrier = [&] {
-            cmd.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-        };
+        const uint32_t zbp = t.zbp != ~0u ? t.zbp : s.zbp, zpsm = t.zbp != ~0u ? t.zpsm : s.zpsm;
+        if (s.color && (s.W != W || s.H != H || s.k != k || s.zbp != zbp || s.zpsm != zpsm))
+        {
+            if (s.dirty) impl.storeSurface(cmd, pass, s);
+            s.valid = false;
+        }
+        if (!s.color || s.W != W || s.H != H)
+        {
+            s.W = W; s.H = H;
+            impl.createImages(s);
+            s.valid = false;
+        }
+        s.pw = pw; s.ph = ph; s.k = k; s.zbp = zbp; s.zpsm = zpsm;
+        const auto fullBarrier = [&] { Impl::barrierAll(cmd); };
 
         // paraLLEl-GS leaves its own pipeline state (subgroup size control, specialization constants) set
         const auto computeState = [&](Program *program) {
@@ -1026,6 +1170,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // one bounce of light from what is up to about half a soldier's height away
         ap.giRadius = 80.0f;
         ap.giStrength = 0.6f;
+        // the ground passes work on VRAM: the picture goes there first, and is read again after them
+        if (ground && s.dirty) impl.storeSurface(cmd, pass, s);
+        if (ground) impl.ensureScratch(VkDeviceSize(w) * h * 4u);
         if (ground && m_shadow.gi && VkDeviceSize(w) * h * 4u <= impl.scratch->get_create_info().size)
         {
             // 0. bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
@@ -1098,31 +1245,20 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
-        // 1. VRAM -> scratch (colour words, then depth floats, at the high resolution) -> images
-        computeState(impl.load);
-        cmd.set_storage_buffer(0, 0, *pass.vram);
-        cmd.set_storage_buffer(0, 1, *impl.scratch);
-        cmd.push_constants(&vp, 0, sizeof(vp));
-        cmd.dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
-        fullBarrier();
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {W, H, 1};
-        cmd.copy_buffer_to_image(*impl.color, *impl.scratch, 1, &copy);
-        copy.bufferOffset = planeBytes;
-        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        cmd.copy_buffer_to_image(*impl.depth, *impl.scratch, 1, &copy);
-        fullBarrier();
+        // 1. the picture holds VRAM's content: loaded only when it does not (first use, after the ground passes or
+        // an upload into it)
+        if (ground) s.valid = false;
+        if (!s.valid) impl.loadSurface(cmd, pass, s);
 
         // 2. the draws, once, at the high resolution
         RenderPassInfo rp;
         rp.num_color_attachments = 1;
-        rp.color_attachments[0] = &impl.color->get_view();
-        rp.depth_stencil = &impl.depth->get_view();
+        rp.color_attachments[0] = &s.color->get_view();
+        rp.depth_stencil = &s.depth->get_view();
         rp.load_attachments = 1u;
         rp.store_attachments = 1u;
         rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
-        rp.render_area = {{0, 0}, {W, H}};
+        rp.render_area = {{0, 0}, {s.W, s.H}};
         cmd.begin_render_pass(rp);
         cmd.set_opaque_state();
         cmd.set_specialization_constant_mask(0);
@@ -1147,8 +1283,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         const BindlessDescriptorSet hdSet = impl.bindless.commit(impl.device);
         for (const Draw &d : m_draws)
         {
-            const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];
-            const int32_t sx1 = std::min(d.scissor[2], m_rect[2]) - m_rect[0], sy1 = std::min(d.scissor[3], m_rect[3]) - m_rect[1];
+            // (the picture starts at PS2 pixel 0, 0)
+            const int32_t sx0 = std::max(d.scissor[0], m_rect[0]), sy0 = std::max(d.scissor[1], m_rect[1]);
+            const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
             if (sx0 > sx1 || sy0 > sy1) continue;
             const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
             std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
@@ -1200,10 +1337,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 // A high-resolution pixel X covers PS2 x in [X/k, (X+1)/k): its centre is the point X/k + 0.5/k,
                 // which for k = the sample grid is exactly a paraLLEl-GS sample's point.
                 DrawPush push{};
-                push.offset[0] = 0.5f / k - float(m_rect[0]);
-                push.offset[1] = 0.5f / k - float(m_rect[1]);
-                push.scale[0] = 2.0f / float(w);
-                push.scale[1] = 2.0f / float(h);
+                push.offset[0] = 0.5f / k;
+                push.offset[1] = 0.5f / k;
+                push.scale[0] = 2.0f / float(pw);
+                push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 const int32_t X0 = int32_t(std::ceil(float(sx0) * k)), Y0 = int32_t(std::ceil(float(sy0) * k));
@@ -1222,28 +1359,94 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         cmd.end_render_pass();
         fullBarrier();
 
-        // 3. images -> scratch -> VRAM
-        copy.bufferOffset = 0;
-        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        cmd.copy_image_to_buffer(*impl.scratch, *impl.color, 1, &copy);
-        copy.bufferOffset = planeBytes;
-        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        cmd.copy_image_to_buffer(*impl.scratch, *impl.depth, 1, &copy);
-        fullBarrier();
-        vp.writeColor = 1u;
-        vp.writeZ = t.zbp != ~0u ? 1u : 0u;
-        computeState(impl.store);
-        cmd.set_storage_buffer(0, 0, *pass.vram);
-        cmd.set_storage_buffer(0, 1, *impl.scratch);
-        cmd.push_constants(&vp, 0, sizeof(vp));
-        cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        // 3. the picture is now newer than VRAM: it stays here until something else reads VRAM (writeBack)
+        s.dirty = true;
     });
     native::counters().drawCalls += m_stats.drawCalls - callsBefore;
+    updateDirtyPages();
+    if (m_needWriteBack)
+    {
+        m_needWriteBack = false;
+        writeBack(gs);
+    }
     m_draws.clear();
     m_states.clear();
     m_texPages.reset();
     m_writtenPages.reset();
     m_impl->hdImages.clear();
     m_impl->hdIndex.clear();
+}
+
+void NativeRenderer::updateDirtyPages()
+{
+    m_dirtyPages.reset();
+    for (Impl::Surface &s : m_impl->surfaces)
+    {
+        if (!s.dirty) continue;
+        s.pages.reset();
+        markPages(s.pages, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+        if (s.zbp != ~0u) markPages(s.pages, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+        m_dirtyPages |= s.pages;
+    }
+}
+
+void NativeRenderer::writeBack(ParallelGS::GSInterface &gs)
+{
+    flush(gs);   // queued draws first (they may make more pictures newer)
+    Impl &impl = *m_impl;
+    for (Impl::Surface &s : impl.surfaces)
+    {
+        if (!s.dirty) continue;
+        gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { impl.storeSurface(*pass.cmd, pass, s); });
+    }
+    updateDirtyPages();
+}
+
+void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
+{
+    for (Impl::Surface &s : m_impl->surfaces)
+    {
+        std::bitset<512> own;
+        markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+        if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+        if ((own & pages).any()) s.valid = false;
+    }
+}
+
+void NativeRenderer::drawnElsewhere(const GSPrimitiveBatch &batch)
+{
+    if (m_impl->surfaces.empty()) return;
+    const GSContext &c = batch.state.context;
+    const uint32_t w = uint32_t(std::max(0, int32_t(c.scissor.x1) - int32_t(c.scissor.x0) + 1));
+    const uint32_t h = uint32_t(std::max(0, int32_t(c.scissor.y1) - int32_t(c.scissor.y0) + 1));
+    std::bitset<512> pages;
+    markPages(pages, c.frame.fbp * 32u, c.frame.fbw, c.frame.psm, c.scissor.x0, c.scissor.y0, w, h);
+    markPages(pages, c.zbuf.zbp * 32u, c.frame.fbw, uint32_t(c.zbuf.psm & 15u) | 0x30u, c.scissor.x0, c.scissor.y0, w, h);
+    invalidatePages(pages);
+}
+
+void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command)
+{
+    std::bitset<512> pages;
+    markPages(pages, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
+              command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+    bool any = false;
+    for (Impl::Surface &s : m_impl->surfaces)
+    {
+        std::bitset<512> own;
+        markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+        if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+        if ((own & pages).any()) any = true;
+    }
+    if (!any) return;
+    writeBack(gs);   // the rest of those pictures reaches VRAM before the upload changes part of it
+    for (Impl::Surface &s : m_impl->surfaces)
+    {
+        std::bitset<512> own;
+        markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+        if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+        if ((own & pages).any()) s.valid = false;   // read again from VRAM when next drawn into
+    }
 }
 } // namespace ps2x::gs

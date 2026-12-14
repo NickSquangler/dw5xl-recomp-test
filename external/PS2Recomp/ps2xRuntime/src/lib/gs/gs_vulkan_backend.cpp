@@ -215,7 +215,7 @@ struct GSVulkanBackend::Impl
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
-        if (flush) flushNative();   // issue 101: queued native draws come before anything else
+        if (flush) syncNative();   // issue 101: queued native draws and their pictures come before anything else
         return lock;
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
@@ -228,11 +228,23 @@ struct GSVulkanBackend::Impl
             dirty = true;
         }
     }
+    // Issue 101 M1: the queue drawn and every high-resolution picture newer than VRAM written back (before
+    // paraLLEl-GS draws, reads VRAM or shows it)
+    void syncNative()
+    {
+        flushNative();
+        if (native && native->hasNewerPictures())
+        {
+            native->writeBack(gs);
+            dirty = true;
+        }
+    }
     bool nativeReady()
     {
         if (!ps2x::native::Scene::drawNative()) return false;
         ensureTextures();
         if (!native) native = std::make_unique<ps2x::gs::NativeRenderer>(device);
+        native->setScale(float(currentScale.load(std::memory_order_relaxed)));   // issue 101 M1 (until RESOLUTION)
         return true;
     }
     void nativeStats()
@@ -251,8 +263,8 @@ struct GSVulkanBackend::Impl
         using Add = ps2x::gs::NativeRenderer::Add;
         if (!nativeReady()) return false;
         Add r = native->add(draw, textures.get());
-        if (r == Add::Flush)
-        {
+        for (int retry = 0; r == Add::Flush && retry < 4; ++retry)   // (a draw can need the queue drawn, then a
+        {                                                             // picture written back)
             flushNative();
             r = native->add(draw, textures.get());
         }
@@ -268,7 +280,7 @@ struct GSVulkanBackend::Impl
         using Add = ps2x::gs::NativeRenderer::Add;
         if (!nativeReady()) return false;
         Add r = native->add(batch, textures.get());
-        if (r == Add::Flush)
+        for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
         {
             flushNative();
             r = native->add(batch, textures.get());
@@ -404,7 +416,8 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &b)
     auto lock = m_impl->access(false);
     if (m_impl->submitPlainNative(b)) return;   // issue 101: the scene pass
     ps2x::native::counters().endReason = 2u;
-    m_impl->flushNative();
+    m_impl->syncNative();
+    if (m_impl->native) m_impl->native->drawnElsewhere(b);   // issue 101 M1: our pictures there read VRAM again
     m_impl->submit(b);
 }
 uint64_t GSVulkanBackend::NativeDrawCount() const
@@ -429,6 +442,13 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
     auto &p = *m_impl;
     // Issue 101: an upload ends the queued native draws only when it changes what they read or draw into
     if (p.native && p.native->pending() && (c.direction != 0 || p.native->readsTransferTarget(c))) { ps2x::native::counters().endReason = 3u; p.flushNative(); }
+    // Issue 101 M1: a read of VRAM sees the high-resolution pictures; an upload into one makes it read VRAM again
+    if (p.native && c.direction != 0)
+    {
+        p.syncNative();
+        if (c.direction == 2) p.native->uploadInto(p.gs, c);   // a local copy changes its destination like an upload
+    }
+    else if (p.native) { p.native->uploadInto(p.gs, c); p.dirty = true; }
     p.transfer = c; p.transferState = {}; p.transferState.direction = c.direction;
     p.ensureTextures();
     if (p.textures) p.textures->memory().beginTransfer(c);
@@ -494,6 +514,7 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
     auto *mapped = p.gs.map_vram_write(0, vramBytes); std::memcpy(mapped, p.snapshot.data(), vramBytes);
     p.gs.end_vram_write(0, vramBytes);
     p.dirty = true;
+    if (p.native) p.native->invalidatePages(std::bitset<512>().set());   // issue 101 M1: VRAM rewritten
 }
 GSTransferSnapshot GSVulkanBackend::GetTransferSnapshot() const
 {
@@ -689,6 +710,7 @@ void GSVulkanBackend::SerializeState(ps2x::StateArchive &a)
     a.value(fifoRead);
     if (a.loading())
     {
+        if (p.native) p.native->invalidatePages(std::bitset<512>().set());   // issue 101 M1: VRAM replaced
         void *mapped = p.gs.map_vram_write(0, vramBytes);
         if (!mapped)
             throw ps2x::StateError("Vulkan GS VRAM mapping failed");
