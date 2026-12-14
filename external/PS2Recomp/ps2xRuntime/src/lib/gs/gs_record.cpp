@@ -72,6 +72,20 @@ namespace
             m_inner->Submit(batch);
         }
 
+        bool SubmitNative(const GSNativeDraw &draw) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const bool accepted = m_inner->SubmitNative(draw);
+            if (begin(Op::SubmitNative))
+            {
+                put(static_cast<uint8_t>(accepted ? 1u : 0u));
+                put(static_cast<int32_t>(std::fegetround()));
+                GSRecord::putNative(m_writer, draw);
+                end();
+            }
+            return accepted;
+        }
+
         void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);

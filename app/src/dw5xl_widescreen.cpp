@@ -1,4 +1,5 @@
 // Issue 047: widescreen. Native overrides around the game's camera, view volume and 2D queue; see dw5xl_widescreen.h.
+#include "runtime/native/native_scene.h"
 #include "dw5xl_widescreen.h"
 #include "dw5xl_region.h"
 #include "dw5xl_gif_squeeze.h"
@@ -312,6 +313,7 @@ void install(PS2Runtime &runtime)
     std::string text;
     if (ps2x::settings::loadText("sharpen", text)) runtime.setPresentSharpen(text == "on");
     if (ps2x::settings::loadText("upscaler", text)) runtime.setPresentUpscaler(text != "off");   // NIS unless turned off
+    if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
     runtime.setPictureShape(kShapes[g_aspect.load()]);
 }
 } // namespace

@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/native/native_scene.h"
 #include "ps2_runtime.h"
+#include "gs/gs_record_format.h"
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 
 #include <cmath>
@@ -134,6 +135,28 @@ void frontendChecks()
             CHECK(std::memcmp(&d.triangles[t].vertices, &ref->submitted[t].vertices, sizeof(d.triangles[t].vertices)) == 0);
             CHECK(d.meshIndex[t][0] == ends[t] - 2u && d.meshIndex[t][1] == ends[t] - 1u && d.meshIndex[t][2] == ends[t]);
         }
+    }
+    // GS recordings keep natively drawn batches whole (issue 101 step 3: replayed both ways by dw5xl_gsrender).
+    if (rec->natives.size() == 1u)
+    {
+        std::vector<uint8_t> bytes;
+        GSRecord::Writer w{bytes};
+        GSRecord::putNative(w, rec->natives[0]);
+        GSNativeDraw back;
+        GSRecord::Reader r{bytes.data(), bytes.data() + bytes.size()};
+        GSRecord::getNative(r, back);
+        CHECK(r.cur == r.end);
+        CHECK(back.triangles.size() == rec->natives[0].triangles.size() && back.meshIndex == rec->natives[0].meshIndex);
+        CHECK(back.mesh && back.mesh->vertices.size() == v.size());
+        if (back.mesh && back.mesh->vertices.size() == v.size())
+            for (size_t i = 0; i < v.size(); ++i)
+                CHECK(std::memcmp(back.mesh->vertices[i].pos, rec->natives[0].mesh->vertices[i].pos, 12) == 0 &&
+                      back.mesh->vertices[i].noKick == rec->natives[0].mesh->vertices[i].noKick);
+        CHECK(back.mesh && back.mesh->camera.zb == rec->natives[0].mesh->camera.zb);
+        std::vector<uint8_t> again;
+        GSRecord::Writer w2{again};
+        GSRecord::putNative(w2, back);
+        CHECK(again == bytes);
     }
     // A backend that refuses: the same triangles go through Submit, in order.
     GS fallback;

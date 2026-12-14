@@ -68,10 +68,12 @@ struct GSVulkanBackend::Impl
         texturesChecked = true;
         textures = ps2x::gs::GSTextureReplacer::createFromEnvironment();
         // Issue 101: native drawing decodes textures from the replacer's memory copy, wanted or not.
-        if (!textures && ps2x::native::Scene::drawNative()) textures = ps2x::gs::GSTextureReplacer::createForTest();
+        // (always: the renderer can be switched on later in PC SETTINGS; paraLLEl-GS asks it only when wanted)
+        const bool wanted = textures != nullptr;
+        if (!textures) textures = ps2x::gs::GSTextureReplacer::createForTest();
         static_assert(ParallelGS::GSInterface::kReplacementImageMisc == ps2x::gs::kReplacementImageMisc,
                       "patch 0007 and the texture replacer must mark replacement images the same way");
-        if (textures)
+        if (wanted)
         {
             // The game's own TEX0: the descriptor's copy has the palette address (CBP) and CSA cleared, and the
             // PCSX2 name hashes the palette found there.
@@ -347,6 +349,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t size)
     if (!dst) throw std::runtime_error("Vulkan GS initial VRAM mapping failed");
     std::memcpy(dst, vram, vramBytes);
     m_impl->gs.end_vram_write(0, vramBytes);
+    m_impl->ensureTextures();   // (once a game is known: replays set it before Initialize)
     if (m_impl->textures) m_impl->textures->memory().reset(vram);
     m_impl->gs.reset_context_state(); m_impl->valid.fill(false);
     m_impl->transfer = {}; m_impl->uploadedBytes = 0;

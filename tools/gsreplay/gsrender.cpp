@@ -3,7 +3,7 @@
 //
 //   dw5xl_gsrender <rec> <cpu|vulkan> <outdir> <tick>[,<tick>...]
 //                  [--fb fbp,fbw,width,height] [--stop-at record] [--skip a-b[,a-b...]]
-//                  [--probe x,y[;x,y...] --z zbp,zpsm]
+//                  [--probe x,y[;x,y...] --z zbp,zpsm] [--native]
 //
 // The recording must start with an Initialize record (full recordings, or
 // windowed ones made with PS2X_GS_RECORD_FROM, which snapshot VRAM when the
@@ -14,10 +14,14 @@
 // --stop-at writes tick<N>.fb.ppm right before that record instead (for
 // following one frame draw by draw); --skip leaves out Submit records.
 // --probe prints the colour (and with --z the depth) of those pixels at the stop.
+// Issue 101: a recording made with PS2X_NATIVE_SCENE=2 holds the natively drawn batches (SubmitNative); by default
+// they are replayed as the PS2 triangles they replace, with --native by the native renderer (Vulkan only), so the
+// same frame can be compared both ways (tools/debug/compare_frames.py).
 
 #include "gs/gs_record_format.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
 #include <cfenv>
@@ -90,6 +94,8 @@ int main(int argc, char **argv)
         std::vector<std::pair<uint32_t, uint32_t>> probes;
         uint32_t zbp = 0, zpsm = 0;
         bool haveZ = false;
+        bool native = false;
+        uint64_t nativeRecords = 0, nativeDrawn = 0;
         for (int i = 5; i < argc; ++i)
         {
             const std::string arg = argv[i];
@@ -123,8 +129,24 @@ int main(int argc, char **argv)
             }
             else if (arg == "--z" && i + 1 < argc)
                 haveZ = std::sscanf(argv[++i], "%u,%u", &zbp, &zpsm) == 2;
+            else if (arg == "--native")
+                native = true;
             else
                 throw std::runtime_error("unknown option " + arg);
+        }
+        if (native)
+        {
+#ifdef _WIN32
+            _putenv_s("PS2X_NATIVE_SCENE", "2");
+#else
+            setenv("PS2X_NATIVE_SCENE", "2", 1);
+#endif
+        }
+        {
+            // textures for native drawing come from the texture replacer, which starts once a game is known
+            PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();
+            if (paths.elfPath.empty()) paths.elfPath = recPath;
+            PS2Runtime::setIoPaths(paths);
         }
 
         std::unique_ptr<GSRasterBackend> backend;
@@ -194,6 +216,27 @@ int main(int argc, char **argv)
             case Op::Reset:
                 if (initialized) backend->Reset();
                 break;
+            case Op::SubmitNative:
+            {
+                uint8_t accepted = 0;
+                int32_t round = 0;
+                in.get(accepted);
+                in.get(round);
+                GSNativeDraw draw;
+                getNative(in, draw);
+                ++nativeRecords;
+                if (!initialized || !accepted)   // refused when recorded: its triangles follow as Submit records
+                    break;
+                const int saved = std::fegetround();
+                std::fesetround(round);
+                if (!native || !backend->SubmitNative(draw))
+                    for (const GSPrimitiveBatch &batch : draw.triangles)
+                        backend->Submit(batch);
+                else
+                    ++nativeDrawn;
+                std::fesetround(saved);
+                break;
+            }
             case Op::Submit:
             {
                 int32_t round = 0;
@@ -266,6 +309,9 @@ int main(int argc, char **argv)
                                  frame.strideBytes ? frame.strideBytes : frame.width * 4u);
                     writeFb(stem + ".fb.ppm", *backend, fb.set ? fb : lastTarget);
                     ticks.erase(request.vsyncTick);
+                    if (nativeRecords)
+                        std::printf("tick %lu: native batches %llu, drawn natively %llu\n", (unsigned long)request.vsyncTick,
+                                    (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn);
                     if (ticks.empty())
                         return 0;
                 }

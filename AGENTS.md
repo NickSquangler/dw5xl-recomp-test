@@ -258,7 +258,10 @@ local only; `_FROM=key` starts at F11 for `PS2X_CAPTURE_TICKS` fields and writes
 a glTF scene in view space; `tools/debug/vu1_da28_check.py` checks the decoded inputs against the program's output. Issue 101 phase 1: `PS2X_NATIVE_SCENE=1` records the character meshes, `=2` draws them with the native renderer
 (`gs_native_renderer.cpp`, shaders in `src/lib/native/shaders/`, rebuilt into `native_shaders.inc` by
 `tools/native_shaders.sh <parallel-gs checkout>`); `PS2X_NATIVE_POSITIONS=ps2` takes positions from the PS2 output
-instead of the 3D mesh (A/B); `[native]` counts with `PS2X_STATS=1`. `PS2X_ALLOW_SOFTWARE_VULKAN=1` lets tools and
+instead of the 3D mesh (A/B); `[native]` counts with `PS2X_STATS=1`. PC SETTINGS -> GRAPHICS -> NEW RENDERER
+switches it live (dw5xl.ini `new_renderer`). A GS recording made with it on keeps each native batch whole
+(`SubmitNative` record): `dw5xl_gsrender <rec> vulkan <out> <ticks>` replays them as the PS2 triangles, `--native`
+through the native renderer, so one frame compares both ways (`tools/debug/compare_frames.py`). `PS2X_ALLOW_SOFTWARE_VULKAN=1` lets tools and
 tests use a CPU Vulkan driver (lavapipe; descriptor buffers off there), e.g. `ctest -R native_draw` in the cloud. Translator: `DW5XL_VU1_STATIC=all|none|<segments>` (static timing, default all);
 `dw5xl_vu1lift --find-range <census image> <entry pc> <name> [disc files]` prints the `vu1_inputs.h` entries that add
 a VU1 program to the lift from a local census image.

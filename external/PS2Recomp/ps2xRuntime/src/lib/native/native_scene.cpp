@@ -164,24 +164,26 @@ namespace ps2x::native
         return scene;
     }
 
-    bool Scene::enabled()
+    namespace
     {
-        static const bool on = []
+        // 0 off, 1 record meshes, 2 draw them natively: PS2X_NATIVE_SCENE, then PC SETTINGS (setDrawNative).
+        std::atomic<int> &mode()
         {
-            const char *v = std::getenv("PS2X_NATIVE_SCENE");
-            return v && (v[0] == '1' || v[0] == '2');
-        }();
-        return on;
+            static std::atomic<int> m{[] {
+                const char *v = std::getenv("PS2X_NATIVE_SCENE");
+                return v && v[0] == '2' ? 2 : v && v[0] == '1' ? 1 : 0;
+            }()};
+            return m;
+        }
     }
 
-    bool Scene::drawNative()
+    bool Scene::enabled() { return mode().load(std::memory_order_relaxed) != 0; }
+    bool Scene::drawNative() { return mode().load(std::memory_order_relaxed) == 2; }
+    void Scene::setDrawNative(bool on)
     {
-        static const bool on = []
-        {
-            const char *v = std::getenv("PS2X_NATIVE_SCENE");
-            return v && v[0] == '2';
-        }();
-        return on;
+        int expected = mode().load();
+        if (on) mode().store(2);
+        else if (expected == 2) mode().store(0);
     }
 
     void Scene::add(Batch &&batch)

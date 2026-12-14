@@ -14,6 +14,8 @@
 // are walked by the writer, the reader and the field-level differ.
 
 #include "runtime/gs/gs_types.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/native/native_scene.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -45,15 +47,17 @@ namespace GSRecord
         ReadVram,           // u32 psm, base, bw, x, y
         WriteVram,          // u32 psm, base, bw, x, y, value
         SnapshotVram,
+        SubmitNative,       // issue 101: u8 accepted, i32 FP rounding mode, the GSNativeDraw (see putNative); when
+                            // not accepted its triangles follow as Submit records
     };
-    inline constexpr uint8_t kOpCount = 16u; // valid ops are 1..15
+    inline constexpr uint8_t kOpCount = 17u; // valid ops are 1..16
 
     inline const char *opName(uint8_t op)
     {
         static const char *const names[] = {"?", "Initialize", "Reset", "Submit", "LoadClut", "BeginTransfer",
                                             "UploadImage", "Flush", "TextureFlush", "Sync", "Present",
                                             "ClearFramebuffer", "ConsumeLocalToHost", "ReadVram", "WriteVram",
-                                            "SnapshotVram"};
+                                            "SnapshotVram", "SubmitNative"};
         return op < kOpCount ? names[op] : "?";
     }
 
@@ -208,6 +212,66 @@ namespace GSRecord
                 fields(*this, value);
         }
     };
+
+    // ---- natively drawn batches (issue 101) -------------------------------
+    // u32 triangles, per triangle GSPrimitiveBatch and 3 x u16 mesh vertex; the mesh: u64 field, u32 sequence,
+    // 6 camera floats, 9 light floats, 8 x u64 header, u32 vertices, per vertex 8 floats and u8 noKick.
+    inline void putNative(Writer &w, const GSNativeDraw &d)
+    {
+        w.raw(static_cast<uint32_t>(d.triangles.size()));
+        for (size_t i = 0; i < d.triangles.size(); ++i)
+        {
+            w.put(d.triangles[i]);
+            for (uint16_t m : d.meshIndex[i]) w.raw(m);
+        }
+        const ps2x::native::Batch empty;
+        const ps2x::native::Batch &b = d.mesh ? *d.mesh : empty;
+        w.raw(b.field); w.raw(b.sequence);
+        const float cam[6] = {b.camera.fx, b.camera.fy, b.camera.cx, b.camera.cy, b.camera.za, b.camera.zb};
+        for (float f : cam) w.raw(f);
+        for (int i = 0; i < 3; ++i) { w.raw(b.light[i]); w.raw(b.lightColor[i]); w.raw(b.ambient[i]); }
+        for (uint64_t h : b.header) w.raw(h);
+        w.raw(static_cast<uint32_t>(b.vertices.size()));
+        for (const auto &v : b.vertices)
+        {
+            for (float f : v.pos) w.raw(f);
+            for (float f : v.normal) w.raw(f);
+            for (float f : v.uv) w.raw(f);
+            w.raw(static_cast<uint8_t>(v.noKick ? 1u : 0u));
+        }
+    }
+    inline void getNative(Reader &r, GSNativeDraw &d)
+    {
+        uint32_t n = 0;
+        r.raw(n);
+        d.triangles.resize(n);
+        d.meshIndex.resize(n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            r.get(d.triangles[i]);
+            for (uint16_t &m : d.meshIndex[i]) r.raw(m);
+        }
+        auto b = std::make_shared<ps2x::native::Batch>();
+        r.raw(b->field); r.raw(b->sequence);
+        float cam[6];
+        for (float &f : cam) r.raw(f);
+        b->camera = {cam[0], cam[1], cam[2], cam[3], cam[4], cam[5]};
+        for (int i = 0; i < 3; ++i) { r.raw(b->light[i]); r.raw(b->lightColor[i]); r.raw(b->ambient[i]); }
+        for (uint64_t &h : b->header) r.raw(h);
+        uint32_t count = 0;
+        r.raw(count);
+        b->vertices.resize(count);
+        for (auto &v : b->vertices)
+        {
+            for (float &f : v.pos) r.raw(f);
+            for (float &f : v.normal) r.raw(f);
+            for (float &f : v.uv) r.raw(f);
+            uint8_t k = 0;
+            r.raw(k);
+            v.noKick = k != 0u;
+        }
+        d.mesh = std::move(b);
+    }
 
     // ---- flattener (name -> printable value, for field-level diffs) ------
     struct FlatField
