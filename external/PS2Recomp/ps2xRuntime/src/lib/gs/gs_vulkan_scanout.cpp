@@ -10,6 +10,7 @@
 #include "fence.hpp"
 #include "image.hpp"
 
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -176,7 +177,8 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                      const GSPresentationRequest &request,
                      uint32_t outputScale,
                      bool flushBeforeVsync,
-                     bool antiAliased)
+                     bool antiAliased,
+                     const VulkanGsPictureSource *pictures)
 {
     using namespace ParallelGS;
     using namespace Vulkan;
@@ -276,16 +278,40 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
         gs.flush();
     auto output = gs.vsync(info);
     if (!output.image) throw std::runtime_error("ParallelGS GPU scanout returned no image");
-    const auto width = output.image->get_width();
-    auto height = output.image->get_height();
-    if (!width || !height || width > hostWidth * outputScale || height > hostHeight * outputScale)
+    // Issue 101 M1: the displayed buffer's high-resolution picture from the native renderer, when it has one (one
+    // circuit, from the buffer's corner), is shown instead: any size, not paraLLEl-GS's 1/2/4x of VRAM
+    Vulkan::ImageHandle shown = output.image;
+    bool picture = false;
+    const Circuit &shownCircuit = first.enabled ? first : second;
+    if (pictures && *pictures && !(first.enabled && second.enabled && first.framebuffer.FBP != second.framebuffer.FBP) &&
+        shownCircuit.framebuffer.DBX == 0 && shownCircuit.framebuffer.DBY == 0)
+    {
+        float k = 1.0f;
+        if (Vulkan::ImageHandle image = (*pictures)(shownCircuit.framebuffer.FBP, shownCircuit.framebuffer.FBW,
+                                                    shownCircuit.framebuffer.PSM, shownCircuit.width,
+                                                    shownCircuit.height, k))
+        {
+            shown = image;
+            picture = true;
+            ++state.pictures;
+        }
+        (void)k;
+    }
+    const uint32_t fullWidth = shown->get_width(), fullHeight = shown->get_height();
+    const auto width = picture ? std::min(fullWidth, uint32_t(std::ceil(float(shownCircuit.width) * float(fullWidth) /
+                                                                          float(shownCircuit.framebuffer.FBW * 64u))))
+                               : fullWidth;
+    auto height = picture ? std::min(fullHeight, uint32_t(std::lround(float(width) * float(shownCircuit.height) /
+                                                                       float(shownCircuit.width))))
+                          : fullHeight;
+    if (!picture && (!width || !height || width > hostWidth * outputScale || height > hostHeight * outputScale))
     {
         char msg[128];
         std::snprintf(msg, sizeof(msg), "ParallelGS image (%ux%u) exceeds the fixed host viewport (%ux%u)",
                       width, height, hostWidth * outputScale, hostHeight * outputScale);
         throw VulkanGsScanoutUnsupported(msg);
     }
-    if (output.image->get_create_info().format != VK_FORMAT_R8G8B8A8_UNORM)
+    if (shown->get_create_info().format != VK_FORMAT_R8G8B8A8_UNORM)
         throw std::runtime_error("ParallelGS GPU scanout returned an unexpected pixel format");
 
     static const bool s_sync = []() {
@@ -357,20 +383,20 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     curSlot.displayFbp = first.enabled ? first.framebuffer.FBP : second.framebuffer.FBP;
     curSlot.sourceFbp = curSlot.displayFbp;
     curSlot.vsyncTick = request.vsyncTick;
-    curSlot.highResolution = output.high_resolution_scanout;
+    curSlot.highResolution = picture || output.high_resolution_scanout;   // shown whole: no field weave
     const uint32_t outputShift = output.high_resolution_scanout ? output.high_resolution_scale_log2 : 0u;
     const uint32_t outputShiftX = output.high_resolution_scanout ? output.high_resolution_scale_x_log2 : 0u;
-    curSlot.displayWidth = width >> outputShiftX;
+    curSlot.displayWidth = picture ? shownCircuit.width : width >> outputShiftX;
     const auto &nativeCircuit = first.enabled ? first : second;
     curSlot.displayHeight = frameFields ? nativeCircuit.height * 2u :
                            fieldMode ? nativeCircuit.height :
-                           height >> outputShift;
+                           picture ? shownCircuit.height : height >> outputShift;
     curSlot.frameFields = frameFields;
     curSlot.fieldMode = fieldMode;
     curSlot.fieldTarget = request.fieldTarget;
 
     auto command = device.request_command_buffer();
-    command->copy_image_to_buffer(*curSlot.buf, *output.image, 0, {}, {width, height, 1},
+    command->copy_image_to_buffer(*curSlot.buf, *shown, 0, {}, {width, height, 1},
                                  0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
     command->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
@@ -378,7 +404,7 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     device.submit(command, &fence);
 
     curSlot.fence = std::move(fence);
-    curSlot.image = output.image;
+    curSlot.image = shown;
     curSlot.pending = true;
 
     state.ringIndex = (state.ringIndex + 1u) % 3u;

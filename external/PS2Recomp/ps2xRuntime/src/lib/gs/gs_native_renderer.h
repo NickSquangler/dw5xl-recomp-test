@@ -6,6 +6,7 @@
 // function, alpha test, fog and blending; positions come from the 3D mesh. Draws are queued while consecutive and
 // drawn together (one load, one render pass, one store) when anything else comes.
 #include "runtime/gs/gs_backend.h"
+#include "image.hpp"   // Vulkan::ImageHandle (Granite)
 
 #include <cstdint>
 #include <array>
@@ -55,6 +56,10 @@ public:
     void invalidatePages(const std::bitset<512> &pages);
     // High-resolution pixels per PS2 pixel (the RENDER SCALE until the RESOLUTION setting; PS2X_NATIVE_SCALE wins).
     void setScale(float k) { m_scale = k; }
+    // M1: the high-resolution picture of a displayed frame buffer (width x height PS2 pixels from 0, 0), or null; k:
+    // its pixels per PS2 pixel. The window shows it instead of paraLLEl-GS's scanout of VRAM.
+    Vulkan::ImageHandle displayPicture(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width, uint32_t height,
+                                       float &k) const;
 
     // PS2X_NATIVE_POSITIONS=ps2: positions from the PS2 output instead of the 3D mesh (A/B checks).
     static bool usePs2Positions();

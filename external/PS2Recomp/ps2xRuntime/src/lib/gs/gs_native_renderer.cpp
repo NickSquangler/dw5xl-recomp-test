@@ -947,7 +947,10 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 
     // Vertices: positions from the 3D mesh (the projection the program uses) or the GS's own, everything else from
     // the GS vertices.
-    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+    // M1: above PS2 resolution the picture is shown whole each field (no interlacing), so the half-line shift between
+    // fields (DW5: ofy 1936.5 / 1936.0) is dropped -- it would make the picture bob by half a line per field.
+    const float ofx = c.xyoffset.ofx / 16.0f;
+    const float ofy = nativeScale(m_scale) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
     const bool ps2 = !mesh || usePs2Positions();
     d.vertices.reserve(count * (sprite ? 6u : 3u));
@@ -1426,6 +1429,19 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->hdImages.clear();
     m_impl->hdIndex.clear();
     m_copyTarget = false;
+}
+
+Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
+                                                   uint32_t height, float &k) const
+{
+    for (const Impl::Surface &s : m_impl->surfaces)
+        if (s.color && s.valid && s.fbp == fbp && s.fbw == fbw && (s.fpsm & 0xFu) == (psm & 0xFu) && width <= s.pw &&
+            height <= s.ph)
+        {
+            k = s.k;
+            return s.color;
+        }
+    return {};
 }
 
 void NativeRenderer::updateDirtyPages()

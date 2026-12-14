@@ -6,6 +6,7 @@
 #include "fence.hpp"
 #include "image.hpp"
 
+#include <functional>
 #include <algorithm>
 #include <array>
 #include <mutex>
@@ -27,6 +28,7 @@ public:
 
 struct VulkanGsScanoutState
 {
+    uint64_t pictures = 0;   // issue 101 M1: presentations that showed the native renderer's picture
     struct RbSlot
     {
         Vulkan::BufferHandle buf;
@@ -137,12 +139,16 @@ struct VulkanGsScanoutState
 // Rasterization, VRAM sampling, circuit merge and field deinterlacing stay on
 // the GPU. The RGBA readback bridges the existing fixed 640-stride host UI.
 // Completed readbacks are only mapped here (state.staged); finishVulkanGsPresent copies them.
+// Issue 101 M1: the native renderer's high-resolution picture of a displayed buffer (fbp, fbw, psm, the PS2 size
+// shown), with its pixels per PS2 pixel; null when it has none.
+using VulkanGsPictureSource = std::function<Vulkan::ImageHandle(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float &)>;
 void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                      VulkanGsScanoutState &state,
                      const GSPresentationRequest &request,
                      uint32_t outputScale = 1,
                      bool flushBeforeVsync = true,
-                     bool antiAliased = false);
+                     bool antiAliased = false,
+                     const VulkanGsPictureSource *pictures = nullptr);
 
 // Issue 023. Caller holds the device lock. Stages the finished readbacks in field order without starting a new one,
 // none of a field after maxField (fix 2: it stays for that field's own window frame).

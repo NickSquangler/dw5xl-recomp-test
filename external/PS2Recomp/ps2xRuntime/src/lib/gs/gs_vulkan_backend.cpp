@@ -220,6 +220,12 @@ struct GSVulkanBackend::Impl
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
     std::unique_ptr<ps2x::gs::NativeRenderer> native;
+    // Issue 101 M1: the window shows the native renderer's high-resolution picture of the displayed buffer
+    VulkanGsPictureSource pictureSource = [this](uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
+                                                 uint32_t height, float &k) -> Vulkan::ImageHandle {
+        if (!native || !ps2x::native::Scene::drawNative()) return {};
+        return native->displayPicture(fbp, fbw, psm, width, height, k);
+    };
     void flushNative()
     {
         if (native && native->pending())
@@ -553,7 +559,8 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     try
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
-                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u);
+                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
+                        &p.pictureSource);
         p.dirty = false;
         gpuScanout = true;
         ++p.gpuPresentations;
@@ -599,7 +606,8 @@ bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
     try
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
-                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u);
+                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
+                        &p.pictureSource);
     }
     catch (const std::exception &error)
     {
