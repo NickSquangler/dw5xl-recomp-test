@@ -2,7 +2,9 @@
 """Issue 101 phase 0: one battle frame's characters, soldiers and officers (the da28 and battle actor VU1 program
 families) as a glTF scene in the camera's view space, from VU1 run captures (PS2X_VU1_RUN_CAPTURE=<prefix>,
 _FROM=key, F11).
-usage: scene_export.py <capture prefix> <out.gltf>   (reads <prefix>.N.code/.data/.state/.tick)
+usage: vu1_scene_export.py <capture prefix> <out.gltf|out.glb> [<gif prefix>]
+(reads <prefix>.bundle or <prefix>.N.code/.data/.state/.tick; with the runs' XGKICK packets, <gif prefix>.N.gif, every
+other program's triangles are rebuilt from what it drew, with the frame's projection)
 Game-derived output: keep it local."""
 import glob, json, struct, sys, base64, numpy as np
 
@@ -26,7 +28,8 @@ def split(M):
     rx = M[0, :3] - cx * rw; ry = M[1, :3] - cy * rw
     fx = np.linalg.norm(rx) / sc; fy = np.linalg.norm(ry) / sc
     SR = np.array([rx / fx, ry / fy, rw]); t = np.array([(M[0, 3] - cx * tw) / fx, (M[1, 3] - cy * tw) / fy, tw])
-    return SR, t, (fx, fy, cx, cy)
+    za = M[2, :3] @ u / sc; zb = M[2, 3] - za * tw       # clip z = za * w + zb (GS Z = 16 * clip z / w)
+    return SR, t, (fx, fy, cx, cy, za, zb)
 
 def run_mesh(d, top, vf):
     count = qi(d, top + 3)[0] & 0x7fff; p = top + 4
@@ -75,6 +78,43 @@ def actor_mesh(d, top, vf):
             tris.append((i, i + 1, i + 2))
     return pos, nrm, uv, col, tris, [cam]
 
+def gif_triangles(g):
+    """Triangles drawn by a run's XGKICK packets (PACKED ST/RGBAQ/XYZ*): [(X, Y, Z, s, t, q, rgba), ...] per vertex,
+    and index triples. Sprites, lines and points are left out (HUD and effects)."""
+    verts, tris = [], []; off = 0; prim = 0
+    while off + 4 <= len(g):
+        size, = struct.unpack_from('<I', g, off); off += 4; pk = g[off:off + size]; off += size; p = 0
+        while p + 16 <= len(pk):
+            lo, hi = struct.unpack_from('<QQ', pk, p); p += 16
+            nloop = lo & 0x7fff; eop = (lo >> 15) & 1; flg = (lo >> 58) & 3; nreg = (lo >> 60) & 15 or 16
+            if (lo >> 46) & 1: prim = (lo >> 47) & 7
+            regs = [(hi >> (4 * i)) & 15 for i in range(nreg)]
+            if flg != 0:
+                p += ((nloop * nreg + 1) // 2) * 16 if flg == 1 else nloop * 16
+                if eop: break
+                continue
+            queue = []; st = (0.0, 0.0, 1.0); rgba = (128, 128, 128, 128)
+            for _ in range(nloop):
+                for r in regs:
+                    q = pk[p:p + 16]; p += 16
+                    if r == 2: st = struct.unpack_from('<3f', q)
+                    elif r == 1: rgba = struct.unpack_from('<4I', q)
+                    elif r == 0xe:
+                        data, addr = struct.unpack_from('<QQ', q)
+                        if addr & 0xff == 0: prim = data & 7
+                    elif r in (4, 5, 0xc, 0xd):
+                        x, y, z, w = struct.unpack_from('<4I', q)
+                        kick = r in (4, 5) and not (w >> 15) & 1
+                        z = (z >> 4) if r in (4, 0xc) else z   # XYZF: 24-bit Z in bits 4-27
+                        verts.append((x & 0xffff, y & 0xffff, z, st[0], st[1], st[2], rgba)); i = len(verts) - 1
+                        queue.append(i)
+                        if not kick: continue
+                        if prim == 3 and len(queue) >= 3 and len(queue) % 3 == 0: tris.append(tuple(queue[-3:]))
+                        elif prim == 4 and len(queue) >= 3: tris.append(tuple(queue[-3:]))
+                        elif prim == 5 and len(queue) >= 3: tris.append((queue[0], queue[-2], queue[-1]))
+            if eop: break
+    return verts, tris
+
 def runs(prefix):
     """(code, data, state, tick) per run: from <prefix>.bundle (F11 capture) or <prefix>.N.code/.data/.state/.tick."""
     import os
@@ -94,56 +134,97 @@ def runs(prefix):
         except OSError: tick = 0
         yield open(code_file, 'rb').read(), open(stem + '.data', 'rb').read(), open(stem + '.state', 'rb').read(), tick
 
-def main(prefix, out):
-    meshes = []; cams = []; ticks = {}
-    for code, d, st, tick in runs(prefix):
+def unproject(v, cam):
+    """A vertex as the GS got it (12.4 screen X, Y, Z) back to view space, with the frame's projection."""
+    fx, fy, cx, cy, za, zb = cam
+    X, Y, Z = v[0] / 16.0, v[1] / 16.0, float(v[2])
+    if Z - za <= 0: return None
+    w = zb / (Z - za)
+    return np.array([(X - cx) / fx * w, (Y - cy) / fy * w, w])
+
+def gif_mesh(g, cam):
+    verts, tris = gif_triangles(g)
+    pos = [unproject(v, cam) for v in verts]
+    keep = [t for t in tris if all(pos[i] is not None for i in t)]
+    P, N, T, C, I = [], [], [], [], []
+    for t in keep:
+        a, b, c = (pos[i] for i in t)
+        n = np.cross(b - a, c - a); n = n / (np.linalg.norm(n) or 1)
+        for i in t:
+            v = verts[i]; q = v[5] or 1.0
+            P.append(pos[i]); N.append(n); T.append(np.array([v[3] / q, v[4] / q]))
+            C.append(np.clip(np.array(v[6][:3], float) / 128.0, 0, 1))
+        I.append((len(P) - 3, len(P) - 2, len(P) - 1))
+    return P, N, T, C, I
+
+def main(prefix, out, gifprefix=None):
+    groups = {'characters': [], 'scenery': [], 'world': []}
+    cams = []; ticks = {}; others = []
+    for index, (code, d, st, tick) in enumerate(runs(prefix)):
         isDa28 = fnv(code[DA28[0]:DA28[1]]) == DA28[2]
         isActor = fnv(code[ACTOR[0]:ACTOR[1]]) == ACTOR[2]
-        if not (isDa28 or isActor): continue
         vf = np.array(struct.unpack_from('<128f', st, 0)).reshape(32, 4)
         off = (512 + 64 + 16 + 16 + 16 + 8 + 6 + 3) // 4 * 4; top, = struct.unpack_from('<I', st, off)
         pc, = struct.unpack_from('<I', st, 512 + 64 + 16 + 16)
-        if isDa28 and pc == DA28[0]: m = run_mesh(d, top, vf)
-        elif isActor and pc == ACTOR[0]: m = actor_mesh(d, top, vf)
-        else: continue
-        if m[4]: meshes.append(m + (tick,)); ticks[tick] = ticks.get(tick, 0) + 1
-    if not meshes:
-        sys.exit('no character runs found')
-    # One field: the most common tick (runs of a neighbouring field would show a second, moved copy).
-    keep = max(ticks, key=ticks.get)
-    meshes = [m for m in meshes if m[6] == keep]
-    cams = np.array([c for m in meshes for c in m[5]])
+        ticks[tick] = ticks.get(tick, 0) + 1
+        if isDa28 and pc == DA28[0]: m = run_mesh(d, top, vf); kind = 'characters'
+        elif isActor and pc == ACTOR[0]: m = actor_mesh(d, top, vf); kind = 'scenery'
+        else:
+            others.append(index); continue
+        cams += m[5]
+        if m[4]: groups[kind].append(m[:5])
+    if not cams:
+        sys.exit('no character or scenery runs found: the projection is unknown')
+    cam = tuple(np.median(np.array(cams), axis=0))
+    if gifprefix:
+        for index in others:
+            try: g = open(f'{gifprefix}.{index}.gif', 'rb').read()
+            except OSError: continue
+            m = gif_mesh(g, cam)
+            if m[4]: groups['world'].append(m)
     # glTF: x right, y up, -z forward; the PS2's view space: x right, y down, +z (w) forward.
     flip = np.array([1.0, -1.0, -1.0])
-    P, N, T, C, I = [], [], [], [], []
-    for pos, nrm, uv, col, tris, _, _ in meshes:
-        base = len(P)
-        P += [p * flip for p in pos]; N += [n * flip for n in nrm]; T += uv; C += col
-        I += [(a + base, c + base, b + base) for a, b, c in tris]  # flipping y and z keeps the winding: swap two
-    P = np.array(P, np.float32); N = np.array(N, np.float32); T = np.array(T, np.float32)
-    C = np.array(C, np.float32); I = np.array(I, np.uint32).ravel()
-    blobs = [P.tobytes(), N.tobytes(), T.tobytes(), C.tobytes(), I.tobytes()]
-    buf = b''.join(blobs); views = []; o = 0
-    for b in blobs:
-        views.append({'buffer': 0, 'byteOffset': o, 'byteLength': len(b)}); o += len(b)
-    acc = [
-        {'bufferView': 0, 'componentType': 5126, 'count': len(P), 'type': 'VEC3', 'min': P.min(0).tolist(), 'max': P.max(0).tolist()},
-        {'bufferView': 1, 'componentType': 5126, 'count': len(N), 'type': 'VEC3'},
-        {'bufferView': 2, 'componentType': 5126, 'count': len(T), 'type': 'VEC2'},
-        {'bufferView': 3, 'componentType': 5126, 'count': len(C), 'type': 'VEC3'},
-        {'bufferView': 4, 'componentType': 5125, 'count': len(I), 'type': 'SCALAR'}]
+    blobs, views, accessors, meshes, nodes = [], [], [], [], []
+    def add(arr, typ, comp, minmax=False):
+        b = arr.tobytes(); off = sum(len(x) for x in blobs); blobs.append(b)
+        views.append({'buffer': 0, 'byteOffset': off, 'byteLength': len(b)})
+        a = {'bufferView': len(views) - 1, 'componentType': comp, 'count': len(arr), 'type': typ}
+        if minmax: a['min'] = arr.min(0).tolist(); a['max'] = arr.max(0).tolist()
+        accessors.append(a); return len(accessors) - 1
+    summary = []
+    for name, ms in groups.items():
+        P, N, T, C, I = [], [], [], [], []
+        for pos, nrm, uv, col, tris in ms:
+            base = len(P)
+            P += [p * flip for p in pos]; N += [n * flip for n in nrm]; T += list(uv); C += list(col)
+            I += [(a + base, c + base, b + base) for a, b, c in tris]  # the flip mirrors: swap two to keep facing
+        if not I: continue
+        P = np.array(P, np.float32); N = np.array(N, np.float32); T = np.array(T, np.float32)
+        C = np.array(C, np.float32); I = np.array(I, np.uint32).ravel()
+        prim = {'attributes': {'POSITION': add(P, 'VEC3', 5126, True), 'NORMAL': add(N, 'VEC3', 5126),
+                               'TEXCOORD_0': add(T, 'VEC2', 5126), 'COLOR_0': add(C, 'VEC3', 5126)},
+                'indices': add(I, 'SCALAR', 5125), 'material': 0}
+        meshes.append({'name': name, 'primitives': [prim]}); nodes.append({'mesh': len(meshes) - 1, 'name': name})
+        summary.append(f'{name}: {len(ms)} batches, {len(I) // 3} triangles')
+    nodes.append({'name': 'game camera', 'camera': 0})
+    buf = b''.join(blobs)
     doc = {'asset': {'version': '2.0', 'generator': 'dw5xl issue 101 scene_export'},
-           'buffers': [{'byteLength': len(buf), 'uri': 'data:application/octet-stream;base64,' + base64.b64encode(buf).decode()}],
-           'bufferViews': views, 'accessors': acc,
-           'materials': [{'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1], 'metallicFactor': 0, 'roughnessFactor': 1}, 'doubleSided': True}],
-           'meshes': [{'name': 'characters', 'primitives': [{'attributes': {'POSITION': 0, 'NORMAL': 1, 'TEXCOORD_0': 2, 'COLOR_0': 3}, 'indices': 4, 'material': 0}]}],
-           'nodes': [{'mesh': 0, 'name': 'characters (view space)'},
-                     {'name': 'camera', 'camera': 0}],
-           'cameras': [{'type': 'perspective', 'perspective': {'yfov': float(2 * np.arctan(224 / np.median(cams[:, 1]))), 'aspectRatio': 16 / 9, 'znear': 1.0, 'zfar': 100000.0}}],
-           'scenes': [{'nodes': [0, 1]}], 'scene': 0}
-    json.dump(doc, open(out, 'w'))
-    print(f'{len(meshes)} batches from field {keep}, {len(P)} vertices, {len(I)//3} triangles; runs per field {ticks}; '
-          f'projection fx {np.median(cams[:,0]):.1f} fy {np.median(cams[:,1]):.1f} centre {np.median(cams[:,2]):.1f},{np.median(cams[:,3]):.1f}')
+           'buffers': [{'byteLength': len(buf)}], 'bufferViews': views, 'accessors': accessors,
+           'materials': [{'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1], 'metallicFactor': 0,
+                                                   'roughnessFactor': 1}, 'doubleSided': True}],
+           'meshes': meshes, 'nodes': nodes,
+           'cameras': [{'type': 'perspective', 'perspective': {'yfov': float(2 * np.arctan(224 / cam[1])),
+                                                              'aspectRatio': 16 / 9, 'znear': 1.0, 'zfar': 200000.0}}],
+           'scenes': [{'nodes': list(range(len(nodes)))}], 'scene': 0}
+    if out.endswith('.glb'):
+        js = json.dumps(doc).encode(); js += b' ' * ((4 - len(js) % 4) % 4); buf += b'\0' * ((4 - len(buf) % 4) % 4)
+        open(out, 'wb').write(struct.pack('<III', 0x46546C67, 2, 28 + len(js) + len(buf)) +
+                              struct.pack('<II', len(js), 0x4E4F534A) + js + struct.pack('<II', len(buf), 0x004E4942) + buf)
+    else:
+        doc['buffers'][0]['uri'] = 'data:application/octet-stream;base64,' + base64.b64encode(buf).decode()
+        json.dump(doc, open(out, 'w'))
+    print('; '.join(summary) + f'; runs per field {ticks}; projection fx {cam[0]:.1f} fy {cam[1]:.1f} '
+          f'centre {cam[2]:.1f},{cam[3]:.1f} z {cam[4]:.1f} + {cam[5]:.0f}/w')
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
