@@ -41,8 +41,8 @@ def gif_vertices(g):
                 v = {}
                 for r in regs:
                     a, b = struct.unpack_from('<QQ', pk, p); p += 16
-                    if r == 2: v['st'] = struct.unpack_from('<2f', pk, p - 16)
-                    if r == 1: v['q'] = struct.unpack_from('<f', pk, p - 4)[0]
+                    if r == 2:  # PACKED ST: S, T, Q
+                        v['st'] = struct.unpack_from('<2f', pk, p - 16); v['q'] = struct.unpack_from('<f', pk, p - 8)[0]
                     if r == 4: x, y, z = struct.unpack_from('<3I', pk, p - 16); v['xyz'] = (x & 0xffff, y & 0xffff, z)
                 if 'xyz' in v: out.append(v)
             if flg != 0: p += (nloop * nreg * 8 if flg == 1 else nloop * 16)

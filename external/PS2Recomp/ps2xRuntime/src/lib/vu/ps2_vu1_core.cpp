@@ -2097,7 +2097,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 const uint64_t start = ps2x::capture_key::startTick().load(std::memory_order_acquire);
                 return start != UINT64_MAX && tick >= start && tick < start + ps2x::capture_key::length();
             }() &&
-            !m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() && m_writebackHorizon <= m_cycle)
+            // Offline replays need a run that starts with idle pipelines; an F11 scene capture (issue 101) only reads
+            // the run's inputs, so it keeps every run and notes in <stem>.idle whether it started idle.
+            (s_capKey || (!m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() &&
+                          m_writebackHorizon <= m_cycle)))
         {
             const std::string stem = std::string(s_runCapture) + "." + std::to_string(s_captured++);
             const auto dump = [&](const char *suffix, const void *bytes, size_t size)
@@ -2113,6 +2116,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             dump(".state", &m_state, sizeof(m_state));
             const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
             dump(".tick", &tick, sizeof(tick));
+            const uint8_t idle = !m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() &&
+                                 m_writebackHorizon <= m_cycle;
+            dump(".idle", &idle, 1);
+            if (s_captured == 1u || (s_captured & 255u) == 0u)
+                std::fprintf(stderr, "[vu1capture] %u runs captured (field %llu)\n", s_captured,
+                             static_cast<unsigned long long>(tick));
         }
     }
     m_lastRunLifted = false;

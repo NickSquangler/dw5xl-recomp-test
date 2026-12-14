@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Issue 101 phase 0: one battle frame's characters/soldiers (the da28 VU1 program family) as a glTF scene in the
-camera's view space, from VU1 run captures (PS2X_VU1_RUN_CAPTURE=<prefix>, _FROM=key, F11).
+"""Issue 101 phase 0: one battle frame's characters, soldiers and officers (the da28 and battle actor VU1 program
+families) as a glTF scene in the camera's view space, from VU1 run captures (PS2X_VU1_RUN_CAPTURE=<prefix>,
+_FROM=key, F11).
 usage: scene_export.py <capture prefix> <out.gltf>   (reads <prefix>.N.code/.data/.state/.tick)
 Game-derived output: keep it local."""
 import glob, json, struct, sys, base64, numpy as np
 
 DA28 = {0x8d905f87f3bcba9d, 0xfb6ec66cb41b245f, 0xec79aa0410a94ef6}
+ACTOR = {0xc93b67a8d567d56f, 0x8c315034cbd43ebc}   # battle actor program at 0x0800
 
 def fnv(b):
     h = 1469598103934665603
@@ -16,10 +18,14 @@ def qf(d, a): return np.array(struct.unpack_from('<4f', d, (a & 0x3ff) * 16))
 def qi(d, a): return struct.unpack_from('<4i', d, (a & 0x3ff) * 16)
 
 def split(M):
-    rw = M[3, :3]; tw = M[3, 3]; cx = M[0, :3] @ rw; cy = M[1, :3] @ rw
-    rx = M[0, :3] - cx * rw; ry = M[1, :3] - cy * rw; fx = np.linalg.norm(rx); fy = np.linalg.norm(ry)
-    R = np.array([rx / fx, ry / fy, rw]); t = np.array([(M[0, 3] - cx * tw) / fx, (M[1, 3] - cy * tw) / fy, tw])
-    return R, t, (fx, fy, cx, cy)
+    """M = P @ [s*R | t] with P = [[fx,0,cx,0],[0,fy,cy,0],[0,0,a,b],[0,0,1,0]] (w = view depth), R a rotation and s
+    the model's scale (1 for bones). Returns s*R, t and (fx, fy, cx, cy)."""
+    rw = M[3, :3]; tw = M[3, 3]; sc = np.linalg.norm(rw); u = rw / sc
+    cx = M[0, :3] @ u / sc; cy = M[1, :3] @ u / sc
+    rx = M[0, :3] - cx * rw; ry = M[1, :3] - cy * rw
+    fx = np.linalg.norm(rx) / sc; fy = np.linalg.norm(ry) / sc
+    SR = np.array([rx / fx, ry / fy, rw]); t = np.array([(M[0, 3] - cx * tw) / fx, (M[1, 3] - cy * tw) / fy, tw])
+    return SR, t, (fx, fy, cx, cy)
 
 def run_mesh(d, top, vf):
     count = qi(d, top + 3)[0] & 0x7fff; p = top + 4
@@ -45,20 +51,45 @@ def run_mesh(d, top, vf):
     cams = [b[2] for b in bone.values()]
     return pos, nrm, uv, col, tris, cams
 
+def actor_mesh(d, top, vf):
+    """Battle actor program (entry 0x0800): one clip matrix (vf1-vf4) per run, triangle lists; see vu1_actor_check."""
+    M = np.array([vf[1], vf[2], vf[3], vf[4]]).T
+    R, t, cam = split(M)
+    L = np.array([vf[5][:3], vf[6][:3], vf[7][:3]])      # light rows (model space)
+    batches = qi(d, top)[0]; p = top + 1
+    pos, nrm, uv, col = [], [], [], []
+    for _ in range(max(batches, 1)):
+        n = qi(d, p)[0] & 0x7fff; p += 1
+        for i in range(n):
+            pp = qf(d, p + i)[:3]; nn = qf(d, p + n + i)[:3]
+            pos.append(R @ pp + t); m = R @ nn; nrm.append(m / (np.linalg.norm(m) or 1))  # R: scaled rotation
+            lit = np.clip(L @ nn, 0, None)
+            c = np.clip(vf[8][:3] * lit[0] + vf[9][:3] * lit[1] + vf[10][:3] * lit[2] + vf[11][:3], 0, 255) / 255.0
+            col.append(c); uv.append(qf(d, p + 3 * n + i)[:2])
+        p += 4 * n
+    tris = []
+    for i in range(0, len(pos) - 2, 3):
+        a, b, c = pos[i], pos[i + 1], pos[i + 2]
+        if min(a[2], b[2], c[2]) > 1.0:          # in front of the camera
+            tris.append((i, i + 1, i + 2))
+    return pos, nrm, uv, col, tris, [cam]
+
 def main(prefix, out):
     meshes = []; cams = []; ticks = {}
     for code_file in sorted(glob.glob(prefix + '.*.code'), key=lambda f: int(f.rsplit('.', 2)[1])):
         stem = code_file[:-5]
         code = open(code_file, 'rb').read()
-        if fnv(code) not in DA28: continue
+        h = fnv(code)
+        if h not in DA28 and h not in ACTOR: continue
         st = open(stem + '.state', 'rb').read(); d = open(stem + '.data', 'rb').read()
         try: tick = struct.unpack('<Q', open(stem + '.tick', 'rb').read())[0]
         except OSError: tick = 0
         vf = np.array(struct.unpack_from('<128f', st, 0)).reshape(32, 4)
         off = (512 + 64 + 16 + 16 + 16 + 8 + 6 + 3) // 4 * 4; top, = struct.unpack_from('<I', st, off)
         pc, = struct.unpack_from('<I', st, 512 + 64 + 16 + 16)
-        if pc != 0x10: continue
-        m = run_mesh(d, top, vf)
+        if h in DA28 and pc == 0x10: m = run_mesh(d, top, vf)
+        elif h in ACTOR and pc == 0x800: m = actor_mesh(d, top, vf)
+        else: continue
         if m[4]: meshes.append(m + (tick,)); ticks[tick] = ticks.get(tick, 0) + 1
     if not meshes:
         sys.exit('no character runs found')
