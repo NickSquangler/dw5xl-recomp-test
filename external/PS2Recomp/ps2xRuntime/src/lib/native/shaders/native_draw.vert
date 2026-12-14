@@ -17,11 +17,16 @@ layout(push_constant) uniform Registers
 	uint fog_color;
 	vec2 texel_scale;   // 1 / texture size (FST)
 	uint pass;
+	vec4 light;         // phase 2, per-pixel lighting (flags bit 16): the view-space light direction
+	vec4 light_color;   // the program's vf12
+	vec4 ambient;       // vf15
+	vec4 max_color;     // vf29
 } registers;
 
 layout(location = 0) noperspective out vec4 vColor;
 layout(location = 1) noperspective out vec4 vSTQF;
 layout(location = 2) out vec3 vNormal;
+layout(location = 3) out float vNormalLength;
 
 void main()
 {
@@ -30,4 +35,5 @@ void main()
 	vColor = aColor;
 	vSTQF = aSTQF;
 	vNormal = aNormal.xyz;
+	vNormalLength = length(aNormal.xyz);   // the weighted normal's length is part of the game's shading
 }

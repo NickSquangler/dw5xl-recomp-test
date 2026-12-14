@@ -35,6 +35,7 @@ namespace ps2x::native
         float light[3] = {};     // light direction in view space (towards the light)
         float lightColor[3] = {};
         float ambient[3] = {};
+        float maxColor[4] = {};  // the program's colour limit (vf29); w: the vertex alpha it sends (issue 101 phase 2)
         uint64_t header[8] = {}; // the program's 4 header qwords (GIF tag and A+D register writes) it sends first
         std::vector<Vertex> vertices;
     };
@@ -53,6 +54,9 @@ namespace ps2x::native
         static bool enabled();    // PS2X_NATIVE_SCENE=1 (record meshes) or 2 (draw them natively); default off
         static bool drawNative(); // PS2X_NATIVE_SCENE=2, or PC SETTINGS -> NEW RENDERER
         static void setDrawNative(bool on);   // live: the next character batches go one way or the other
+        // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
+        static bool perPixelLighting();
+        static void setPerPixelLighting(bool on);
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

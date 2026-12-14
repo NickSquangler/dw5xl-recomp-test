@@ -3,6 +3,7 @@
 layout(location = 0) noperspective in vec4 vColor;
 layout(location = 1) noperspective in vec4 vSTQF;
 layout(location = 2) in vec3 vNormal;
+layout(location = 3) in float vNormalLength;
 
 layout(set = 0, binding = 0) uniform sampler2D uTexture;
 
@@ -11,12 +12,16 @@ layout(push_constant) uniform Registers
 	vec2 offset;
 	vec2 scale;
 	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11 clamp S, 12 clamp T,
-	                    // 13-14 blend factor (0 As, 2 FIX), 15 alpha only (second pass)
+	                    // 13-14 blend factor (0 As, 2 FIX), 16 per-pixel lighting
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
 	vec2 texel_scale;
 	uint pass;
+	vec4 light;
+	vec4 light_color;
+	vec4 ambient;
+	vec4 max_color;
 } registers;
 
 layout(location = 0) out vec4 FragColor;
@@ -26,6 +31,15 @@ bool flag(uint bit) { return (registers.flags & (1u << bit)) != 0u; }
 void main()
 {
 	vec4 cv = vColor * 255.0;
+	if (flag(16))
+	{
+		// Phase 2: the character program's lighting, min(vf12 * max(N.L, 0) + vf15, vf29), at every pixel instead of
+		// at the corners (N: the interpolated normal at the corners' length, as the game's weighted normals).
+		float len = length(vNormal);
+		vec3 n = len > 1e-6 ? vNormal * (vNormalLength / len) : vec3(0.0);
+		float nl = max(dot(n, registers.light.xyz), 0.0);
+		cv.rgb = floor(min(registers.light_color.rgb * nl + registers.ambient.rgb, registers.max_color.rgb) + 0.5);
+	}
 	vec4 c = cv;
 	if (flag(0))
 	{

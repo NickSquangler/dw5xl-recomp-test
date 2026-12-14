@@ -620,7 +620,7 @@ void benchFast(const std::string &prefix, int count, int iterations)
 // with the XYZ the program sent to the GS (12.4 fixed point; off-screen values wrap at 4096 pixels).
 void nativeCheck(const std::string &prefix, int count)
 {
-    int runs = 0, vertices = 0, within = 0;
+    int runs = 0, vertices = 0, within = 0, colorRuns = 0, colorWithin = 0, colorWorst = 0, colorShown = 0;
     double worst = 0;
     for (int capture = 0; capture < count; ++capture)
     {
@@ -646,6 +646,7 @@ void nativeCheck(const std::string &prefix, int count)
         vl::LiftAccess::captureGifForTest(vu, nullptr);
         // XYZF2 of each vertex: after the 4-word header packet, per vertex ST, RGBAQ, XYZF2 (PACKED).
         std::vector<std::pair<int, int>> sent;
+        std::vector<std::array<uint32_t, 4>> colors;
         size_t off = 0;
         while (off + 4 <= gif.size())
         {
@@ -663,7 +664,13 @@ void nativeCheck(const std::string &prefix, int count)
                 const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
                 for (uint32_t l = 0; l < nloop; ++l)
                     for (uint32_t r = 0; r < nreg; ++r, p += 16)
-                        if (((hi >> (4 * r)) & 15) == 4)
+                        if (((hi >> (4 * r)) & 15) == 1)
+                        {
+                            uint32_t rgba[4];
+                            std::memcpy(rgba, pk + p, 16);
+                            colors.push_back({rgba[0], rgba[1], rgba[2], rgba[3]});
+                        }
+                        else if (((hi >> (4 * r)) & 15) == 4)
                         {
                             uint32_t xy[2];
                             std::memcpy(&xy[0], pk + p, 4);
@@ -687,10 +694,33 @@ void nativeCheck(const std::string &prefix, int count)
             ++vertices;
             within += err <= 1.0;
             worst = std::max(worst, err);
+            // Issue 101 phase 2: the program's vertex colour = min(vf12 * max(N.L, 0) + vf15, vf29)
+            if (colors.size() == sent.size())
+            {
+                const float nl = std::max(0.0f, v.normal[0] * batch.light[0] + v.normal[1] * batch.light[1] + v.normal[2] * batch.light[2]);
+                int d = 0;
+                for (int k = 0; k < 3; ++k)
+                {
+                    const float pred = std::min(batch.lightColor[k] * nl + batch.ambient[k], batch.maxColor[k]);
+                    d = std::max(d, std::abs(int(std::lround(pred)) - int(colors[i][size_t(k)])));
+                }
+                colorRuns += i == 0;
+                colorWithin += d <= 2;
+                colorWorst = std::max(colorWorst, d);
+                if (d > 8 && colorShown < 5)
+                {
+                    ++colorShown;
+                    std::cout << "colour run " << capture << " vertex " << i << ": sent " << colors[i][0] << "," << colors[i][1] << ","
+                              << colors[i][2] << "," << colors[i][3] << " N.L " << nl << " light " << batch.lightColor[0] << " amb "
+                              << batch.ambient[0] << " max " << batch.maxColor[0] << "\n";
+                }
+            }
         }
     }
     std::cout << "native character decode: " << runs << " runs, " << within << "/" << vertices
               << " vertices within 1 px of the program's output, worst " << worst << " px\n";
+    std::cout << "vertex colours from the decoded lighting: " << colorWithin << "/" << vertices << " within 2 (worst " << colorWorst
+              << ", " << colorRuns << " runs)\n";
     require(runs > 0 && within == vertices, "native decode matches the program");
 }
 

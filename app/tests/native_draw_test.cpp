@@ -201,8 +201,12 @@ GSVertex gsVertex(const StripVertex &x)
     return v;
 }
 
-bool vulkanChecks(bool blend, bool fog, int texture = 0)   // texture: 0 none, 1 nearest, 2 bilinear
+// texture: 0 none, 1 nearest, 2 bilinear; lit: phase 2 per-pixel lighting with one normal and light for the whole
+// strip, the vertex colours being what the program's formula gives (so both paths must agree)
+// wrongColors: the vertex colours are not the formula's: per-pixel lighting must replace them (the paths differ)
+bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false)
 {
+    ps2x::native::Scene::setPerPixelLighting(lit);
     GSVulkanBackend b;
     std::vector<uint8_t> vram(4u << 20);
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
@@ -240,8 +244,23 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0)   // texture: 0 none, 1
         }
     }
     // the strip: paraLLEl-GS into A, natively into B
-    const auto v = strip();
-    const auto mesh = meshFor(v);
+    auto v = strip();
+    if (lit)
+        for (StripVertex &x : v)   // light 100/80/60 * N.L 1 + ambient 50
+        {
+            x.r = wrongColors ? 20 : 150; x.g = wrongColors ? 20 : 130; x.b = wrongColors ? 20 : 110;
+        }
+    auto litMesh = std::make_shared<ps2x::native::Batch>(*meshFor(v));
+    const float lightColor[3] = {100.0f, 80.0f, 60.0f};
+    for (int k = 0; k < 3; ++k)
+    {
+        litMesh->light[k] = k == 2 ? -1.0f : 0.0f;
+        litMesh->lightColor[k] = lightColor[k];
+        litMesh->ambient[k] = 50.0f;
+        litMesh->maxColor[k] = 255.0f;
+    }
+    for (auto &mv : litMesh->vertices) { mv.normal[0] = 0.0f; mv.normal[1] = 0.0f; mv.normal[2] = -1.0f; }
+    const std::shared_ptr<const ps2x::native::Batch> mesh = litMesh;
     GSNativeDraw draw;
     draw.mesh = mesh;
     const uint16_t ends[] = {2, 4, 5, 6};
@@ -296,10 +315,13 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0)   // texture: 0 none, 1
             colorOff += d > 2u;
             zOff += (za > zb ? za - zb : zb - za) > 2u;
         }
-    std::printf("vulkan (blend %d, fog %d, texture %d): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
-                int(fog), texture, pixels, colorOff, maxDiff, zOff);
+    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
+                int(fog), texture, int(lit), wrongColors ? ", game colours replaced" : "", pixels, colorOff, maxDiff, zOff);
     // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
-    CHECK(colorOff * 100u <= pixels);
+    if (wrongColors)
+        CHECK(colorOff * 10u > pixels);   // the strip covers about a quarter of the picture
+    else
+        CHECK(colorOff * 100u <= pixels);
     CHECK(zOff * 100u <= pixels);
     return true;
 }
@@ -322,6 +344,8 @@ int main()
         vulkanChecks(true, true);
         vulkanChecks(false, false, 1);
         vulkanChecks(true, true, 2);
+        vulkanChecks(false, true, 1, true);
+        vulkanChecks(false, false, 0, true, true);
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

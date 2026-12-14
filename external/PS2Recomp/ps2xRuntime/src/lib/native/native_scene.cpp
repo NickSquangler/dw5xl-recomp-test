@@ -141,10 +141,7 @@ namespace ps2x::native
                 }
                 lightWeight += 1.0f;
             }
-            const float len = std::sqrt(vx.normal[0] * vx.normal[0] + vx.normal[1] * vx.normal[1] + vx.normal[2] * vx.normal[2]);
-            if (len > 1e-6f)
-                for (float &c : vx.normal)
-                    c /= len;
+            // Not normalised: the program lights with the weighted sum as it is (its length is part of the shading).
             out.vertices.push_back(vx);
         }
         const float l = std::sqrt(lightSum[0] * lightSum[0] + lightSum[1] * lightSum[1] + lightSum[2] * lightSum[2]);
@@ -153,6 +150,7 @@ namespace ps2x::native
             out.light[k] = l > 1e-6f ? lightSum[k] / l : 0.0f;
             out.lightColor[k] = state.vf[12][k];
             out.ambient[k] = state.vf[15][k];
+            out.maxColor[k] = state.vf[29][k];
         }
         (void)lightWeight;
         return true;
@@ -179,6 +177,9 @@ namespace ps2x::native
 
     bool Scene::enabled() { return mode().load(std::memory_order_relaxed) != 0; }
     bool Scene::drawNative() { return mode().load(std::memory_order_relaxed) == 2; }
+    namespace { std::atomic<bool> g_perPixel{true}; }
+    bool Scene::perPixelLighting() { return g_perPixel.load(std::memory_order_relaxed); }
+    void Scene::setPerPixelLighting(bool on) { g_perPixel.store(on, std::memory_order_relaxed); }
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

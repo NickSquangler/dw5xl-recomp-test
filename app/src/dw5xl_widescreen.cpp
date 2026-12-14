@@ -314,6 +314,7 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("sharpen", text)) runtime.setPresentSharpen(text == "on");
     if (ps2x::settings::loadText("upscaler", text)) runtime.setPresentUpscaler(text != "off");   // NIS unless turned off
     if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
+    if (ps2x::settings::loadText("smooth_lighting", text)) ps2x::native::Scene::setPerPixelLighting(text != "off");
     runtime.setPictureShape(kShapes[g_aspect.load()]);
 }
 } // namespace

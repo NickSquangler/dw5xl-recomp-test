@@ -38,8 +38,13 @@ struct DrawPush
     uint32_t fogColor;
     float texelScale[2];
     uint32_t pass;
+    uint32_t pad0;
+    float light[4];       // phase 2: per-pixel lighting
+    float lightColor[4];
+    float ambient[4];
+    float maxColor[4];
 };
-static_assert(sizeof(DrawPush) == 44, "DrawPush must match native_draw.vert/.frag");
+static_assert(sizeof(DrawPush) == 112 && offsetof(DrawPush, light) == 48, "DrawPush must match native_draw.vert/.frag");
 
 // The load/store shaders' push constants (native_common.h Registers).
 struct VramPush
@@ -317,6 +322,19 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (s.prim.fge) flags |= 1u << 4;
     if (ate) flags |= (1u << 6) | (atst << 7);
     if (c.fba & 1u) flags |= 1u << 10;
+    // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour)
+    if (native::Scene::perPixelLighting() && s.prim.iip)
+    {
+        const native::Batch &b = *draw.mesh;
+        flags |= 1u << 16;
+        for (int k = 0; k < 3; ++k)
+        {
+            d.push.light[k] = b.light[k];
+            d.push.lightColor[k] = b.lightColor[k];
+            d.push.ambient[k] = b.ambient[k];
+            d.push.maxColor[k] = b.maxColor[k];
+        }
+    }
     const uint32_t csel = (c.alpha >> 4) & 3u;
     flags |= csel << 13;
     d.push.flags = flags;
