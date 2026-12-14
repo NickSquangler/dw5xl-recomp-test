@@ -4,6 +4,24 @@ Static recompilation of **Dynasty Warriors 5 Xtreme Legends** (PAL SLES_538.60) 
 **PS2Recomp** (MIPS R5900 → C++), Vulkan paraLLEl-GS renderer. Goal: XL fully playable natively, including XL's
 **Load Original** (DW5 disc), movies included. GitHub: TheSlackbringer/dw5xl-recomp.
 
+## This fork's goal (NickSquangler/dw5xl-recomp-test, owner decision 2026-12-14)
+This fork runs the US disc (SLUS-212.99) on Windows and aims **better than a PS2, not a copy of one**: use a modern
+PC (many cores, a big GPU) for speed and visuals. Where the rules below ask for exact PS2 behaviour, this goal wins:
+- **No cycle-exact hardware timing where the game does not need it.** VU1/VU0 programs may run as plain native
+  math (results at once, as PCSX2's fast paths do); the exact-timing path stays as a switch for comparisons. What the
+  game visibly depends on (flags, Q, XGKICK order, data it reads back) must still come out right: check differences
+  against the exact path and PCSX2, and fix what the game shows.
+- **Use more cores:** independent work (VU1 batches, texture loading) may run in parallel; results keep the game's order.
+- **Modern rendering is a goal,** not only a scaled-up PS2 GS: the planned renderer takes the game's models,
+  textures and camera and draws them with modern techniques (per-pixel lighting, shadows, anti-aliasing, longer
+  draw distance). Spec first, the owner approves.
+- **Build on open source before writing from scratch** (owner, 2026-12-14): prefer licence-compatible projects
+  (GPL-3.0-compatible: MIT, BSD, Apache-2.0, GPL), name them in THIRD_PARTY.md. Granite (MIT, already a dependency
+  of paraLLEl-GS) has a scene renderer with clustered lights, shadows, SSAO, TAA/SMAA/FXAA and HDR; PCSX2 (GPL-3.0)
+  is the reference for fast VU paths and the GS; RT64 (MIT) is the model for an N64-style modern renderer.
+- "Performance changes must give identical output" applies to changes meant to keep the picture; changes made for
+  speed under this goal list what may differ and are checked against the exact path and PCSX2 instead.
+
 Read first: this file → `notes/issues/README.md` (local: index, "Waiting for you", working agreement) → the current
 issue's `spec.md` and `work.md`. Setup/build commands: `notes/PROJECT_SETUP.md`. Look-ups (repo map, debug switches,
 Ghidra, PCSX2, record/replay, pitfalls): "Reference" at the end of this file. History only: `notes/BRINGUP.md`,
@@ -319,4 +337,5 @@ capture with F11 instead of a tick number; it then covers `PS2X_CAPTURE_TICKS` f
 - IOP RPC server functions run outside any IOP thread; blocking waits there need the host-wait pump (issue 004).
 - Never measure stutter with frame dumps on (PNG dumps cause 40 ms hitches); the F2 overlay/[hud] VSync figure reads 48–51
   by aliasing even when pacing is perfect — use late fields and game FPS.
-- Lifted VU1 code must stay cycle-exact with the interpreter (Q/flag/XGKICK timing is observable by the game).
+- Lifted VU1 code in the exact path stays cycle-exact with the interpreter (Q/flag/XGKICK timing is observable by
+  the game). The fork's fast path drops the timing (see "This fork's goal"); compare it against the exact path.
