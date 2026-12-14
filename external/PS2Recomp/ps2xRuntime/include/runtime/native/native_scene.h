@@ -127,6 +127,14 @@ namespace ps2x::native
         // (2, 4, 8, 16; default 8)
         static int textureFilter();
         static void setTextureFilter(int maxAnisotropy);
+        // Issue 101 M1: RESOLUTION of the native renderer's pictures: 0 NATIVE (the window's picture area, in screen
+        // pixels; the default), 1 1080p, 2 1440p, 3 4K (2160 lines), 4 PS2 (the game's own size)
+        static int resolution();
+        static void setResolution(int mode);
+        // the window's picture area in screen pixels (the window code, every frame)
+        static void setWindowPicture(float width, float height);
+        // pixels per PS2 pixel, across and down, for a displayed picture of width x height PS2 pixels (1 .. 16)
+        static void pictureScale(uint32_t width, uint32_t height, float &kx, float &ky);
         // Phase 3: the terrain and the buildings go through the native renderer too (default on; with NEW RENDERER)
         static bool nativeTerrain();
         static void setNativeTerrain(bool on);

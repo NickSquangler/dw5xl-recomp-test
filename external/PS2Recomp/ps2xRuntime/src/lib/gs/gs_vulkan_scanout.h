@@ -141,7 +141,8 @@ struct VulkanGsScanoutState
 // Completed readbacks are only mapped here (state.staged); finishVulkanGsPresent copies them.
 // Issue 101 M1: the native renderer's high-resolution picture of a displayed buffer (fbp, fbw, psm, the PS2 size
 // shown), with its pixels per PS2 pixel; null when it has none.
-using VulkanGsPictureSource = std::function<Vulkan::ImageHandle(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float &)>;
+using VulkanGsPictureSource =
+    std::function<Vulkan::ImageHandle(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float &kx, float &ky)>;
 void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                      VulkanGsScanoutState &state,
                      const GSPresentationRequest &request,

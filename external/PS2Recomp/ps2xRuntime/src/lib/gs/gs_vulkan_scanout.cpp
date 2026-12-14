@@ -282,28 +282,23 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     // circuit, from the buffer's corner), is shown instead: any size, not paraLLEl-GS's 1/2/4x of VRAM
     Vulkan::ImageHandle shown = output.image;
     bool picture = false;
+    float pictureKx = 1.0f, pictureKy = 1.0f;
     const Circuit &shownCircuit = first.enabled ? first : second;
     if (pictures && *pictures && !(first.enabled && second.enabled && first.framebuffer.FBP != second.framebuffer.FBP) &&
         shownCircuit.framebuffer.DBX == 0 && shownCircuit.framebuffer.DBY == 0)
     {
-        float k = 1.0f;
         if (Vulkan::ImageHandle image = (*pictures)(shownCircuit.framebuffer.FBP, shownCircuit.framebuffer.FBW,
                                                     shownCircuit.framebuffer.PSM, shownCircuit.width,
-                                                    shownCircuit.height, k))
+                                                    shownCircuit.height, pictureKx, pictureKy))
         {
             shown = image;
             picture = true;
             ++state.pictures;
         }
-        (void)k;
     }
     const uint32_t fullWidth = shown->get_width(), fullHeight = shown->get_height();
-    const auto width = picture ? std::min(fullWidth, uint32_t(std::ceil(float(shownCircuit.width) * float(fullWidth) /
-                                                                          float(shownCircuit.framebuffer.FBW * 64u))))
-                               : fullWidth;
-    auto height = picture ? std::min(fullHeight, uint32_t(std::lround(float(width) * float(shownCircuit.height) /
-                                                                       float(shownCircuit.width))))
-                          : fullHeight;
+    const auto width = picture ? std::min(fullWidth, uint32_t(std::ceil(float(shownCircuit.width) * pictureKx))) : fullWidth;
+    auto height = picture ? std::min(fullHeight, uint32_t(std::ceil(float(shownCircuit.height) * pictureKy))) : fullHeight;
     if (!picture && (!width || !height || width > hostWidth * outputScale || height > hostHeight * outputScale))
     {
         char msg[128];

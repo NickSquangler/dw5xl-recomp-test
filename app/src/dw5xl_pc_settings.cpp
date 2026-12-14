@@ -594,7 +594,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {2, 3, 5, 2, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 0};
+constexpr int kValueCount[kRows] = {2, 5, 5, 2, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -1074,14 +1074,14 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {12, "VIBRATION"}, {13, "BOW CONTROL"}, {14, "SETUP"}, {15, "SYSTEM"}, {16, "BGM VOLUME"}, {17, "SE VOLUME"},
     {18, "SOUND TEST"}, {19, "SAVE"}, {20, "LOAD"}, {22, "ENDING - WEI"}, {23, "ENDING - WU"}, {24, "ENDING - SHU"},
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
-const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RENDER SCALE", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
+const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
                                                      "FILTERING"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
                                                           "The PC renderer: characters drawn with modern lighting and shadows."};
-const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How much detail the game draws.",
+const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How sharp the picture is. NATIVE: your screen's size.",
                             "Smooths the edges of the picture.", "Plays in a window or fullscreen.",
                             "Shows the frame rate in the top left corner (also F2).",
                             "The shape of the whole game. Choose your screen's shape; in battle you see more.", "How far you see in battle.", "NVIDIA Image Scaling: a sharper picture when it is enlarged to your screen.",
@@ -1095,7 +1095,8 @@ const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How 
                             "Draws the ground, buildings, trees and fences with the PC renderer too (NEW RENDERER).",
                             "Sharp, steady textures far away and at slanted angles (NEW RENDERER). OFF: as the PS2.",
                             "Restores this page's settings."};
-constexpr uint32_t kScales[3] = {1, 2, 4}, kSamples[5] = {1, 2, 4, 8, 16};
+constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
+const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
 
 struct Tex { Texture2D t{}; int w = 0, h = 0; };      // w, h: the picture's size in its source texels
 struct Assets {
@@ -1264,8 +1265,8 @@ void buildAssets()
     if (bootPics.empty() || bootPics[0].w != 512 || bootPics[0].h != 512) return;
     A.digits = decodeTim2(boot.data(), boot.size(), bootPics[0], 0);
     auto numberText = [&](const std::string &text) { return numberImage(A.digits, text); };
-    const char *res[3] = {"1X", "2X", "4X"}, *aa[5] = {"OFF", "2X", "4X", "8X", "16X"};
-    for (int v = 0; v < 3; ++v) { const MImage n = numberText(res[v]); A.number[0][v][0] = upload(n); A.number[0][v][1] = upload(tinted(n, k)); }
+    const char *res[5] = {"NATIVE", "1080P", "1440P", "4K", "PS2"}, *aa[5] = {"OFF", "2X", "4X", "8X", "16X"};
+    for (int v = 0; v < 5; ++v) { const MImage n = numberText(res[v]); A.number[0][v][0] = upload(n); A.number[0][v][1] = upload(tinted(n, k)); }
     for (int v = 1; v < 5; ++v) { const MImage n = numberText(aa[v]); A.number[1][v][0] = upload(n); A.number[1][v][1] = upload(tinted(n, k)); }
     const char *aspects[dw5xl::widescreen::kAspects] = {"4:3", "16:9", "21:9"};
     for (int v = 0; v < dw5xl::widescreen::kAspects; ++v) { const MImage n = numberText(aspects[v]); A.aspect[v][0] = upload(n); A.aspect[v][1] = upload(tinted(n, k)); }
@@ -1496,7 +1497,12 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
 {
     using namespace dw5xl::pcsettings;
     GS &gs = g_runtime->gs();
-    if (gs.getResolutionScale() != kScales[s.values.resolution]) ps2x::settings::setResolutionScale(gs, kScales[s.values.resolution]);
+    // RESOLUTION (issue 101 M1): the fork's renderer draws at that size itself; paraLLEl-GS (what it still draws, or
+    // everything with NEW RENDERER off) at the nearest of its own scales
+    ps2x::native::Scene::setResolution(s.values.resolution);
+    ps2x::settings::saveText("resolution", kResolutionNames[s.values.resolution]);
+    const uint32_t gsScale = s.values.resolution == 4 ? 1u : s.values.newRenderer == 0 ? 1u : s.values.resolution == 1 ? 2u : 4u;
+    if (gs.getResolutionScale() != gsScale) ps2x::settings::setResolutionScale(gs, gsScale);
     if (gs.getAASamples() != kSamples[s.values.antiAliasing]) ps2x::settings::setAntiAliasing(gs, kSamples[s.values.antiAliasing]);
     const bool vsync = s.values.vsync == 0;
     if (vsync != IsWindowState(FLAG_VSYNC_HINT)) { if (vsync) SetWindowState(FLAG_VSYNC_HINT); else ClearWindowState(FLAG_VSYNC_HINT); }
@@ -1565,7 +1571,8 @@ void drawOverlay()
         Values v;
         const uint32_t scale = g_runtime->gs().getResolutionScale(), samples = g_runtime->gs().getAASamples();
         v.vsync = IsWindowState(FLAG_VSYNC_HINT) ? 0 : 1;
-        v.resolution = scale >= 4 ? 2 : scale >= 2 ? 1 : 0;
+        v.resolution = ps2x::native::Scene::resolution();
+        (void)scale;
         v.antiAliasing = samples >= 16 ? 4 : samples >= 8 ? 3 : samples >= 4 ? 2 : samples >= 2 ? 1 : 0;
         v.display = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) ? 1 : 0;
         v.showFps = g_runtime->showFps() ? 0 : 1;
@@ -1669,7 +1676,7 @@ void drawOverlay()
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowScale || r == RowAspect ? 3 : r == RowAntiAliasing || r == RowFilter ? 5 : 2;
+        const int count = r == RowAspect ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)

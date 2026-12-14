@@ -5,7 +5,8 @@
 #include <cstdint>
 
 namespace dw5xl::pcsettings {
-// PC SETTINGS is a menu of four pages. Rows: VSYNC (ON, OFF), RENDER SCALE (1x, 2x, 4x), ANTI-ALIASING (OFF, 2x, 4x, 8x, 16x),
+// PC SETTINGS is a menu of four pages. Rows: VSYNC (ON, OFF), RESOLUTION (NATIVE, 1080P, 1440P, 4K, PS2: the size the
+// fork's renderer draws at, issue 101 M1; NATIVE = the screen's picture area), ANTI-ALIASING (OFF, 2x, 4x, 8x, 16x),
 // DISPLAY (WINDOW, FULLSCREEN), SHOW FPS (ON, OFF), ASPECT RATIO (4:3, 16:9, 21:9), FIELD OF VIEW (80 %..130 % in 5 % steps),
 // UPSCALER (ON, OFF: NVIDIA Image Scaling to the window), C1 SPEED (100 %..200 %) and RUN SPEED (100 %..150 %) in 5 % steps (the players' characters,
 // dw5xl_player_speed.h), NEW RENDERER (ON, OFF: characters drawn by the fork's native renderer, issue 101),
@@ -37,7 +38,7 @@ static_assert(pageRows(PageGraphics) == 6 && pageRows(PageDisplay) == 5 && pageR
               pageRows(PageRenderer) == 7);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
-struct Values { int vsync = 1, resolution = 1, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
+struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
                 c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0, occlusion = 0, bounce = 0, world = 0, filter = 3; };   // the new renderer OFF until it is verified
 // Options: opened from the game's Options menu (the game runs the screen). InPlay: opened with Esc or Back held
 // during play; the game is paused and its input blocked, the window thread runs the screen.

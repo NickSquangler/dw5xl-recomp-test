@@ -321,6 +321,8 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
     if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");
     if (ps2x::settings::loadText("native_props", text)) ps2x::native::Scene::setNativeProps(text != "off");
+    if (ps2x::settings::loadText("resolution", text))   // issue 101 M1: native, 1080p, 1440p, 4k, ps2
+        ps2x::native::Scene::setResolution(text == "1080p" ? 1 : text == "1440p" ? 2 : text == "4k" ? 3 : text == "ps2" ? 4 : 0);
     if (ps2x::settings::loadText("texture_filter", text))   // issue 101 M2: off, 2x, 4x, 8x, 16x
         ps2x::native::Scene::setTextureFilter(text == "off" ? 0 : std::atoi(text.c_str()));
     runtime.setPictureShape(kShapes[g_aspect.load()]);

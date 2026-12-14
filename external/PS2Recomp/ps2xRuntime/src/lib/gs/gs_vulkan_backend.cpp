@@ -209,22 +209,27 @@ struct GSVulkanBackend::Impl
     }
 
     // flush false: for calls that neither read nor write what queued native draws work on (issue 101 scene pass)
-    std::unique_lock<std::mutex> access(bool flush = true)
+    // keepShown (issue 101 M1): for calls that do not read VRAM (present, flush, finish): the picture the window
+    // shows stays on the GPU only.
+    std::unique_lock<std::mutex> access(bool flush = true, bool keepShown = false)
     {
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
-        if (flush) syncNative();   // issue 101: queued native draws and their pictures come before anything else
+        if (flush) syncNative(keepShown);   // issue 101: queued native draws and their pictures come before anything else
         return lock;
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
     std::unique_ptr<ps2x::gs::NativeRenderer> native;
     // Issue 101 M1: the window shows the native renderer's high-resolution picture of the displayed buffer
     VulkanGsPictureSource pictureSource = [this](uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
-                                                 uint32_t height, float &k) -> Vulkan::ImageHandle {
+                                                 uint32_t height, float &shownX, float &shownY) -> Vulkan::ImageHandle {
         if (!native || !ps2x::native::Scene::drawNative()) return {};
-        return native->displayPicture(fbp, fbw, psm, width, height, k);
+        float kx = 1.0f, ky = 1.0f;   // the RESOLUTION setting for this display's size (drawn at from now on)
+        ps2x::native::Scene::pictureScale(width, height, kx, ky);
+        native->setScale(kx, ky);
+        return native->displayPicture(fbp, fbw, psm, width, height, shownX, shownY);
     };
     void flushNative()
     {
@@ -236,12 +241,12 @@ struct GSVulkanBackend::Impl
     }
     // Issue 101 M1: the queue drawn and every high-resolution picture newer than VRAM written back (before
     // paraLLEl-GS draws, reads VRAM or shows it)
-    void syncNative()
+    void syncNative(bool keepShown = false)
     {
         flushNative();
         if (native && native->hasNewerPictures())
         {
-            native->writeBack(gs);
+            native->writeBack(gs, keepShown);
             dirty = true;
         }
     }
@@ -250,7 +255,6 @@ struct GSVulkanBackend::Impl
         if (!ps2x::native::Scene::drawNative()) return false;
         ensureTextures();
         if (!native) native = std::make_unique<ps2x::gs::NativeRenderer>(device);
-        native->setScale(float(currentScale.load(std::memory_order_relaxed)));   // issue 101 M1 (until RESOLUTION)
         return true;
     }
     void nativeStats()
@@ -498,11 +502,12 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
     p.transferState.y = p.transfer.trxpos.dsay + position / p.transfer.trxreg.rrw;
     if (complete) { p.transferState.direction = 3; p.transferState.totalPixels = 0; }
 }
-void GSVulkanBackend::Flush() { auto lock = m_impl->access(); m_impl->flushIfDirty(); }
+void GSVulkanBackend::Flush() { auto lock = m_impl->access(true, true); m_impl->flushIfDirty(); }
 void GSVulkanBackend::TextureFlush() { auto lock = m_impl->access(false); m_impl->reg(Reg::TEXFLUSH, 0, true); }
 void GSVulkanBackend::Sync(GSSyncReason reason)
 {
-    auto lock = m_impl->access(); m_impl->flushIfDirty();
+    // (a finish or present sync reads no VRAM: the shown picture stays on the GPU; readbacks write it back)
+    auto lock = m_impl->access(true, reason == GSSyncReason::Finish || reason == GSSyncReason::Presentation); m_impl->flushIfDirty();
     if (reason == GSSyncReason::Reset) m_impl->device.wait_idle();
 }
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
@@ -551,7 +556,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &c, uint32_t rgba)
 }
 bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, PresentationFrame &out)
 {
-    auto lock = m_impl->access(); auto &p = *m_impl;
+    auto lock = m_impl->access(true, true); auto &p = *m_impl;
     bool gpuScanout = false;
     bool updated = false;
     // The previous presentation's copied reads release their buffers here, under the device lock.
@@ -602,7 +607,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
 bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {
     // GS side, in order with the game's GS work (issue 023): reads the field the PS2 has just finished showing.
-    auto lock = m_impl->access(); auto &p = *m_impl;
+    auto lock = m_impl->access(true, true); auto &p = *m_impl;
     try
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,

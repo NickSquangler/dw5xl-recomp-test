@@ -260,7 +260,7 @@ struct NativeRenderer::Impl
     {
         uint32_t fbp = 0, fbw = 0, fpsm = 0, zbp = ~0u, zpsm = 0;
         uint32_t pw = 0, ph = 0;      // the PS2 pixels it covers, from (0, 0)
-        float k = 1.0f;               // high-resolution pixels per PS2 pixel
+        float kx = 1.0f, ky = 1.0f;   // high-resolution pixels per PS2 pixel, across and down
         uint32_t W = 0, H = 0;
         ImageHandle color, depth;
         ImageHandle copy;             // the picture as a group started, for draws that read the picture they draw into
@@ -319,7 +319,7 @@ struct NativeRenderer::Impl
         vp.numSamples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);
         vp.vramWords = pass.vram_size / 4u;
         vp.xLog2 = pass.sampling_rate_x_log2; vp.yLog2 = pass.sampling_rate_y_log2;
-        vp.kx = s.k; vp.ky = s.k;
+        vp.kx = s.kx; vp.ky = s.ky;
         vp.hiresW = s.W; vp.hiresH = s.H;
         return vp;
     }
@@ -950,7 +950,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // M1: above PS2 resolution the picture is shown whole each field (no interlacing), so the half-line shift between
     // fields (DW5: ofy 1936.5 / 1936.0) is dropped -- it would make the picture bob by half a line per field.
     const float ofx = c.xyoffset.ofx / 16.0f;
-    const float ofy = nativeScale(m_scale) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
+    const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
     const bool ps2 = !mesh || usePs2Positions();
     d.vertices.reserve(count * (sprite ? 6u : 3u));
@@ -1143,7 +1143,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     const uint32_t w = uint32_t(m_rect[2] - m_rect[0] + 1), h = uint32_t(m_rect[3] - m_rect[1] + 1);
     Impl &impl = *m_impl;
     // M1 step 2: the frame buffer's high-resolution picture, from (0, 0): its width, and the rows drawn so far
-    const float kSetting = nativeScale(m_scale);
+    const float kxSetting = nativeScale(m_scaleX), kySetting = nativeScale(m_scaleY);
     const uint32_t pw = t.fbw * 64u;
     uint32_t ph = std::min<uint32_t>((uint32_t(m_rect[3]) + 16u) & ~15u, 2048u);
     Impl::Surface *found = nullptr;
@@ -1164,11 +1164,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // M1: the draws go once into the frame buffer's high-resolution picture (k x k pixels per PS2 pixel), kept
         // between groups. A picture of another size or scale, or with another Z buffer, is written back first. It is
         // never coarser than paraLLEl-GS's sample grid, whose samples it is written back to.
-        const float k = std::max(kSetting, std::max(s.k, float(1u << pass.sampling_rate_y_log2)));
-        const uint32_t W = uint32_t(std::ceil(float(pw) * k)), H = uint32_t(std::ceil(float(ph) * k));
+        m_grid = std::max(m_grid, 1u << pass.sampling_rate_y_log2);   // (paraLLEl-GS's grid varies per pass: its largest)
+        const float kx = std::max(kxSetting, float(m_grid)), ky = std::max(kySetting, float(m_grid));
+        const uint32_t W = uint32_t(std::ceil(float(pw) * kx)), H = uint32_t(std::ceil(float(ph) * ky));
         if (W > kMaxSide || H > kMaxSide) return;
         const uint32_t zbp = t.zbp != ~0u ? t.zbp : s.zbp, zpsm = t.zbp != ~0u ? t.zpsm : s.zpsm;
-        if (s.color && (s.W != W || s.H != H || s.k != k || s.zbp != zbp || s.zpsm != zpsm))
+        if (s.color && (s.W != W || s.H != H || s.kx != kx || s.ky != ky || s.zbp != zbp || s.zpsm != zpsm))
         {
             if (s.dirty) impl.storeSurface(cmd, pass, s);
             s.valid = false;
@@ -1179,7 +1180,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             impl.createImages(s);
             s.valid = false;
         }
-        s.pw = pw; s.ph = ph; s.k = k; s.zbp = zbp; s.zpsm = zpsm;
+        s.pw = pw; s.ph = ph; s.kx = kx; s.ky = ky; s.zbp = zbp; s.zpsm = zpsm;
         const auto fullBarrier = [&] { Impl::barrierAll(cmd); };
 
         // paraLLEl-GS leaves its own pipeline state (subgroup size control, specialization constants) set
@@ -1390,15 +1391,15 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 // A high-resolution pixel X covers PS2 x in [X/k, (X+1)/k): its centre is the point X/k + 0.5/k,
                 // which for k = the sample grid is exactly a paraLLEl-GS sample's point.
                 DrawPush push{};
-                push.offset[0] = 0.5f / k;
-                push.offset[1] = 0.5f / k;
+                push.offset[0] = 0.5f / kx;
+                push.offset[1] = 0.5f / ky;
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
-                const int32_t X0 = int32_t(std::ceil(float(sx0) * k)), Y0 = int32_t(std::ceil(float(sy0) * k));
-                const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * k)));
-                const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * k)));
+                const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
+                const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
+                const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
                 if (X0 >= X1 || Y0 >= Y1) continue;
                 cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
                 // What passes the alpha test first (it writes Z), then what fails it: FB_ONLY colour and alpha
@@ -1432,15 +1433,18 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 }
 
 Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
-                                                   uint32_t height, float &k) const
+                                                   uint32_t height, float &kx, float &ky)
 {
     for (const Impl::Surface &s : m_impl->surfaces)
         if (s.color && s.valid && s.fbp == fbp && s.fbw == fbw && (s.fpsm & 0xFu) == (psm & 0xFu) && width <= s.pw &&
             height <= s.ph)
         {
-            k = s.k;
+            kx = s.kx;
+            ky = s.ky;
+            m_shownFbp = fbp;
             return s.color;
         }
+    m_shownFbp = ~0u;
     return {};
 }
 
@@ -1457,13 +1461,13 @@ void NativeRenderer::updateDirtyPages()
     }
 }
 
-void NativeRenderer::writeBack(ParallelGS::GSInterface &gs)
+void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown)
 {
     flush(gs);   // queued draws first (they may make more pictures newer)
     Impl &impl = *m_impl;
     for (Impl::Surface &s : impl.surfaces)
     {
-        if (!s.dirty) continue;
+        if (!s.dirty || (keepShown && s.fbp == m_shownFbp)) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
                        [&](const ParallelGS::GSInterface::NativePass &pass) { impl.storeSurface(*pass.cmd, pass, s); });
     }

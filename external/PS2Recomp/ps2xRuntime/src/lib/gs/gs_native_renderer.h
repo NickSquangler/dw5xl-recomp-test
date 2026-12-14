@@ -46,7 +46,8 @@ public:
     // Issue 101 M1 step 2: every frame buffer the renderer draws into keeps a high-resolution picture (and its Z)
     // between groups; VRAM gets it (resampled to paraLLEl-GS's samples) only when something else reads VRAM.
     // Writes every picture newer than VRAM back (call before paraLLEl-GS draws, reads VRAM or shows it).
-    void writeBack(ParallelGS::GSInterface &gs);
+    // keepShown: not the picture the window shows (it reaches VRAM only when something reads it there).
+    void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false);
     bool hasNewerPictures() const { return m_dirtyPages.any(); }
     // An upload into these VRAM pages: pictures there are written back first, then reloaded from VRAM when used.
     void uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command);
@@ -55,11 +56,11 @@ public:
     // VRAM pages changed (a local copy, a reset): pictures there are read again when next used.
     void invalidatePages(const std::bitset<512> &pages);
     // High-resolution pixels per PS2 pixel (the RENDER SCALE until the RESOLUTION setting; PS2X_NATIVE_SCALE wins).
-    void setScale(float k) { m_scale = k; }
+    void setScale(float kx, float ky) { m_scaleX = kx; m_scaleY = ky; }
     // M1: the high-resolution picture of a displayed frame buffer (width x height PS2 pixels from 0, 0), or null; k:
     // its pixels per PS2 pixel. The window shows it instead of paraLLEl-GS's scanout of VRAM.
     Vulkan::ImageHandle displayPicture(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width, uint32_t height,
-                                       float &k) const;
+                                       float &kx, float &ky);
 
     // PS2X_NATIVE_POSITIONS=ps2: positions from the PS2 output instead of the 3D mesh (A/B checks).
     static bool usePs2Positions();
@@ -107,7 +108,9 @@ private:
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
     bool m_needWriteBack = false;    // a draw reads VRAM under such a picture: written back at the next flush
     bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
-    float m_scale = 1.0f;
+    float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
+    uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen
+    uint32_t m_shownFbp = ~0u;                // the buffer whose picture the window shows
     void updateDirtyPages();
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws

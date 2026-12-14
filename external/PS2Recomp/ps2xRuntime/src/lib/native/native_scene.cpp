@@ -306,6 +306,28 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_gi{true}; }
     bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
     void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_resolution{0}; std::atomic<float> g_windowW{0.0f}, g_windowH{0.0f}; }
+    int Scene::resolution() { return g_resolution.load(std::memory_order_relaxed); }
+    void Scene::setResolution(int mode) { g_resolution.store(mode >= 0 && mode <= 4 ? mode : 0, std::memory_order_relaxed); }
+    void Scene::setWindowPicture(float width, float height)
+    {
+        g_windowW.store(width, std::memory_order_relaxed);
+        g_windowH.store(height, std::memory_order_relaxed);
+    }
+    void Scene::pictureScale(uint32_t width, uint32_t height, float &kx, float &ky)
+    {
+        kx = ky = 1.0f;
+        const int mode = resolution();
+        if (mode == 4 || !width || !height) return;
+        const float ww = g_windowW.load(std::memory_order_relaxed), wh = g_windowH.load(std::memory_order_relaxed);
+        const bool window = ww >= 1.0f && wh >= 1.0f;
+        const float aspect = window ? ww / wh : 16.0f / 9.0f;   // the picture's shape on screen
+        static constexpr float kLines[4] = {0.0f, 1080.0f, 1440.0f, 2160.0f};
+        const float targetH = mode == 0 ? (window ? wh : 1080.0f) : kLines[mode];
+        const float targetW = mode == 0 && window ? ww : targetH * aspect;
+        kx = std::clamp(targetW / float(width), 1.0f, 16.0f);
+        ky = std::clamp(targetH / float(height), 1.0f, 16.0f);
+    }
     namespace { std::atomic<int> g_filter{8}; }
     int Scene::textureFilter() { return g_filter.load(std::memory_order_relaxed); }
     void Scene::setTextureFilter(int n)

@@ -4083,6 +4083,7 @@ void PS2Runtime::run()
         if (nis || sharpen) EndShaderMode();
         m_pictureRect[0] = dstRect.x; m_pictureRect[1] = dstRect.y;   // issue 023 3S: for overlays over the picture
         m_pictureRect[2] = dstRect.width; m_pictureRect[3] = dstRect.height;
+        ps2x::native::Scene::setWindowPicture(dstRect.width, dstRect.height);   // issue 101 M1: RESOLUTION NATIVE
         ps2_host_input::drawMouseCaptureIndicator(dstRect.x, dstRect.y, dstRect.width, dstRect.height);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
