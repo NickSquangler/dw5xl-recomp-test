@@ -374,9 +374,9 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     for (size_t i = 0; i + 12 <= m_shadowCasters.size(); i += 12)
     {
         const float *t = &m_shadowCasters[i];
-        bool near = true;
-        for (int k = 0; k < 3; ++k) near = near && t[4 * k + 2] > 1e-3f && t[4 * k + 2] <= reach;
-        if (near) m_shadowDraw.insert(m_shadowDraw.end(), t, t + 12);
+        bool inReach = true;
+        for (int k = 0; k < 3; ++k) inReach = inReach && t[4 * k + 2] > 1e-3f && t[4 * k + 2] <= reach;
+        if (inReach) m_shadowDraw.insert(m_shadowDraw.end(), t, t + 12);
     }
     if (m_shadowDraw.empty()) return;
     float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
