@@ -24,6 +24,7 @@
 
 #include "runtime/gs/gs_types.h"
 #include "gs_texture_dds.h"
+#include "gs_texture_pack.h"
 #include "image.hpp"
 
 #include <chrono>
@@ -159,6 +160,8 @@ private:
         size_t bytes() const { return image.data.size(); }
     };
     static Parsed parse(const std::filesystem::path &file);
+    Parsed read(const TextureName &n);   // from the pack file when it has it, else the loose file
+    void openOrBuildPack(const std::filesystem::path &folder);
     Vulkan::ImageHandle upload(Vulkan::Device &device, const TextureName &n, Parsed &p);
     void worker();
     void request(const TextureName &n, bool urgent);    // m_lock held
@@ -174,6 +177,12 @@ private:
     std::filesystem::path m_replacements, m_dumps;
     bool m_dump = false;
     std::unordered_map<TextureName, std::filesystem::path, TextureNameHash> m_files;
+    // The pack file (all of m_files in one file, ready for the GPU), or null while it is missing/stale (then built by
+    // m_packBuilder for the next session).
+    std::unique_ptr<TexturePack> m_pack;
+    std::thread m_packBuilder;
+    std::atomic<bool> m_packStop{false};
+    std::atomic<size_t> m_packProgress{0};
     struct Loaded
     {
         Vulkan::ImageHandle image;

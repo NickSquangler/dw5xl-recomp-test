@@ -349,6 +349,7 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
         return nullptr;
     if (!r->m_files.empty())
     {
+        r->openOrBuildPack(folder);
         r->loadHistory();
         for (int i = 0; i < kReadThreads; ++i)
             r->m_workers.emplace_back([p = r.get()] { p->worker(); });
@@ -622,27 +623,13 @@ bool GSTextureReplacer::name(uint64_t tex0, uint64_t texa, TextureName &out, std
 
 GSTextureReplacer::Parsed GSTextureReplacer::parse(const std::filesystem::path &file)
 {
+    // The same reading as the pack file's build (gs_texture_pack.cpp), so a packed texture is exactly the loose one:
+    // DDS with every level it has, or PNG as RGBA8, plus the levels it lacks (issue 101 M2).
     Parsed p;
-    if (lower(file.extension().string()) == ".dds")
-    {
-        std::string error;
-        p.dds = true;
-        p.ok = ps2x::gs::loadDds(file.string(), p.image, error);
-        if (!p.ok) std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
-        else completeMips(p.image);   // issue 101 M2: levels the file lacks (BC7 keeps what it has)
-        return p;
-    }
-    int w = 0, h = 0;
-    if (!loadPngRgba8(file.string(), p.image.data, w, h))
-    {
-        std::fprintf(stderr, "[gs:textures] cannot read %s\n", file.string().c_str());
-        return p;
-    }
-    p.image.format = DdsFormat::RGBA8;
-    p.image.width = uint32_t(w);
-    p.image.height = uint32_t(h);
-    p.ok = true;
-    completeMips(p.image);   // issue 101 M2: the smaller levels for filtering (PNG files have only level 0)
+    std::string error;
+    p.dds = lower(file.extension().string()) == ".dds";
+    p.ok = loadReplacementFile(file, p.image, error);
+    if (!p.ok) std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
     return p;
 }
 
@@ -686,7 +673,64 @@ GSTextureReplacer::~GSTextureReplacer()
     }
     m_wake.notify_all();
     for (auto &t : m_workers) t.join();
+    m_packStop = true;
+    if (m_packBuilder.joinable()) m_packBuilder.join();
     if (m_historyFile) std::fclose(m_historyFile);
+}
+
+namespace
+{
+PackKey packKey(const TextureName &n) { return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight}; }
+}
+
+void GSTextureReplacer::openOrBuildPack(const std::filesystem::path &folder)
+{
+    // Issue 101: the loose files packed into one file (gs_texture_pack.h). PS2X_TEXTURE_PACK=0: loose files only.
+    const char *env = std::getenv("PS2X_TEXTURE_PACK");
+    if (env && env[0] == '0') return;
+    std::vector<PackSource> sources;
+    sources.reserve(m_files.size());
+    for (const auto &[name, file] : m_files) sources.push_back({packKey(name), file});
+    const uint64_t signature = packSignature(m_replacements, sources);
+    const std::filesystem::path path = folder / "replacements.dw5xltp";
+    auto pack = std::make_unique<TexturePack>();
+    if (pack->open(path, signature))
+    {
+        std::fprintf(stderr, "[gs:textures] pack file: %zu of %zu textures read from %s\n", pack->size(), m_files.size(),
+                     path.string().c_str());
+        m_pack = std::move(pack);
+        return;
+    }
+    // Missing or built from other files: built now in the background (this session reads the loose files).
+    const unsigned threads = std::max(1u, std::thread::hardware_concurrency() / 4u);
+    std::fprintf(stderr, "[gs:textures] pack file: building %s from %zu loose files (%u threads, in the background; "
+                         "used from the next start)\n", path.string().c_str(), sources.size(), threads);
+    m_packBuilder = std::thread([this, path, sources = std::move(sources), signature, threads] {
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        const bool ok = buildTexturePack(path, sources, signature, threads, &m_packProgress, &m_packStop, error);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (ok)
+            std::fprintf(stderr, "[gs:textures] pack file: built (%zu files, %.0f s)\n", m_packProgress.load(), seconds);
+        else
+            std::fprintf(stderr, "[gs:textures] pack file: not built: %s\n", error.c_str());
+    });
+}
+
+GSTextureReplacer::Parsed GSTextureReplacer::read(const TextureName &n)
+{
+    if (m_pack)
+    {
+        Parsed p;
+        if (m_pack->read(packKey(n), p.image))
+        {
+            p.ok = true;
+            p.dds = p.image.format != DdsFormat::RGBA8;
+            return p;
+        }
+    }
+    const auto file = m_files.find(n);   // m_files does not change after scan()
+    return file != m_files.end() ? parse(file->second) : Parsed{};
 }
 
 void GSTextureReplacer::worker()
@@ -703,9 +747,7 @@ void GSTextureReplacer::worker()
             if (!m_urgent.empty()) { n = m_urgent.front(); m_urgent.pop_front(); }
             else { n = m_prefetch.front(); m_prefetch.pop_front(); }
         }
-        const auto file = m_files.find(n);   // m_files does not change after scan()
-        Parsed p;
-        if (file != m_files.end()) p = parse(file->second);
+        Parsed p = read(n);
         {
             std::lock_guard<std::mutex> lock(m_lock);
             m_queued.erase(n);
