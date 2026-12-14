@@ -249,7 +249,7 @@ runs/cycles/host ns + the 4 KB image, game data) · `[vu0lift:hit|miss]` counter
 Test runs without a silent sink (Windows): `PS2X_MUTE=1` (master volume 0, audio timing unchanged).
 Logging: `PS2X_STDIO_DIRECT=1` (stdout/stderr written directly instead of through the background log pump, which keeps
 a slow log destination from stalling game threads; for crash hunting, where the pump could lose the last lines; issue 025).
-Fork fast mode (issue 100): `PS2X_VU_EXACT=1` runs the exact VU1 programs instead of the fast ones (plain FMAC math where flags are unobservable); `dw5xl_vu1_lift_test benchfast <capture prefix> <count> [iterations]` replays captured runs in both and checks they are identical.
+Fork fast mode (issue 100): `PS2X_VU_EXACT=1` runs the exact VU1 programs instead of the fast ones (no PS2 timing: Q/clip/MAC reads take the write the PS2 would show, from a short history; plain FMAC math where flags are unobservable; `PS2X_VU1_LIFT_VERIFY=1` checks fast runs against the interpreter, ignoring the unread MAC/status flags and cycle counts); `dw5xl_vu1_lift_test benchfast <capture prefix> <count> [iterations]` replays captured runs in both and checks they are identical.
 VU1 exactness/speed: `PS2X_VU1_LIFT_VERIFY=1` (every native VU1 run repeated by the interpreter and compared; slow) ·
 `PS2X_DEVICE_PROFILE=1` with the async trace (device time: transfer/VU1/GIF submit/VIF unpack) ·
 `PS2X_VU1_RUN_CAPTURE=<prefix>` + `_PC/_FROM/_COUNT` (real run starts for `dw5xl_vu1_lift_test benchcap`; game data,

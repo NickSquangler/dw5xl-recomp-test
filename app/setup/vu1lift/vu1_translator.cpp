@@ -61,6 +61,37 @@ bool g_vu0 = false;
 // Q, clip flags, XGKICK and every observable flag stay exact. Set per pair while it is translated.
 bool g_fastPair = false;
 
+// Issue 100, stage B: no PS2 cycle timing at all for a program where nothing can tell (fastEligibleNoTiming). Q, the
+// clip flags and the MAC flags live in locals and change at once; XGKICK sends its packet at once.
+bool g_noTiming = false;
+
+// Stage B: which write each reader of Q, the clip flags and the MAC flags sees (computeVisibility). Each kind keeps
+// its last few written values (qh0 newest, qh1 the one before, ...; at the start all hold the starting value); a
+// reader that sees the write before the n newest ones (still under way on the PS2) reads history entry n. This is
+// the PS2's result latency without a cycle counter.
+constexpr uint32_t kEntryWriter = 0xFFFFFFFFu;
+struct Visibility
+{
+    std::map<uint32_t, uint32_t> q, clip, mac; // reader pc -> history entry it reads
+    uint32_t depth[3] = {0, 0, 0};             // entries kept: Q, clip, MAC (0 = no reader)
+    std::set<uint32_t> macLive;                // pushes whose MAC some reader can see (flags computed)
+};
+const Visibility *g_vis = nullptr;
+uint32_t g_curPc = 0;
+
+std::string hist(const char *kind, uint32_t entry) { return F("%sh%u", kind, entry); }
+
+// A write of a kind: shifts its history and stores the new value as entry 0.
+std::string histPush(const char *kind, uint32_t depth, const std::string &value)
+{
+    std::string out;
+    for (uint32_t i = depth; i-- > 1;)
+        out += hist(kind, i) + " = " + hist(kind, i - 1) + "; ";
+    if (depth)
+        out += hist(kind, 0) + " = " + value + ";";
+    return out;
+}
+
 uint32_t pcMask() { return g_vu0 ? 0x0fffu : 0x3fffu; }
 
 std::string memLq(const std::string &addr)
@@ -260,6 +291,7 @@ std::string nv(uint32_t r, uint32_t lanes)
 }
 
 void replaceAll(std::string &text, const std::string &from, const std::string &to);
+bool contains(const std::string &text, const char *needle);
 
 // The fast form of a translated upper op (stage A): plain FMAC math without flags.
 std::string fastUpper(std::string code)
@@ -268,6 +300,14 @@ std::string fastUpper(std::string code)
         return code;
     replaceAll(code, "fmac<", "vl::ffmac<");
     replaceAll(code, ", acc, fl)", ", acc)");
+    return code;
+}
+
+// Stage B: a Q read takes the value of the DIV it sees.
+std::string noTimingUpper(std::string code)
+{
+    if (g_noTiming && contains(code, "splat(c.st.q)"))
+        replaceAll(code, "splat(c.st.q)", "splat(" + hist("q", g_vis->q.at(g_curPc)) + ")");
     return code;
 }
 
@@ -340,6 +380,9 @@ std::string translateUpper(const Upper &u)
     for (int i = 0; i < 4; ++i)
         if (name == std::string("MINI") + kBC[i])
             return blendWrap(vfd, F("vuMinMaxV(vf[%u], bc<%d>(vf[%u]), false)", fs, i, ft), d);
+    if (name == "CLIP" && g_noTiming)
+        return F("clipw = ((clipw << 6) | (vl::clipFlags(vf[%u], bc<3>(vf[%u])) & 0x3F)) & 0xFFFFFFu;", fs, ft) +
+               " " + histPush("cl", g_vis->depth[1], "clipw");
     if (name == "CLIP")
         return F("vl::LiftAccess::clipAt(c, cyc, vl::clipFlags(vf[%u], bc<3>(vf[%u])) & 0x3F);", fs, ft);
     const std::string vft = "vf[" + S(ft) + "]";
@@ -406,6 +449,11 @@ std::string translateLower(const Lower &l, uint32_t lo, bool iBit, uint32_t pc)
         if (sp == 0x37)
             return F("if (%u != 0) vi[%u] = vl::i16(vi[%u] - 1);", ft, ft, ft) + " " +
                    memSq(lm, F("vi[%u]", ft), F("vf[%u]", fs));
+        if (sp == 0x38 && g_noTiming)
+            return F("{ uint32_t di = 0; qlast = vl::normalizeResult(vl::div(vl::lane<%u>(vf[%u]), vl::lane<%u>(vf[%u]), "
+                     "di)); di &= 0x30u; stat = (stat & 0xFCFu) | di | (di << 6);",
+                     l.fsf, fs, l.ftf, ft) +
+                   " " + histPush("q", g_vis->depth[0], "qlast") + " }";
         if (sp == 0x38)
             return F("{ uint32_t di = 0; const float qv = vl::div(vl::lane<%u>(vf[%u]), vl::lane<%u>(vf[%u]), di); "
                      "vl::LiftAccess::queueQAt(c, cyc, qv, 7u, di); }",
@@ -441,6 +489,8 @@ std::string translateLower(const Lower &l, uint32_t lo, bool iBit, uint32_t pc)
         if (sp == 0x6c)
         {
             vu1Only("XGKICK", pc);
+            if (g_noTiming)
+                return F("vl::LiftAccess::xgkickNow(c, cyc, vi[%u] & 0x3FF);", fs);
             return F("vl::LiftAccess::xgkickAt(c, cyc, vi[%u] & 0x3FF);", fs);
         }
         if (sp == 0x7b)
@@ -470,17 +520,22 @@ std::string translateLower(const Lower &l, uint32_t lo, bool iBit, uint32_t pc)
             const uint32_t imm15 = (lo & 0x7FF) | ((lo >> 10) & 0x7800);
             return F("if (%u != 0) vi[%u] = vl::i16(vi[%u] %c (%u));", ft, ft, fs, op == 0x08 ? '+' : '-', imm15);
         }
+        const std::string clipVar = g_noTiming && g_vis->clip.count(pc) ? hist("cl", g_vis->clip.at(pc)) : "";
+        const char *clipReg = g_noTiming ? clipVar.c_str() : "c.st.clip";
         if (op == 0x1c)
         {
             const uint32_t viT = ft & 15;
-            return F("if (%u != 0) vi[%u] = static_cast<int32_t>(c.st.clip & 0x0FFFu);", viT, viT);
+            return F("if (%u != 0) vi[%u] = static_cast<int32_t>(%s & 0x0FFFu);", viT, viT, clipReg);
         }
+        if (op == 0x11 && g_noTiming)
+            return F("clipw = 0x%06xu;", lo & 0xFFFFFF) +
+                   " " + histPush("cl", g_vis->depth[1], "clipw");
         if (op == 0x11)
             return F("vl::LiftAccess::fcsetAt(c, cyc, 0x%06xu);", lo & 0xFFFFFF);
         if (op == 0x12)
-            return F("vi[1] = ((c.st.clip & 0x%06xu) != 0) ? 1 : 0;", lo & 0xFFFFFF);
+            return F("vi[1] = ((%s & 0x%06xu) != 0) ? 1 : 0;", clipReg, lo & 0xFFFFFF);
         if (op == 0x13)
-            return F("vi[1] = ((c.st.clip | 0x%06xu) == 0xFFFFFFu) ? 1 : 0;", lo & 0xFFFFFF);
+            return F("vi[1] = ((%s | 0x%06xu) == 0xFFFFFFu) ? 1 : 0;", clipReg, lo & 0xFFFFFF);
         if (op == 0x16) // FSAND (issue 025, VU0 program 0x0030)
         {
             const uint32_t viT = ft & 15;
@@ -489,6 +544,9 @@ std::string translateLower(const Lower &l, uint32_t lo, bool iBit, uint32_t pc)
                      "0xFFFu) & 0x%03xu);",
                      viT, viT, imm12);
         }
+        if (op == 0x1a && g_noTiming)
+            return F("if (%u != 0) vi[%u] = static_cast<int32_t>(", ft, ft) + hist("m", g_vis->mac.at(pc)) +
+                   F(" & (vi[%u] & 0xFFFF));", fs);
         if (op == 0x1a)
             return F("vl::LiftAccess::flagsSync(c, fq, cyc); if (%u != 0) vi[%u] = static_cast<int32_t>(c.st.mac & "
                      "(vi[%u] & 0xFFFF));",
@@ -1092,6 +1150,8 @@ struct Segment
     {
         if (!fast)
             return false;
+        if (g_noTiming)
+            return !g_vis->macLive.count(pc);
         if (!queueFmacFlags)
             return true;
         return !readsStatus && deadPushes.count(pc) != 0;
@@ -1147,12 +1207,13 @@ struct Segment
                 out.push_back(F("    shadow_vf = vf[%u];", shadow));
             }
         }
+        g_curPc = pc;
         std::string upCode;
         bool plain = false;
         {
             const NormScope scope(*this, pc);
             const FastPairScope fastScope(*this, pc);
-            upCode = fastUpper(translateUpper(u));
+            upCode = noTimingUpper(fastUpper(translateUpper(u)));
             plain = g_fastPair && contains(upCode, "ffmac<");
         }
         if (plain)
@@ -1164,7 +1225,10 @@ struct Segment
         {
             out.push_back("    " + upCode);
             if (!plain && contains(upCode, "fmac<"))
-                out.push_back(fmacFlagCode(pc));
+                out.push_back(g_noTiming ? "    fl.pending = false; " + histPush("m", g_vis->depth[2], "fl.mac")
+                                         : fmacFlagCode(pc));
+            else if (plain && g_noTiming && g_vis->depth[2])
+                out.push_back("    " + histPush("m", g_vis->depth[2], "0u") + " // flags nothing reads");
         }
         if (!loCode.empty())
             out.push_back("    " + loCode);
@@ -1510,8 +1574,15 @@ std::vector<uint32_t> findReachable(const std::vector<uint8_t> &code, uint32_t e
 
 // ---- translate_segment ----
 std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entryPc, const std::string &fnName,
-                                 bool staticTiming, bool fast, uint32_t *fastPairs)
+                                 bool staticTiming, bool fast, uint32_t *fastPairs, bool noTiming = false)
 {
+    struct NoTimingScope
+    {
+        explicit NoTimingScope(bool on) { g_noTiming = on; }
+        ~NoTimingScope() { g_noTiming = false; }
+    } noTimingScope(noTiming);
+    if (noTiming)
+        staticTiming = false;
     const Reachable reach = findReachableWithCalls(code, entryPc);
     const std::vector<uint32_t> &reachable = reach.pcs;
     Segment seg{code};
@@ -1594,6 +1665,52 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
 
     const bool queue = seg.queueFmacFlags;
     std::vector<std::string> out;
+    if (noTiming)
+    {
+        if (queue)
+            seg.deadPushes = findDeadPushes(code, reachable, reach.calls ? &*reach.calls : nullptr);
+        out.push_back("static void " + fnName + "(vl::Run &c)");
+        out.push_back("{");
+        out.push_back("    using namespace vl;");
+        out.push_back("    const vl::FastFloatScope floatScope; // flush-to-zero, denormals-are-zero (issue 100)");
+        out.push_back("    alignas(16) V vf[32];");
+        out.push_back("    for (int i = 0; i < 32; ++i) vf[i] = _mm_loadu_ps(c.st.vf[i]);");
+        out.push_back("    int32_t vi[16];");
+        out.push_back("    for (int i = 0; i < 16; ++i) vi[i] = c.st.vi[i];");
+        out.push_back("    V acc = _mm_loadu_ps(c.st.acc);");
+        out.push_back("    V shadow_vf = _mm_setzero_ps();");
+        out.push_back("    float i_reg = c.st.i, qlast = c.st.q, q_entry = c.st.q;");
+        out.push_back("    uint32_t clipw = c.st.clip & 0xFFFFFFu, clip_entry = clipw, stat = c.st.status, "
+                      "mac_entry = c.st.mac;");
+        for (uint32_t i = 0; i < g_vis->depth[0]; ++i)
+            out.push_back("    float " + hist("q", i) + " = c.st.q;");
+        for (uint32_t i = 0; i < g_vis->depth[1]; ++i)
+            out.push_back("    uint32_t " + hist("cl", i) + " = clipw;");
+        for (uint32_t i = 0; i < g_vis->depth[2]; ++i)
+            out.push_back("    uint32_t " + hist("m", i) + " = c.st.mac;");
+        out.push_back("    Flags fl{ c.st.status & 0xFu, c.st.mac, (c.st.status >> 6) & 0x3Fu };");
+        out.push_back("    uint8_t *mem = c.mem;");
+        out.push_back("    uint64_t cyc = vl::LiftAccess::cycle(c);");
+        out.push_back("    bool bbValid = false; uint8_t bbReg = 0; int32_t bbVal = 0, ov = 0;");
+        out.push_back("    auto brvi = [&](int r) -> int32_t { return r == 0 ? 0 : ((bbValid && bbReg == r) ? bbVal : "
+                      "vi[r]); };");
+        for (const auto &[bpc, info] : branchInfo)
+        {
+            out.push_back(F("    bool taken_%04x = false;", bpc));
+            const auto call = callInfo.find(bpc);
+            if (call != callInfo.end() && call->second[0] == 0x24)
+                out.push_back(F("    uint32_t jump_%04x = 0;", bpc));
+        }
+        out.push_back("    auto checkpoint = [&] { if (vl::resetRequested()) throw vl::ResetCanceled{}; };");
+        out.push_back("    bool resetCanceled = false;");
+        out.push_back("    (void)fl; (void)q_entry; (void)clip_entry; (void)mac_entry;");
+        out.push_back("    try {");
+        if (!callInfo.empty() || entryPc != reachable.front())
+            out.push_back(F("    goto loc_%04x;", entryPc));
+        out.push_back("");
+    }
+    else
+    {
     out.push_back((fast ? "static void " : "void ") + fnName + "(vl::Run &c)");
     out.push_back("{");
     out.push_back("    using namespace vl;");
@@ -1646,6 +1763,7 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
     if (!callInfo.empty() || entryPc != reachable.front())
         out.push_back(F("    goto loc_%04x;", entryPc));
     out.push_back("");
+    }
 
     std::map<uint32_t, std::vector<uint32_t>> regionStart;
     std::map<uint32_t, uint32_t> regionEnd;
@@ -1665,6 +1783,26 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
         }
     };
     auto append = [&](const std::vector<std::string> &lines) { out.insert(out.end(), lines.begin(), lines.end()); };
+    // Stage B keeps only what the program can see of the timing: the branch reading the VI value before the integer
+    // op of the pair just before it; cyc counts pairs.
+    auto timingBegin = [&](uint32_t pc) -> std::vector<std::string> {
+        if (!noTiming)
+            return seg.timingBegin(pc);
+        const auto [lo, up] = unpackPair(code, pc);
+        const PairTiming t = pairTiming(lo, up);
+        if (t.firstVi && (t.flags & FLAG_BRANCH_DELAY))
+            return {F("    ov = vi[%u];", t.firstVi)};
+        return {};
+    };
+    auto timingEnd = [&](uint32_t pc) -> std::vector<std::string> {
+        if (!noTiming)
+            return seg.timingEnd(pc);
+        const auto [lo, up] = unpackPair(code, pc);
+        const PairTiming t = pairTiming(lo, up);
+        if (t.firstVi && (t.flags & FLAG_BRANCH_DELAY))
+            return {F("    bbValid = true; bbReg = %u; bbVal = ov; ++cyc;", t.firstVi)};
+        return {"    bbValid = false; ++cyc;"};
+    };
 
     for (const auto &block : blocks)
     {
@@ -1684,13 +1822,14 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
             {
                 const auto &[tgt, cond] = branchInfo[pc];
                 out.push_back(F("    // %04x: branch to %04x", pc, tgt));
-                append(seg.timingBegin(pc));
+                append(timingBegin(pc));
+                g_curPc = pc;
                 std::string upCode;
                 bool plain = false;
                 {
                     const Segment::NormScope scope(seg, pc);
                     const Segment::FastPairScope fastScope(seg, pc);
-                    upCode = fastUpper(translateUpper(u));
+                    upCode = noTimingUpper(fastUpper(translateUpper(u)));
                     plain = g_fastPair && contains(upCode, "ffmac<");
                 }
                 if (plain)
@@ -1699,7 +1838,10 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
                 {
                     out.push_back("    " + upCode);
                     if (!plain && contains(upCode, "fmac<"))
-                        out.push_back(seg.fmacFlagCode(pc));
+                        out.push_back(noTiming ? "    fl.pending = false; " + histPush("m", g_vis->depth[2], "fl.mac")
+                                               : seg.fmacFlagCode(pc));
+                    else if (plain && noTiming && g_vis->depth[2])
+                        out.push_back("    " + histPush("m", g_vis->depth[2], "0u") + " // flags nothing reads");
                 }
                 out.push_back(F("    taken_%04x = ", pc) + cond + ";");
                 const auto call = callInfo.find(pc);
@@ -1713,15 +1855,15 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
                     else if (ft)
                         out.push_back(F("    vi[%u] = %u;", ft, (pc + 16) / 8));
                 }
-                append(seg.timingEnd(pc));
+                append(timingEnd(pc));
                 ++i;
                 const uint32_t dPc = block.at(i);
                 const auto [dLo, dUp] = unpackPair(code, dPc);
                 label(dPc);
                 out.push_back(F("    // %04x: delay slot for %04x", dPc, pc));
-                append(seg.timingBegin(dPc));
+                append(timingBegin(dPc));
                 seg.emitPair(decodeUpper(dUp & 0x07ffffff), decodeLower(dLo, dPc), dLo, (dUp >> 31) & 1, dPc, out);
-                append(seg.timingEnd(dPc));
+                append(timingEnd(dPc));
                 if (call != callInfo.end() && call->second[0] == 0x24)
                 {
                     out.push_back(F("    switch (jump_%04x) {", pc));
@@ -1736,9 +1878,9 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
                 continue;
             }
             out.push_back(F("    // %04x", pc));
-            append(seg.timingBegin(pc));
+            append(timingBegin(pc));
             seg.emitPair(u, l, lo, iBit, pc, out);
-            append(seg.timingEnd(pc));
+            append(timingEnd(pc));
             if (regionEnd.count(pc))
                 out.push_back(F("rend_%04x:;", regionEnd[pc]));
             if (eBit)
@@ -1748,9 +1890,9 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
                 const auto [dLo, dUp] = unpackPair(code, dPc);
                 label(dPc);
                 out.push_back(F("    // %04x: delay slot for e-bit at %04x", dPc, pc));
-                append(seg.timingBegin(dPc));
+                append(timingBegin(dPc));
                 seg.emitPair(decodeUpper(dUp & 0x07ffffff), decodeLower(dLo, dPc), dLo, (dUp >> 31) & 1, dPc, out);
-                append(seg.timingEnd(dPc));
+                append(timingEnd(dPc));
                 out.push_back(F("    c.st.pc = 0x%04x;", dPc + 8));
                 out.push_back("    goto done;");
                 ++i;
@@ -1762,6 +1904,21 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
 
     out.push_back("done:;");
     out.push_back("    } catch (const vl::ResetCanceled &) { resetCanceled = true; }");
+    if (noTiming)
+    {
+        out.push_back("    vl::LiftAccess::leave(c, cyc, cyc, bbValid, bbReg, bbVal);");
+        out.push_back("    for (int i = 1; i < 32; ++i) _mm_storeu_ps(c.st.vf[i], vf[i]);");
+        out.push_back("    c.st.vf[0][0] = 0.0f; c.st.vf[0][1] = 0.0f; c.st.vf[0][2] = 0.0f; c.st.vf[0][3] = 1.0f;");
+        out.push_back("    for (int i = 1; i < 16; ++i) c.st.vi[i] = vi[i];");
+        out.push_back("    c.st.vi[0] = 0;");
+        out.push_back("    _mm_storeu_ps(c.st.acc, acc);");
+        out.push_back("    c.st.i = i_reg; c.st.q = qlast; c.st.clip = clipw; c.st.status = stat;");
+        out.push_back("    if (resetCanceled) throw vl::ResetCanceled{};");
+        out.push_back("}");
+        if (fastPairs)
+            *fastPairs = seg.fastPairs;
+        return join(out, "\n");
+    }
     if (queue)
         out.push_back("    vl::LiftAccess::flagsLeave(c, fq, cyc);");
     out.push_back("    vl::LiftAccess::leave(c, cyc, hz, bbValid, bbReg, bbVal);");
@@ -1801,6 +1958,198 @@ std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entr
     return join(out, "\n");
 }
 
+// Issue 100, stage B: can the program run without PS2 timing, and which write does each reader see? A DIV's Q
+// appears 7 cycles after it issues, a CLIP's or FCSET's clip flags and an FMAC's MAC flags 4 cycles after; a reader
+// sees the latest write at least that far back. For each reader every path back is followed far enough
+// (kHistory pairs) to compute the cycle distances exactly: pairs issue one cycle apart or when the registers they
+// read are ready (FDIV ops and WAITQ when the previous DIV is done); writes from before the path's first pair have
+// landed by its first pair + 7 cycles, so distances among pairs issued later are exact. A reader that sees the same
+// write (or the program's starting value) on every path reads that write's variable. The program keeps its timing
+// (stage A) when a reader's write differs between paths, a write it does not see is near the path's start or
+// before an XGKICK (whose wait for the previous transfer is not known), or status flags are read
+// (FSEQ/FSAND/FSOR/FSSET), an FDIV/EFU op other than DIV is used or a jump is unproven.
+bool computeVisibility(const std::vector<uint8_t> &code, uint32_t entryPc, Visibility &vis, std::string &reason)
+{
+    const Reachable reach = findReachableWithCalls(code, entryPc);
+    const NativeCallInfo *calls = reach.calls ? &*reach.calls : nullptr;
+    const auto succ = pairSuccessors(code, reach.pcs, calls);
+    std::map<uint32_t, std::set<uint32_t>> preds;
+    for (const auto &[pc, next] : succ)
+        for (uint32_t q : next)
+        {
+            if (q == kPathUnknown)
+            {
+                reason = F("unproven jump after %04x", pc);
+                return false;
+            }
+            if (q != kPathEnd)
+                preds[q].insert(pc);
+        }
+    preds[entryPc].insert(kEntryWriter); // the start of the program
+    enum Kind { KQ, KClip, KMac };
+    std::set<uint32_t> writers[3], readers[3], upperWriter[3];
+    std::set<uint32_t> kicks;
+    static const char *const kFmacOps[] = {"ADD", "SUB", "MUL", "MADD", "MSUB", "OPMULA", "OPMSUB"};
+    for (uint32_t pc : reach.pcs)
+    {
+        const auto [lo, up] = unpackPair(code, pc);
+        const Upper u = decodeUpper(up & 0x07ffffff);
+        for (const char *op : kFmacOps)
+            if (u.name.rfind(op, 0) == 0 && u.d != 0)
+            {
+                writers[KMac].insert(pc);
+                upperWriter[KMac].insert(pc);
+            }
+        if (u.name == "CLIP")
+        {
+            writers[KClip].insert(pc);
+            upperWriter[KClip].insert(pc);
+        }
+        if (!u.name.empty() && u.name.back() == 'q')
+            readers[KQ].insert(pc);
+        if ((up >> 31) & 1)
+            continue;
+        const Lower l = decodeLower(lo, pc);
+        if (l.type == LType::NORM && (l.op == 0x14 || l.op == 0x15 || l.op == 0x16 || l.op == 0x17))
+        {
+            reason = F("status flags at %04x", pc);
+            return false;
+        }
+        if (l.type == LType::NORM && (l.op == 0x18 || l.op == 0x1a || l.op == 0x1b))
+            readers[KMac].insert(pc);
+        if (l.type == LType::NORM && l.op == 0x11)
+            writers[KClip].insert(pc);
+        if (l.type == LType::NORM && (l.op == 0x10 || l.op == 0x12 || l.op == 0x13 || l.op == 0x1c))
+            readers[KClip].insert(pc);
+        if (l.type == LType::SPEC && l.sp == 0x38)
+            writers[KQ].insert(pc);
+        if (l.type == LType::SPEC && l.sp == 0x6c)
+            kicks.insert(pc);
+        if (l.type == LType::SPEC && (l.sp == 0x39 || l.sp == 0x3a || (l.sp >= 0x70 && l.sp <= 0x7f && l.sp != 0x7b)))
+        {
+            reason = F("FDIV/EFU op at %04x", pc);
+            return false;
+        }
+    }
+    constexpr uint32_t kHistory = 24; // pairs before the reader followed back
+    constexpr uint32_t kLatency[3] = {7u, 4u, 4u};
+    constexpr size_t kMaxPaths = 20000;
+    const char *const names[3] = {"Q", "clip", "MAC"};
+    std::map<uint32_t, uint32_t> *const result[3] = {&vis.q, &vis.clip, &vis.mac};
+
+    for (int k = 0; k < 3; ++k)
+        for (uint32_t r : readers[k])
+        {
+            // Every path of up to kHistory pairs ending at r (first element: kEntryWriter or the oldest pair).
+            std::vector<std::vector<uint32_t>> paths;
+            std::vector<std::vector<uint32_t>> work{{r}};
+            while (!work.empty())
+            {
+                std::vector<uint32_t> path = std::move(work.back());
+                work.pop_back();
+                if (path.front() == kEntryWriter || path.size() > kHistory)
+                {
+                    paths.push_back(std::move(path));
+                    if (paths.size() > kMaxPaths)
+                    {
+                        reason = F("too many paths to the %s read at %04x", names[k], r);
+                        return false;
+                    }
+                    continue;
+                }
+                const auto it = preds.find(path.front());
+                if (it == preds.end() || it->second.empty())
+                {
+                    reason = F("no way into %04x", path.front());
+                    return false;
+                }
+                for (uint32_t p : it->second)
+                {
+                    std::vector<uint32_t> longer;
+                    longer.reserve(path.size() + 1);
+                    longer.push_back(p);
+                    longer.insert(longer.end(), path.begin(), path.end());
+                    work.push_back(std::move(longer));
+                }
+            }
+            std::optional<uint32_t> seenDepth;
+            for (const auto &path : paths)
+            {
+                const bool fromEntry = path.front() == kEntryWriter;
+                const size_t first = fromEntry ? 1 : 0;
+                // Issue cycles along the path.
+                std::vector<uint32_t> cycle(path.size(), 0);
+                std::map<int, uint32_t> ready;
+                uint32_t divReady = 0, now = 0;
+                bool started = false;
+                for (size_t i = first; i < path.size(); ++i)
+                {
+                    const auto [lo, up] = unpackPair(code, path[i]);
+                    const PairTiming t = pairTiming(lo, up);
+                    uint32_t issue = started ? now + 1 : 0;
+                    for (int slot : t.reads)
+                    {
+                        const auto rd = ready.find(slot);
+                        if (rd != ready.end())
+                            issue = std::max(issue, rd->second);
+                    }
+                    if (t.flags & (FLAG_FDIV | FLAG_WAITQ))
+                        issue = std::max(issue, divReady);
+                    for (const auto &[slot, lat] : t.writes)
+                        ready[slot] = issue + lat;
+                    if (writers[KQ].count(path[i]))
+                        divReady = issue + 7u;
+                    cycle[i] = issue;
+                    now = issue;
+                    started = true;
+                }
+                // Exact distances from here on (writes from before the path have landed); a path from the program
+                // start is exact throughout (the pipelines are idle when a program starts).
+                const uint32_t exactFrom = fromEntry ? 0u : 7u;
+                // Writes r does not see yet: those less than the latency before it (in the same pair too, for an
+                // upper writer and a lower reader). Their number is the history entry r reads.
+                const size_t ri = path.size() - 1;
+                uint32_t unseen = 0;
+                for (size_t i = ri + 1; i-- > first;)
+                {
+                    const uint32_t pc = path[i];
+                    if (i < ri && kicks.count(pc) && unseen)
+                    {
+                        reason = F("XGKICK at %04x between %s writes and their read at %04x", pc, names[k], r);
+                        return false;
+                    }
+                    const bool writes = writers[k].count(pc) && (i < ri || upperWriter[k].count(pc));
+                    if (!writes)
+                        continue;
+                    if (cycle[ri] - cycle[i] >= kLatency[k])
+                        break; // seen, and so is everything before it
+                    if (cycle[i] < exactFrom)
+                    {
+                        reason = F("%s write at %04x too close to the start of a path to %04x", names[k], pc, r);
+                        return false;
+                    }
+                    ++unseen;
+                }
+                if (seenDepth && *seenDepth != unseen)
+                {
+                    reason = F("the %s read at %04x sees different writes on different paths", names[k], r);
+                    return false;
+                }
+                seenDepth = unseen;
+            }
+            (*result[k])[r] = *seenDepth;
+            vis.depth[k] = std::max(vis.depth[k], *seenDepth + 1);
+        }
+    if (vis.depth[KMac])
+    {
+        const std::set<uint32_t> dead = findDeadPushes(code, reach.pcs, calls);
+        for (uint32_t pc : writers[KMac])
+            if (!dead.count(pc))
+                vis.macLive.insert(pc);
+    }
+    return true;
+}
+
 // Issue 100: every VU1 program gets a fast version (stage A: plain math where flags are unobservable) next to the
 // exact one; vl::fastVu() picks one per run (PS2X_VU_EXACT=1: always exact).
 std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc, const std::string &fnName,
@@ -1810,9 +2159,25 @@ std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc,
     if (g_vu0)
         return exact;
     uint32_t plain = 0;
-    const std::string fast = translateSegmentImpl(code, entryPc, fnName + "_fast", staticTiming, true, &plain);
-    if (plain == 0)
-        return exact;
+    std::string reason;
+    std::string fast;
+    Visibility vis;
+    if (computeVisibility(code, entryPc, vis, reason))
+    {
+        g_vis = &vis;
+        fast = translateSegmentImpl(code, entryPc, fnName + "_fast", staticTiming, true, &plain, true);
+        g_vis = nullptr;
+        std::fprintf(stderr, "[vu1lift] %s: no PS2 timing (%zu Q, %zu clip, %zu MAC reads; history %u/%u/%u)\n",
+                     fnName.c_str(), vis.q.size(), vis.clip.size(), vis.mac.size(), vis.depth[0], vis.depth[1],
+                     vis.depth[2]);
+    }
+    else
+    {
+        std::fprintf(stderr, "[vu1lift] %s: keeps PS2 timing (%s)\n", fnName.c_str(), reason.c_str());
+        fast = translateSegmentImpl(code, entryPc, fnName + "_fast", staticTiming, true, &plain);
+        if (plain == 0)
+            return exact;
+    }
     const std::string head = "void " + fnName + "(vl::Run &c)";
     if (exact.compare(0, head.size(), head) != 0)
         fail("unexpected segment header for " + fnName);

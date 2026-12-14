@@ -571,6 +571,19 @@ namespace vl
             q.extra[i] = extraSticky;
         }
 
+        // Fast mode without PS2 timing (issue 100, stage B): the packet goes to the GS at once, in program order.
+        static void xgkickNow(Run &c, uint64_t cyc, uint32_t qwordAddress)
+        {
+            if (resetRequested())
+                throw ResetCanceled{};
+            VU1Interpreter &v = vu(c);
+            v.m_cycle = cyc;
+            while (v.m_xgkick.active)
+                v.progressXgkick();
+            v.startXgkick(qwordAddress);
+            while (v.m_xgkick.active)
+                v.progressXgkick();
+        }
         // Tests: the XGKICK packets a run sends are appended to `out` (size, then bytes); null stops it.
         static void captureGifForTest(VU1Interpreter &v, std::vector<uint8_t> *out) { v.m_gifCapture = out; }
         static void xgkickAt(Run &c, uint64_t cyc, uint32_t qwordAddress)

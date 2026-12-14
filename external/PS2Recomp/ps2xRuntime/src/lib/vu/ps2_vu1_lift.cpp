@@ -498,8 +498,14 @@ bool VU1Interpreter::runLiftedChecked(uint8_t *vuCode, uint32_t codeSize, uint8_
         {"stoppedByD", &a.stoppedByD, &b.stoppedByD, 1}, {"stoppedByT", &a.stoppedByT, &b.stoppedByT, 1},
         {"branchPending", &a.branchPending, &b.branchPending, 1},
     };
+    // Issue 100: the fast VU1 programs (no PS2 timing) leave the MAC/status flags nothing read and count pairs, not
+    // cycles; everything the game can see must still match the interpreter.
+    const bool fastRun = m_unit == Unit::VU1 && vl::fastVu();
     for (const auto &f : fields)
-        if (!what[0] && !same(f.x, f.y, f.n))
+        if (fastRun && (std::strcmp(f.name, "mac") == 0 || std::strcmp(f.name, "status") == 0 ||
+                        std::strcmp(f.name, "cycles") == 0 || std::strcmp(f.name, "cycle") == 0))
+            continue;
+        else if (!what[0] && !same(f.x, f.y, f.n))
         {
             uint64_t x = 0, y = 0;
             std::memcpy(&x, f.x, f.n < 8 ? f.n : 8);
