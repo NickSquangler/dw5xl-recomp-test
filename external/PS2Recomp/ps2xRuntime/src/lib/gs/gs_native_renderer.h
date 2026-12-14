@@ -101,6 +101,7 @@ private:
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
     bool m_needWriteBack = false;    // a draw reads VRAM under such a picture: written back at the next flush
+    bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
     float m_scale = 1.0f;
     void updateDirtyPages();
     Target m_target{};

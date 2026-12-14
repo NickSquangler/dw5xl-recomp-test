@@ -263,6 +263,7 @@ struct NativeRenderer::Impl
         float k = 1.0f;               // high-resolution pixels per PS2 pixel
         uint32_t W = 0, H = 0;
         ImageHandle color, depth;
+        ImageHandle copy;             // the picture as a group started, for draws that read the picture they draw into
         bool valid = false;           // holds VRAM's content (or newer)
         bool dirty = false;           // newer than VRAM
         std::bitset<512> pages;       // its colour and Z pages
@@ -304,6 +305,7 @@ struct NativeRenderer::Impl
         info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
         info.layout = ImageLayout::General;
         s.color = device.create_image(info);
+        s.copy = device.create_image(info);
         info.format = VK_FORMAT_D32_SFLOAT;
         info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -765,6 +767,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     State st{};
     uint32_t flags = 0;
     std::bitset<512> texPages;
+    bool readsPicture = false, readsOwnPicture = false;
     if (s.prim.tme)
     {
         const uint32_t psm = c.tex0.psm & 0x3Fu;
@@ -826,9 +829,48 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 st.mipBase[l - 1u] = lb | (lw << 14);
             }
         }
+        // M1 step 2b: a texture that is one of the pictures (the game reading what it drew: screen effects, the copy
+        // to the displayed buffer) is read from the high-resolution picture, not from VRAM
+        const Impl::Surface *pic = nullptr;
+        if (psm == kCT32)
+            for (const Impl::Surface &sf : m_impl->surfaces)
+                if (sf.color && sf.valid && sf.fpsm == kCT32 && c.tex0.tbp0 == sf.fbp * 32u && c.tex0.tbw == sf.fbw)
+                    pic = &sf;
         uint32_t hdRect[4];
-        d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, hdRect);
-        if (d.texture)
+        if (pic)
+        {
+            readsPicture = true;
+            readsOwnPicture = c.frame.fbp == pic->fbp;
+            d.texture = readsOwnPicture ? pic->copy : pic->color;
+            flags |= (1u << 20) | (1u << 25);
+            st.hdRect[0] = 0.0f; st.hdRect[1] = 0.0f; st.hdRect[2] = float(pic->pw); st.hdRect[3] = float(pic->ph);
+            st.pad[0] = m_impl->hdSlot(d.texture);
+            // the pages it samples (the queue's draws there come first): the texels its vertices span, else all
+            double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
+            bool spanKnown = true;
+            for (size_t i = 0; i < count && spanKnown; ++i)
+                for (uint32_t q = 0; q < prims[i].vertexCount; ++q)
+                {
+                    const GSVertex &pv = prims[i].vertices[q];
+                    double u, v;
+                    if (s.prim.fst) { u = pv.u / 16.0; v = pv.v / 16.0; }
+                    else if (pv.q > 0.0f) { u = double(pv.s) / pv.q * tw; v = double(pv.t) / pv.q * th; }
+                    else { spanKnown = false; break; }
+                    u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+                }
+            const double padding = d.linear ? 1.0 : 0.5;
+            if (spanKnown && u1 >= u0 && v1 >= v0)
+            {
+                const uint32_t x0 = uint32_t(std::clamp(std::floor(u0 - padding), 0.0, double(pic->pw - 1u)));
+                const uint32_t y0 = uint32_t(std::clamp(std::floor(v0 - padding), 0.0, double(pic->ph - 1u)));
+                const uint32_t x1 = uint32_t(std::clamp(std::ceil(u1 + padding), double(x0 + 1u), double(pic->pw)));
+                const uint32_t y1 = uint32_t(std::clamp(std::ceil(v1 + padding), double(y0 + 1u), double(pic->ph)));
+                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, x0, y0, x1 - x0, y1 - y0);
+            }
+            else
+                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, pic->pw, pic->ph);
+        }
+        else if ((d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, hdRect)))
         {
             flags |= 1u << 20;
             for (int k = 0; k < 4; ++k) st.hdRect[k] = float(hdRect[k]);
@@ -997,7 +1039,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         return Add::Flush;
     }
     // ... or VRAM under a high-resolution picture that is newer? Then the picture is written back first.
-    if ((m_dirtyPages & texPages).any())
+    if (!readsPicture && (m_dirtyPages & texPages).any())
     {
         native::counters().endReason = 0u;
         m_needWriteBack = true;
@@ -1038,6 +1080,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
     m_texPages |= texPages;
+    if (readsOwnPicture) m_copyTarget = true;
+    if (readsPicture) ++native::counters().pictureTextures;
     {
         // the pages this draw writes: colour where it changes it, Z where it writes it
         const uint32_t rw = uint32_t(rect[2] - rect[0] + 1), rh = uint32_t(rect[3] - rect[1] + 1);
@@ -1249,6 +1293,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // an upload into it)
         if (ground) s.valid = false;
         if (!s.valid) impl.loadSurface(cmd, pass, s);
+        if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
+        {
+            cmd.copy_image(*s.copy, *s.color);
+            fullBarrier();
+            ++native::counters().pictureCopies;
+        }
 
         // 2. the draws, once, at the high resolution
         RenderPassInfo rp;
@@ -1375,6 +1425,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_writtenPages.reset();
     m_impl->hdImages.clear();
     m_impl->hdIndex.clear();
+    m_copyTarget = false;
 }
 
 void NativeRenderer::updateDirtyPages()

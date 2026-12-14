@@ -45,7 +45,8 @@ struct DrawState
 	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11-12 WMS, 13-14 blend
 	                    // factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows, 18 world lighting (the vertex
 	                    // colour is the program's input colour), 19 world drawn after the ground pass: shadowed as the
-	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT, 24 texture filtering (M2)
+	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT, 24 texture filtering (M2), 25 the
+	                    // texture is a high-resolution picture of a frame buffer (M1; bound like an HD replacement)
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -252,8 +253,19 @@ void main()
 			// an HD replacement, sampled where the PS2 texture would be (clamped to the texel centres)
 			// (a region-clamped draw's replacement covers its region only: clamped to the region's texel centres)
 			uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
-			if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + 0.5, ST.hd_rect.x + ST.hd_rect.z - 0.5);
-			if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + 0.5, ST.hd_rect.y + ST.hd_rect.w - 0.5);
+			if (flag(25))
+			{
+				// M1: a high-resolution picture of a frame buffer: the GS's own clamps (whole texture, or region)
+				if (wms == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);
+				else if (wms == 2u) t.x = clamp(t.x, float(ST.region_u & 1023u) + 0.5, float((ST.region_u >> 10u) & 1023u) + 0.5);
+				if (wmt == 1u) t.y = clamp(t.y, 0.5, size.y - 0.5);
+				else if (wmt == 2u) t.y = clamp(t.y, float(ST.region_v & 1023u) + 0.5, float((ST.region_v >> 10u) & 1023u) + 0.5);
+			}
+			else
+			{
+				if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + 0.5, ST.hd_rect.x + ST.hd_rect.z - 0.5);
+				if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + 0.5, ST.hd_rect.y + ST.hd_rect.w - 0.5);
+			}
 			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
 			ct = roundEven(textureLod(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
 		}

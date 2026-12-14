@@ -94,6 +94,8 @@ namespace ps2x::native
         std::atomic<uint64_t> shadowMaps{0};
         // issue 101 M1: high-resolution pictures read from VRAM / written back to VRAM (each a full copy)
         std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
+        std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};   // draws reading a picture; GPU copies for those
+                                                                      // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch
