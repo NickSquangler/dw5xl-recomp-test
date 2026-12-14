@@ -329,6 +329,10 @@ int main(int argc, char **argv)
                                     (unsigned long long)n.ended[0].load(), (unsigned long long)n.ended[1].load(),
                                     (unsigned long long)n.ended[2].load(), (unsigned long long)n.ended[3].load(),
                                     (unsigned long long)n.ended[4].load());
+                        if (n.shadowMaps.load())
+                            std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
+                                        (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),
+                                        (unsigned long long)n.shadowCastersMax.load());
                     }
                     if (ticks.empty())
                         return 0;

@@ -535,11 +535,39 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(__LINE__);
     if (zte && ztst == 0u) return Add::Ok; // never passes: nothing to draw
 
-    // Phase 2 shadows: a new frame (field) makes the last frame's casters this frame's shadow casters.
+    // Phase 2 shadows: a new frame makes the last frame's casters this frame's shadow casters. A frame starts where
+    // the game clears the whole scene picture (an untextured, unblended sprite over the scene buffer's scissor), in
+    // drawing order. The VU1 runs' field stamps cannot mark it: a frame's runs often straddle a vsync (owner's
+    // recording, 2026-12-14: most frames carry two field numbers), and splitting a frame there rebuilt the shadow map
+    // from part of the characters, so shadows came and went. Until the scene buffer has been seen cleared (or when
+    // it is not cleared for 4 fields), a field change still starts a frame.
     const bool character = mesh && mesh->kind == native::Kind::Character;
-    if (mesh && mesh->field != m_field)
+    bool clearsScene = false;
+    if (sprite && !s.prim.tme && !s.prim.abe && c.frame.fbp == m_sceneFbp)
     {
-        m_field = mesh->field;
+        const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+        for (size_t i = 0; i < count && !clearsScene; ++i)
+        {
+            const GSVertex &a = prims[i].vertices[0], &b = prims[i].vertices[1];
+            // a sprite covers pixel p when start <= p < end (the GS's top-left rule): interlaced fields sit half a
+            // line up (DW5: rows -0.5 .. 223.5), which still covers rows 0 .. 223
+            clearsScene = std::min(a.x, b.x) - ofx <= float(c.scissor.x0) && std::min(a.y, b.y) - ofy <= float(c.scissor.y0) &&
+                          std::max(a.x, b.x) - ofx > float(c.scissor.x1) && std::max(a.y, b.y) - ofy > float(c.scissor.y1);
+        }
+    }
+    const bool fieldChanged = mesh && mesh->field != m_field;
+    const bool newFrame = clearsScene || (fieldChanged && (!m_sceneClears || mesh->field >= m_frameField + 4u));
+    if (newFrame && !m_draws.empty())
+    {
+        // the previous frame's queued draws use its shadow map: drawn before the new frame replaces it
+        native::counters().endReason = 1u;
+        return Add::Flush;
+    }
+    if (mesh) m_field = mesh->field;
+    if (clearsScene) m_sceneClears = true;
+    if (newFrame)
+    {
+        m_frameField = m_field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
         m_shadowCharactersFar = m_charactersFar;
@@ -559,6 +587,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             return Add::Flush;
         }
         m_frameBuilt = true;
+        if (m_sceneFbp != c.frame.fbp) m_sceneClears = false;   // another scene buffer: not yet seen cleared
+        m_sceneFbp = c.frame.fbp;
         buildShadowFrame(c, *mesh, shadows, ao, gi);
         std::memcpy(m_light, mesh->light, sizeof(m_light));
     }
@@ -1003,6 +1033,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
             fullBarrier();
             ++m_stats.shadowFrames;
+            {
+                auto &n = native::counters();
+                const uint64_t tris = m_shadowDraw.size() / 12u;
+                ++n.shadowMaps;
+                if (tris < n.shadowCastersMin.load()) n.shadowCastersMin = tris;
+                if (tris > n.shadowCastersMax.load()) n.shadowCastersMax = tris;
+            }
         }
 
         // 1. VRAM -> scratch (colour words, then depth floats; samples stacked) -> images

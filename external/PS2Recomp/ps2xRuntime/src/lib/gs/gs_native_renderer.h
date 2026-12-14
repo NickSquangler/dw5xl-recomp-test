@@ -104,6 +104,9 @@ private:
         float camera[6] = {};
     };
     uint64_t m_field = ~0ull;
+    uint64_t m_frameField = 0;    // the field of the latest batch when the current frame started
+    uint32_t m_sceneFbp = ~0u;    // the frame buffer the characters are drawn into (~0: none seen yet)
+    bool m_sceneClears = false;   // that buffer has been seen cleared: its clears mark the frames
     bool m_frameBuilt = false;   // this field's ground passes are set up (at its first character draw)
     // xyzw per vertex, 3 per triangle: this frame's casters (characters; phase 3 also buildings, trees and fences),
     // last frame's, and those of last frame's that make this frame's shadow map (near the characters)
