@@ -1,7 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// The drawn rectangle back into VRAM: every sample plane, the reference flags (samples valid), and the single-rate
-// resolve (colour average, minimum Z), as the ubershader's end_tile does.
+// The drawn rectangle back into VRAM: every sample plane (each from the high-resolution pixel at its point, issue 101
+// M1), the reference flags (samples valid), and the single-rate resolve (colour average, minimum Z), as the
+// ubershader's end_tile does.
 #include "native_common.h"
 
 void main()
@@ -10,8 +11,7 @@ void main()
 	if (any(greaterThanEqual(local, registers.size)))
 		return;
 	uvec2 p = uvec2(registers.base) + local;
-	uint pixels = registers.size.x * registers.size.y;
-	uint linear = local.y * registers.size.x + local.x;
+	uint pixels = registers.hires_w * registers.hires_h;
 	uint n = registers.num_samples;
 
 	if (registers.write_color != 0u)
@@ -21,7 +21,8 @@ void main()
 		vec4 sum = vec4(0.0);
 		for (uint s = 0u; s < n; s++)
 		{
-			uint c = scratch.data[s * pixels + linear];
+			uvec2 X = hires_pixel(local, s);
+			uint c = scratch.data[X.y * registers.hires_w + X.x];
 			if (is24(registers.fpsm))
 				c = (c & 0xffffffu) | (old & 0xff000000u);
 			if (n > 1u)
@@ -45,7 +46,8 @@ void main()
 		uint zmin = ~0u;
 		for (uint s = 0u; s < n; s++)
 		{
-			float d = uintBitsToFloat(scratch.data[n * pixels + s * pixels + linear]);
+			uvec2 X = hires_pixel(local, s);
+			float d = uintBitsToFloat(scratch.data[pixels + X.y * registers.hires_w + X.x]);
 			uint z = min(uint(min(d * 4294967296.0, 4294967040.0)), zmask);   // the GS clamps Z to its format
 			if (n > 1u)
 			{

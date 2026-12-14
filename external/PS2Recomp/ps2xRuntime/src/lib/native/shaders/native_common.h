@@ -20,7 +20,43 @@ layout(push_constant) uniform Registers
 	uint num_samples;
 	uint vram_words;        // words per VRAM copy
 	uint write_color, write_z;   // store pass only
+	// Issue 101 M1: the native renderer draws into one image of hires_w x hires_h pixels, kx x ky per PS2 pixel
+	// (not one copy per sample); load and store map it onto paraLLEl-GS's sample planes (grid 2^x_log2 x 2^y_log2).
+	uint x_log2, y_log2;
+	float kx, ky;
+	uint hires_w, hires_h;
 } registers;
+
+// paraLLEl-GS's sub-pixel position of sample s (NativeRenderer::samplePosition, the ubershader's get_tile_info).
+vec2 sample_position(uint s)
+{
+	uint dim = 1u << registers.y_log2;
+	uint sx, sy;
+	uint sparse = registers.y_log2 - registers.x_log2;
+	if (sparse == 2u)
+	{
+		sy = s & 7u;
+		sx = (s >> 3) << 2;
+		sx += (0x78u >> ((sy & 3u) * 2u)) & 3u;
+	}
+	else
+	{
+		sy = (s & 1u) + ((s >> 2) & 1u) * 2u;
+		sx = ((s >> 1) & 1u) + ((s >> 3) & 1u) * 2u;
+		if (sparse == 1u)
+			sx = (sx << 1) + (sy & 1u);
+	}
+	return vec2(float(sx), float(sy)) / float(dim);
+}
+
+// The high-resolution pixel that stands for sample s of PS2 pixel `local` (the one whose centre is the sample's
+// point; with kx = ky = the grid's size the two grids are the same).
+uvec2 hires_pixel(uvec2 local, uint s)
+{
+	float half_step = 0.5 / float(1u << registers.y_log2);
+	vec2 pos = (vec2(local) + sample_position(s) + vec2(half_step)) * vec2(registers.kx, registers.ky);
+	return min(uvec2(pos), uvec2(registers.hires_w - 1u, registers.hires_h - 1u));
+}
 
 uint pixel_word(uint page, uint psm, uvec2 p)
 {

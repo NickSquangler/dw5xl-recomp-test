@@ -25,7 +25,7 @@ using namespace Vulkan;
 
 constexpr uint32_t kCT32 = 0x00, kCT24 = 0x01;
 constexpr uint32_t kZ32 = 0x30, kZ24 = 0x31, kZ16 = 0x32, kZ16S = 0x3A;
-constexpr uint32_t kMaxTall = 16384; // the samples stack vertically in one image
+constexpr uint32_t kMaxSide = 16384; // the high-resolution image's largest side (Vulkan's usual image limit)
 
 // The draw shaders' push constants (native_draw.vert/.frag Registers).
 struct DrawPush
@@ -43,8 +43,23 @@ struct VramPush
     int32_t base[2];
     uint32_t size[2];
     uint32_t fbp, fbw, fpsm, zbp, zpsm, numSamples, vramWords, writeColor, writeZ;
+    uint32_t xLog2, yLog2;          // issue 101 M1: paraLLEl-GS's sample grid
+    float kx, ky;                   // high-resolution pixels per PS2 pixel
+    uint32_t hiresW, hiresH;        // the high-resolution image
 };
-static_assert(sizeof(VramPush) == 52, "VramPush must match native_common.h");
+static_assert(sizeof(VramPush) == 76, "VramPush must match native_common.h");
+
+// Issue 101 M1: high-resolution pixels per PS2 pixel. DW5XL-DEBUG: PS2X_NATIVE_SCALE=<k> overrides it (experiments;
+// the window still shows paraLLEl-GS's scanout until the present step).
+float nativeScale(uint32_t grid)
+{
+    static const float forced = [] {
+        const char *v = std::getenv("PS2X_NATIVE_SCALE");
+        const float k = v ? float(std::atof(v)) : 0.0f;
+        return k > 0.0f && k <= 16.0f ? k : 0.0f;
+    }();
+    return forced > 0.0f ? forced : float(grid);
+}
 
 ResourceLayout computeLayout()
 {
@@ -953,10 +968,14 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                    [&](const ParallelGS::GSInterface::NativePass &pass) {
         CommandBuffer &cmd = *pass.cmd;
         const uint32_t samples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);
-        const uint32_t tall = h * samples;
-        if (tall > kMaxTall) return;   // (a frame buffer this tall never happens in DW5)
-        const VkDeviceSize planeBytes = VkDeviceSize(w) * tall * 4u;
-        impl.ensureTargets(w, tall, planeBytes * 2u);
+        // Issue 101 M1: the draws go once into one image of k x k pixels per PS2 pixel (k: the sample grid's size,
+        // so its pixels are paraLLEl-GS's sample points; PS2X_NATIVE_SCALE sets another for experiments), not once
+        // per sample into a stack of PS2-sized images.
+        const float k = nativeScale(1u << pass.sampling_rate_y_log2);
+        const uint32_t W = uint32_t(std::ceil(float(w) * k)), H = uint32_t(std::ceil(float(h) * k));
+        if (W > kMaxSide || H > kMaxSide) return;
+        const VkDeviceSize planeBytes = VkDeviceSize(W) * H * 4u;
+        impl.ensureTargets(W, H, planeBytes * 2u);
 
         VramPush vp{};
         vp.base[0] = int32_t(x0); vp.base[1] = int32_t(y0);
@@ -964,6 +983,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         vp.fbp = t.fbp; vp.fbw = t.fbw; vp.fpsm = t.fpsm; vp.zbp = t.zbp; vp.zpsm = t.zpsm;
         vp.numSamples = samples;
         vp.vramWords = pass.vram_size / 4u;
+        vp.xLog2 = pass.sampling_rate_x_log2; vp.yLog2 = pass.sampling_rate_y_log2;
+        vp.kx = k; vp.ky = k;
+        vp.hiresW = W; vp.hiresH = H;
         const auto fullBarrier = [&] {
             cmd.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
@@ -1076,23 +1098,23 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
-        // 1. VRAM -> scratch (colour words, then depth floats; samples stacked) -> images
+        // 1. VRAM -> scratch (colour words, then depth floats, at the high resolution) -> images
         computeState(impl.load);
         cmd.set_storage_buffer(0, 0, *pass.vram);
         cmd.set_storage_buffer(0, 1, *impl.scratch);
         cmd.push_constants(&vp, 0, sizeof(vp));
-        cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        cmd.dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
         fullBarrier();
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {w, tall, 1};
+        copy.imageExtent = {W, H, 1};
         cmd.copy_buffer_to_image(*impl.color, *impl.scratch, 1, &copy);
         copy.bufferOffset = planeBytes;
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         cmd.copy_buffer_to_image(*impl.depth, *impl.scratch, 1, &copy);
         fullBarrier();
 
-        // 2. the draws, once per sample (one viewport per stacked sample)
+        // 2. the draws, once, at the high resolution
         RenderPassInfo rp;
         rp.num_color_attachments = 1;
         rp.color_attachments[0] = &impl.color->get_view();
@@ -1100,7 +1122,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         rp.load_attachments = 1u;
         rp.store_attachments = 1u;
         rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
-        rp.render_area = {{0, 0}, {w, tall}};
+        rp.render_area = {{0, 0}, {W, H}};
         cmd.begin_render_pass(rp);
         cmd.set_opaque_state();
         cmd.set_specialization_constant_mask(0);
@@ -1174,18 +1196,21 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                     ++m_stats.drawCalls;
                 }
             };
-            for (uint32_t s = 0; s < samples; ++s)
             {
-                float ox, oy;
-                samplePosition(s, pass.sampling_rate_x_log2, pass.sampling_rate_y_log2, ox, oy);
+                // A high-resolution pixel X covers PS2 x in [X/k, (X+1)/k): its centre is the point X/k + 0.5/k,
+                // which for k = the sample grid is exactly a paraLLEl-GS sample's point.
                 DrawPush push{};
-                push.offset[0] = 0.5f - ox - float(m_rect[0]);
-                push.offset[1] = 0.5f - oy - float(m_rect[1]);
+                push.offset[0] = 0.5f / k - float(m_rect[0]);
+                push.offset[1] = 0.5f / k - float(m_rect[1]);
                 push.scale[0] = 2.0f / float(w);
                 push.scale[1] = 2.0f / float(h);
                 push.vramWords = pass.vram_size / 4u;
-                cmd.set_viewport({0.0f, float(s * h), float(w), float(h), 0.0f, 1.0f});
-                cmd.set_scissor({{sx0, int32_t(s * h) + sy0}, {uint32_t(sx1 - sx0 + 1), uint32_t(sy1 - sy0 + 1)}});
+                cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
+                const int32_t X0 = int32_t(std::ceil(float(sx0) * k)), Y0 = int32_t(std::ceil(float(sy0) * k));
+                const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * k)));
+                const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * k)));
+                if (X0 >= X1 || Y0 >= Y1) continue;
+                cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
                 // What passes the alpha test first (it writes Z), then what fails it: FB_ONLY colour and alpha
                 // without Z, ZB_ONLY Z alone, RGB_ONLY colour alone.
                 if (d.passPart) part(push, false, true, true, d.depthWrite);
