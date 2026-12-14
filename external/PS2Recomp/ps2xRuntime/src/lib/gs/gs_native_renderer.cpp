@@ -67,16 +67,54 @@ ResourceLayout computeLayout()
 ResourceLayout vertexLayout()
 {
     ResourceLayout l{};
-    l.input_mask = 0xFu;
+    l.input_mask = 0x1Fu;
     l.push_constant_size = sizeof(DrawPush);
     return l;
 }
+// The ground shadow pass's push constants (native_shadow_apply.comp Registers).
+struct ApplyPush
+{
+    int32_t base[2];
+    uint32_t size[2];
+    uint32_t fbp, fbw, fpsm, zbp, zpsm, numSamples, vramWords, xLog2, yLog2;
+    float ofx, ofy, fx, fy, cx, cy, za, zb;
+};
+static_assert(sizeof(ApplyPush) == 84, "ApplyPush must match native_shadow_apply.comp");
+// The shadow uniform block (native_draw.frag, native_shadow_apply.comp): rows, then strength, ground bias, texel,
+// character bias.
+struct ShadowBlock
+{
+    float rows[12];
+    float params[4];
+};
+constexpr uint32_t kShadowSize = 2048;
+
+ResourceLayout shadowApplyLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 1u;
+    l.sets[0].sampled_image_mask = 2u;
+    l.sets[0].uniform_buffer_mask = 4u;
+    l.sets[0].fp_mask = 2u;
+    for (int i = 0; i < 3; ++i) l.sets[0].meta[i].array_size = 1;
+    l.push_constant_size = sizeof(ApplyPush);
+    return l;
+}
+ResourceLayout shadowVertexLayout()
+{
+    ResourceLayout l{};
+    l.input_mask = 1u;
+    l.push_constant_size = 48;
+    return l;
+}
+
 ResourceLayout fragmentLayout()
 {
     ResourceLayout l{};
-    l.sets[0].sampled_image_mask = 1u;
-    l.sets[0].fp_mask = 1u;
-    l.sets[0].meta[0].array_size = 1;
+    l.sets[0].sampled_image_mask = 3u;   // the texture, the shadow map
+    l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
+    l.sets[0].fp_mask = 3u;
+    for (int i = 0; i < 3; ++i) l.sets[0].meta[i].array_size = 1;
     l.output_mask = 1u;
     l.push_constant_size = sizeof(DrawPush);
     return l;
@@ -143,7 +181,8 @@ struct NativeRenderer::Draw
 struct NativeRenderer::Impl
 {
     Device &device;
-    Program *load = nullptr, *store = nullptr, *draw = nullptr;
+    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr;
+    ImageHandle shadowMap;
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     uint32_t imageWidth = 0, imageHeight = 0;
@@ -163,6 +202,18 @@ struct NativeRenderer::Impl
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
+        const ResourceLayout sal = shadowApplyLayout(), svl = shadowVertexLayout(), sfl{};
+        shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &sal));
+        shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
+                                            device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
+        ImageCreateInfo sinfo{};
+        sinfo.width = kShadowSize;
+        sinfo.height = kShadowSize;
+        sinfo.format = VK_FORMAT_D32_SFLOAT;
+        sinfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        sinfo.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        sinfo.layout = ImageLayout::General;
+        shadowMap = device.create_image(sinfo);
         const uint32_t white = ~0u;
         ImageInitialData init{&white, 0, 0};
         blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
@@ -267,14 +318,60 @@ void NativeRenderer::samplePosition(uint32_t s, uint32_t xLog2, uint32_t yLog2, 
     y = float(sy) / float(dim);
 }
 
+// An orthographic view from the game's light over last frame's characters: rows map view space to the shadow
+// map's x, y (-1..1) and depth (0..1 over the casters, nearest to the light first).
+void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &mesh)
+{
+    float L[3] = {mesh.light[0], mesh.light[1], mesh.light[2]};
+    const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    if (!(ll > 1e-6f) || !(mesh.camera.fx != 0.0f) || !(mesh.camera.zb != 0.0f)) return;
+    const float d[3] = {-L[0] / ll, -L[1] / ll, -L[2] / ll};   // the way the light travels
+    const float a[3] = {std::fabs(d[1]) < 0.9f ? 0.0f : 1.0f, std::fabs(d[1]) < 0.9f ? 1.0f : 0.0f, 0.0f};
+    float u[3] = {a[1] * d[2] - a[2] * d[1], a[2] * d[0] - a[0] * d[2], a[0] * d[1] - a[1] * d[0]};
+    const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    for (float &x : u) x /= ul;
+    const float v[3] = {d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]};
+    float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+    for (size_t i = 0; i + 3 < m_shadowCasters.size() + 1; i += 4)
+    {
+        const float *p = &m_shadowCasters[i];
+        const float q[3] = {u[0] * p[0] + u[1] * p[1] + u[2] * p[2], v[0] * p[0] + v[1] * p[1] + v[2] * p[2],
+                            d[0] * p[0] + d[1] * p[1] + d[2] * p[2]};
+        for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], q[k]); hi[k] = std::max(hi[k], q[k]); }
+    }
+    const float hu = std::max((hi[0] - lo[0]) * 0.51f, 1e-3f), hv = std::max((hi[1] - lo[1]) * 0.51f, 1e-3f);
+    const float cu = (hi[0] + lo[0]) * 0.5f, cv = (hi[1] + lo[1]) * 0.5f;
+    const float range = std::max(hi[2] - lo[2], 1e-3f) * 1.02f, d0 = lo[2] - range * 0.01f;
+    const float rows[12] = {u[0] / hu, u[1] / hu, u[2] / hu, -cu / hu, v[0] / hv, v[1] / hv, v[2] / hv, -cv / hv,
+                            d[0] / range, d[1] / range, d[2] / range, -d0 / range};
+    std::memcpy(m_shadow.rows, rows, sizeof(rows));
+    m_shadow.frame[0] = c.scissor.x0; m_shadow.frame[1] = c.scissor.y0;
+    m_shadow.frame[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
+    m_shadow.frame[3] = c.scissor.y1;
+    m_shadow.ofx = c.xyoffset.ofx / 16.0f;
+    m_shadow.ofy = c.xyoffset.ofy / 16.0f;
+    const float cam[6] = {mesh.camera.fx, mesh.camera.fy, mesh.camera.cx, mesh.camera.cy, mesh.camera.za, mesh.camera.zb};
+    std::memcpy(m_shadow.camera, cam, sizeof(cam));
+    m_shadow.valid = true;
+    m_shadow.groundPending = true;
+}
+
 bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
 {
     const auto refuse = [&] { ++m_stats.refused; return false; };
     if (!draw.mesh || draw.triangles.empty()) return refuse();
     const GSDrawState &s = draw.triangles.front().state;
     const GSContext &c = s.context;
+    const auto sameContext = [](const GSContext &a, const GSContext &b) {   // field by field: padding may differ
+        return a.frame.fbp == b.frame.fbp && a.frame.fbw == b.frame.fbw && a.frame.psm == b.frame.psm &&
+               a.frame.fbmsk == b.frame.fbmsk && a.zbuf.zbp == b.zbuf.zbp && a.zbuf.psm == b.zbuf.psm &&
+               a.zbuf.zmask == b.zbuf.zmask && a.scissor.x0 == b.scissor.x0 && a.scissor.x1 == b.scissor.x1 &&
+               a.scissor.y0 == b.scissor.y0 && a.scissor.y1 == b.scissor.y1 && a.xyoffset.ofx == b.xyoffset.ofx &&
+               a.xyoffset.ofy == b.xyoffset.ofy && tex0Bits(a.tex0) == tex0Bits(b.tex0) && a.tex1 == b.tex1 &&
+               a.clamp == b.clamp && a.alpha == b.alpha && a.test == b.test && a.fba == b.fba;
+    };
     for (const GSPrimitiveBatch &t : draw.triangles)   // one state for the whole batch
-        if (std::memcmp(&t.state.context, &c, sizeof(c)) != 0 || t.state.prim.tme != s.prim.tme ||
+        if (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme ||
             t.state.prim.abe != s.prim.abe || t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip)
             return refuse();
     const uint32_t fpsm = c.frame.psm, zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
@@ -290,6 +387,18 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     const bool zWrite = !c.zbuf.zmask;
     if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24) return refuse();
     if (zte && ztst == 0u) return true; // never passes: nothing to draw
+
+    // Phase 2 shadows: a new frame (field) makes the last frame's characters this frame's shadow casters.
+    if (draw.mesh->field != m_field)
+    {
+        m_field = draw.mesh->field;
+        m_shadowCasters.swap(m_casters);
+        m_casters.clear();
+        m_shadow = {};
+        if (native::Scene::shadows() && !m_shadowCasters.empty())
+            buildShadowFrame(draw.triangles.front().state.context, *draw.mesh);
+        std::memcpy(m_light, draw.mesh->light, sizeof(m_light));
+    }
 
     Draw d;
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
@@ -384,6 +493,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
             else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
             v.stqf[3] = pv.fog / 255.0f;
             std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
+            v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
             lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
             hi[0] = std::max(hi[0], int32_t(std::ceil(x))); hi[1] = std::max(hi[1], int32_t(std::ceil(y)));
             d.vertices.push_back(v);
@@ -407,6 +517,11 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     }
     m_stats.triangles += draw.triangles.size();
     ++m_stats.draws;
+    if (native::Scene::shadows())
+    {
+        for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
+        if (m_shadow.valid) d.push.flags |= 1u << 17;
+    }
     m_draws.push_back(std::move(d));
     return true;
 }
@@ -416,6 +531,15 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     if (m_draws.empty()) return;
     ++m_stats.groups;
     const Target t = m_target;
+    // the frame's first group with shadows: the whole frame (the ground gets its shadows first)
+    const bool ground = m_shadow.valid && m_shadow.groundPending && t.zbp != ~0u && m_shadow.frame[0] <= m_shadow.frame[2] &&
+                        m_shadow.frame[1] <= m_shadow.frame[3];
+    m_shadow.groundPending = false;
+    if (ground)
+    {
+        m_rect[0] = std::min(m_rect[0], m_shadow.frame[0]); m_rect[1] = std::min(m_rect[1], m_shadow.frame[1]);
+        m_rect[2] = std::max(m_rect[2], m_shadow.frame[2]); m_rect[3] = std::max(m_rect[3], m_shadow.frame[3]);
+    }
     const uint32_t x0 = uint32_t(m_rect[0]), y0 = uint32_t(m_rect[1]);
     const uint32_t w = uint32_t(m_rect[2] - m_rect[0] + 1), h = uint32_t(m_rect[3] - m_rect[1] + 1);
     Impl &impl = *m_impl;
@@ -446,6 +570,65 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_subgroup_size_log2(false, 0, 0);
             cmd.set_specialization_constant_mask(0);
         };
+        ShadowBlock block{};
+        std::memcpy(block.rows, m_shadow.rows, sizeof(block.rows));
+        block.params[0] = 0.6f;                         // the ground keeps 60 % of its light in a character's shadow
+        block.params[1] = 0.004f;                       // depth biases (of the casters' depth range)
+        block.params[2] = 1.0f / float(kShadowSize);
+        block.params[3] = 0.015f;
+        const auto bindShadow = [&] {
+            cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
+            std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+        };
+        if (ground)
+        {
+            // 0a. the shadow map: last frame's characters seen from the light
+            const VkDeviceSize bytes = m_shadowCasters.size() * sizeof(float);
+            BufferCreateInfo binfo{};
+            binfo.size = bytes;
+            binfo.domain = BufferDomain::Host;
+            binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            BufferHandle casters = impl.device.create_buffer(binfo, m_shadowCasters.data());
+            RenderPassInfo srp;
+            srp.num_color_attachments = 0;
+            srp.depth_stencil = &impl.shadowMap->get_view();
+            srp.op_flags = RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+            srp.clear_depth_stencil = {1.0f, 0};
+            srp.render_area = {{0, 0}, {kShadowSize, kShadowSize}};
+            cmd.begin_render_pass(srp);
+            cmd.set_opaque_state();
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_program(impl.shadowDraw);
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            cmd.set_depth_test(true, true);
+            cmd.set_depth_compare(VK_COMPARE_OP_LESS_OR_EQUAL);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_vertex_binding(0, *casters, 0, 16);
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
+            cmd.push_constants(m_shadow.rows, 0, sizeof(m_shadow.rows));
+            cmd.draw(uint32_t(m_shadowCasters.size() / 4u));
+            cmd.end_render_pass();
+            fullBarrier();
+            // 0b. the ground: every pixel drawn so far, through its Z, against the shadow map
+            ApplyPush ap{};
+            ap.base[0] = int32_t(x0); ap.base[1] = int32_t(y0);
+            ap.size[0] = w; ap.size[1] = h;
+            ap.fbp = t.fbp; ap.fbw = t.fbw; ap.fpsm = t.fpsm; ap.zbp = t.zbp; ap.zpsm = t.zpsm;
+            ap.numSamples = samples;
+            ap.vramWords = pass.vram_size / 4u;
+            ap.xLog2 = pass.sampling_rate_x_log2; ap.yLog2 = pass.sampling_rate_y_log2;
+            ap.ofx = m_shadow.ofx; ap.ofy = m_shadow.ofy;
+            ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
+            ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
+            computeState(impl.shadowApply);
+            cmd.set_storage_buffer(0, 0, *pass.vram);
+            bindShadow();
+            cmd.push_constants(&ap, 0, sizeof(ap));
+            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            fullBarrier();
+            ++m_stats.shadowFrames;
+        }
+
         // 1. VRAM -> scratch (colour words, then depth floats; samples stacked) -> images
         computeState(impl.load);
         cmd.set_storage_buffer(0, 0, *pass.vram);
@@ -480,11 +663,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         cmd.set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
         cmd.set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, stqf));
         cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
+        cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
         cmd.set_cull_mode(VK_CULL_MODE_NONE);
         for (const Draw &d : m_draws)
         {
             const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
             std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+            bindShadow();
             cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
                             d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
             const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];

@@ -37,7 +37,7 @@ public:
 
     struct Stats
     {
-        uint64_t draws = 0, refused = 0, groups = 0, triangles = 0;
+        uint64_t draws = 0, refused = 0, groups = 0, triangles = 0, shadowFrames = 0;
     };
     const Stats &stats() const { return m_stats; }
 
@@ -51,6 +51,7 @@ public:
         uint8_t color[4];
         float stqf[4];     // S, T, Q (U, V, 1 with FST), fog / 255
         float normal[4];
+        float view[4];     // view-space position (shadows)
     };
 
 private:
@@ -64,10 +65,27 @@ private:
     };
     struct Draw;
     struct Impl;
+    void buildShadowFrame(const GSContext &c, const native::Batch &mesh);
     std::unique_ptr<Impl> m_impl;
     std::vector<Draw> m_draws;
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;
+
+    // Phase 2 shadows: the characters of one frame (field) cast the shadows of the next (their view-space triangles);
+    // at the frame's first character group the ground gets them (the whole frame), then the characters receive them.
+    struct ShadowFrame
+    {
+        bool valid = false;          // a shadow map for this frame (casters from the last one)
+        bool groundPending = false;  // the ground pass still to do (the first group of the frame)
+        float rows[12] = {};         // view -> shadow map x, y (-1..1), depth (0..1)
+        int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)
+        float ofx = 0, ofy = 0;
+        float camera[6] = {};
+    };
+    uint64_t m_field = ~0ull;
+    std::vector<float> m_casters, m_shadowCasters;   // xyzw per vertex, 3 per triangle
+    float m_light[3] = {};
+    ShadowFrame m_shadow;
 };
 } // namespace ps2x::gs

@@ -180,6 +180,9 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_perPixel{true}; }
     bool Scene::perPixelLighting() { return g_perPixel.load(std::memory_order_relaxed); }
     void Scene::setPerPixelLighting(bool on) { g_perPixel.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_shadows{true}; }
+    bool Scene::shadows() { return g_shadows.load(std::memory_order_relaxed); }
+    void Scene::setShadows(bool on) { g_shadows.store(on, std::memory_order_relaxed); }
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

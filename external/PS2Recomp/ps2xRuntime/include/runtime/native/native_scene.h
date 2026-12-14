@@ -57,6 +57,9 @@ namespace ps2x::native
         // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
         static bool perPixelLighting();
         static void setPerPixelLighting(bool on);
+        // Phase 2: characters cast real-time shadows (default on)
+        static bool shadows();
+        static void setShadows(bool on);
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

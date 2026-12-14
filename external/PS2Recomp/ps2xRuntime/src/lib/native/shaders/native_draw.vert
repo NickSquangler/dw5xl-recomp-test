@@ -5,7 +5,8 @@
 layout(location = 0) in vec4 aPos;      // x, y (GS pixels from the rectangle's corner), depth (Z / 2^32), unused
 layout(location = 1) in vec4 aColor;    // RGBA bytes / 255
 layout(location = 2) in vec4 aSTQF;     // S, T, Q (or U, V texels and 1 with FST), fog / 255
-layout(location = 3) in vec4 aNormal;   // view-space normal (for later per-pixel lighting)
+layout(location = 3) in vec4 aNormal;   // view-space normal (the program's weighted normal)
+layout(location = 4) in vec4 aView;     // view-space position (shadows)
 
 layout(push_constant) uniform Registers
 {
@@ -27,6 +28,7 @@ layout(location = 0) noperspective out vec4 vColor;
 layout(location = 1) noperspective out vec4 vSTQF;
 layout(location = 2) out vec3 vNormal;
 layout(location = 3) out float vNormalLength;
+layout(location = 4) out vec3 vView;
 
 void main()
 {
@@ -35,5 +37,6 @@ void main()
 	vColor = aColor;
 	vSTQF = aSTQF;
 	vNormal = aNormal.xyz;
-	vNormalLength = length(aNormal.xyz);   // the weighted normal's length is part of the game's shading
+	vNormalLength = length(aNormal.xyz);
+	vView = aView.xyz;   // the weighted normal's length is part of the game's shading
 }

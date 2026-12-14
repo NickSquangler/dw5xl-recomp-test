@@ -11,6 +11,7 @@
 #include "gs/gs_record_format.h"
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -207,6 +208,7 @@ GSVertex gsVertex(const StripVertex &x)
 bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false)
 {
     ps2x::native::Scene::setPerPixelLighting(lit);
+    ps2x::native::Scene::setShadows(false);
     GSVulkanBackend b;
     std::vector<uint8_t> vram(4u << 20);
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
@@ -229,7 +231,7 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
     for (uint32_t k = 0; k < 2; ++k)
     {
         GSDrawState s = drawState(k ? fbB : fbA, k ? zB : zA);
-        s.context.test = 1ull << 16;   // ZTE, ZTST always
+        s.context.test = (1ull << 16) | (1ull << 17);   // ZTE, ZTST always
         s.prim.type = GS_PRIM_TRIANGLE;
         const StripVertex q[4] = {{0, 0, 500000u, 40, 40, 80, 128}, {256, 0, 700000u, 80, 40, 40, 128},
                                   {0, 192, 300000u, 40, 80, 40, 128}, {256, 192, 500000u, 80, 80, 80, 128}};
@@ -325,6 +327,90 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
     CHECK(zOff * 100u <= pixels);
     return true;
 }
+// Phase 2 shadows: frame 1 draws a floating quad natively (it becomes the caster); frame 2 draws a flat ground with
+// the GS, then the quad again: the ground behind the quad, along the light, must darken (only with SHADOWS on).
+std::vector<uint32_t> shadowFrame(bool on)
+{
+    ps2x::native::Scene::setShadows(on);
+    ps2x::native::Scene::setPerPixelLighting(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return {}; }
+    const uint32_t fb = 0, zb = 100;
+    const std::vector<StripVertex> quad = {{100.f, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {100.f, 120.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {160.f, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {160.f, 120.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    for (uint64_t field = 1; field <= 2; ++field)
+    {
+        if (field == 2)   // the ground: one Z everywhere (view depth 16), drawn by paraLLEl-GS
+        {
+            GSDrawState s = drawState(fb, zb);
+            s.context.test = (1ull << 16) | (1ull << 17);   // ZTE, ZTST always
+            s.prim.type = GS_PRIM_TRIANGLE;
+            const StripVertex g[4] = {{0, 0, 500000u, 120, 120, 120, 128}, {256, 0, 500000u, 120, 120, 120, 128},
+                                      {0, 192, 500000u, 120, 120, 120, 128}, {256, 192, 500000u, 120, 120, 120, 128}};
+            const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+            for (auto &t : tris)
+            {
+                GSPrimitiveBatch p{};
+                p.state = s;
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(g[t[i]]);
+                b.Submit(p);
+            }
+        }
+        auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
+        mesh->field = field;
+        mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;   // towards the light: right of the camera
+        GSNativeDraw draw;
+        draw.mesh = mesh;
+        const uint16_t ends[] = {2, 3};
+        for (uint16_t e : ends)
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(fb, zb);
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(quad[e - 2 + i]);
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    }
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    std::vector<uint32_t> out(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    return out;
+}
+
+void shadowChecks()
+{
+    const std::vector<uint32_t> off = shadowFrame(false), on = shadowFrame(true);
+    if (off.empty() || on.empty()) return;
+    // the quad (x 0.89..1.42, y 0.53..1.07 units at depth 8.9) sits 7.1 units in front of the ground (depth 16); the
+    // light leans 0.05 to the right, so its shadow covers x and y 0.53..1.07 units on the ground: 33..67 px
+    uint32_t shadowed = 0, region = 0, changedFar = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const uint32_t a = off[y * 256u + x] & 0xFFu, c = on[y * 256u + x] & 0xFFu;
+            if (y >= 38 && y <= 62 && x >= 38 && x <= 62)
+            {
+                ++region;
+                shadowed += c * 10u < a * 8u;   // more than 20 % darker
+            }
+            if (x >= 200 || y >= 160)
+                changedFar += c != a;
+        }
+    std::printf("shadows: %u/%u ground pixels behind the quad darkened, %u changed far from it\n", shadowed, region, changedFar);
+    CHECK(shadowed * 10u >= region * 9u);
+    CHECK(changedFar == 0u);
+}
 } // namespace
 
 int main()
@@ -346,6 +432,7 @@ int main()
         vulkanChecks(true, true, 2);
         vulkanChecks(false, true, 1, true);
         vulkanChecks(false, false, 0, true, true);
+        shadowChecks();
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
