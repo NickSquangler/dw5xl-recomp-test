@@ -80,7 +80,7 @@ int main(int argc, char **argv)
     if (argc < 5)
     {
         std::fprintf(stderr, "usage: %s <rec> <cpu|vulkan> <outdir> <tick>[,<tick>...] [--fb fbp,fbw,w,h] "
-                             "[--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
+                             "[--native] [--filter 0|2|4|8|16] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
         return 2;
     }
     try
@@ -132,6 +132,8 @@ int main(int argc, char **argv)
                 haveZ = std::sscanf(argv[++i], "%u,%u", &zbp, &zpsm) == 2;
             else if (arg == "--native")
                 native = true;
+            else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
+                ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
             else
                 throw std::runtime_error("unknown option " + arg);
         }

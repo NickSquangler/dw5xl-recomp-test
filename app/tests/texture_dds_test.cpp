@@ -1,8 +1,9 @@
-// DW5XL: DDS replacement files (gs_texture_dds.h): which formats are read, the first level kept as it is (compressed)
+// DW5XL: DDS replacement files (gs_texture_dds.h): which formats are read, the levels kept as they are (compressed)
 // or as RGBA8 (uncompressed, from any 8-bit channel order), and the files refused, each with a reason.
 // Optional: dw5xl_texture_dds_test <file.dds>... prints what each given file is read as (for checking real packs).
 #include "gs_texture_dds.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -78,7 +79,13 @@ void compressed(const char *what, Spec s, DdsFormat format, size_t blockBytes)
     if (!ok) return;
     check(img.format == format, std::string(what) + ": format " + ddsFormatName(img.format));
     check(img.width == s.width && img.height == s.height, std::string(what) + ": size");
-    check(img.data.size() == level0, std::string(what) + ": only level 0 kept (" + std::to_string(img.data.size()) + " bytes)");
+    // Issue 101 M2 (texture filtering): the complete mip levels the file has are kept, level 0 first.
+    uint32_t full = 1;
+    while ((s.width >> full) || (s.height >> full)) ++full;
+    uint32_t want = s.mips > 1 ? std::min(s.mips, full) : 1u;
+    while (want > 1u && ddsChainBytes(format, s.width, s.height, want) > payload.size()) --want;
+    check(img.levels == want, std::string(what) + ": " + std::to_string(img.levels) + " levels kept, " + std::to_string(want) + " complete in the file");
+    check(img.data.size() == ddsChainBytes(format, s.width, s.height, want), std::string(what) + ": the kept levels' bytes (" + std::to_string(img.data.size()) + ")");
     check(std::equal(img.data.begin(), img.data.end(), payload.begin()), std::string(what) + ": blocks unchanged");
 }
 

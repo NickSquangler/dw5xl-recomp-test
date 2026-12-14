@@ -572,6 +572,9 @@ int main()
 #else
     setenv("PS2X_NATIVE_SCENE", "2", 1);
 #endif
+    // Issue 101 M2: these cases compare the native renderer with the PS2 path, so texture filtering is OFF (as the
+    // PS2); filtering changes perspective-textured pixels on purpose and is checked by replaying a recorded frame.
+    ps2x::native::Scene::setTextureFilter(0);
     frontendChecks();
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";

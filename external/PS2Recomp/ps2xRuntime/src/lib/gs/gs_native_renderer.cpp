@@ -185,7 +185,10 @@ struct NativeRenderer::State
     float fix;
     uint32_t fogColor;
     float texelScale[2];
-    uint32_t tex0, tex1, texa, regionU, regionV, pad;
+    uint32_t tex0, tex1, texa, regionU, regionV;
+    uint32_t mip;         // M2 (texture filtering): MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12)
+    uint32_t mipBase[6];  // M2: the game's levels 1-6: TBP (14), TBW (6)
+    uint32_t pad[2];
     float light[4];       // phase 2: per-pixel lighting
     float lightColor[4];
     float ambient[4];
@@ -199,6 +202,7 @@ struct NativeRenderer::Draw
     std::vector<Vertex> vertices;
     Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM)
     bool linear = false;
+    uint8_t anisotropy = 0;       // M2: an HD replacement sampled with its mip levels and up to this many taps (0: level 0)
     BlendSetup blend;
     bool alphaPass = false;       // blended into a 32-bit frame buffer: alpha written by a second pass
     bool depthTest = false, depthWrite = false;
@@ -209,7 +213,7 @@ struct NativeRenderer::Draw
 
     bool sameRun(const Draw &o) const
     {
-        return texture.get() == o.texture.get() && linear == o.linear && blend.blend == o.blend.blend &&
+        return texture.get() == o.texture.get() && linear == o.linear && anisotropy == o.anisotropy && blend.blend == o.blend.blend &&
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
@@ -224,6 +228,27 @@ struct NativeRenderer::Impl
     ImageHandle shadowMap;
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
+    SamplerHandle filtered[5];         // M2: trilinear HD-texture samplers with 1, 2, 4, 8, 16 anisotropic taps
+
+    const Sampler &filteredSampler(uint32_t taps)
+    {
+        uint32_t i = 0;
+        while (i < 4u && (2u << i) <= taps) ++i;
+        if (!filtered[i])
+        {
+            SamplerCreateInfo info{};
+            info.mag_filter = VK_FILTER_LINEAR;
+            info.min_filter = VK_FILTER_LINEAR;
+            info.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            info.address_mode_u = info.address_mode_v = info.address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            info.max_lod = VK_LOD_CLAMP_NONE;
+            const float limit = device.get_gpu_properties().limits.maxSamplerAnisotropy;
+            info.anisotropy_enable = i > 0u && device.get_device_features().enabled_features.samplerAnisotropy;
+            info.max_anisotropy = std::min(float(1u << i), std::max(1.0f, limit));
+            filtered[i] = device.create_sampler(info);
+        }
+        return *filtered[i];
+    }
     uint32_t imageWidth = 0, imageHeight = 0;
 
     explicit Impl(Device &d) : device(d)
@@ -480,7 +505,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                a.zbuf.zmask == b.zbuf.zmask && a.scissor.x0 == b.scissor.x0 && a.scissor.x1 == b.scissor.x1 &&
                a.scissor.y0 == b.scissor.y0 && a.scissor.y1 == b.scissor.y1 && a.xyoffset.ofx == b.xyoffset.ofx &&
                a.xyoffset.ofy == b.xyoffset.ofy && tex0Bits(a.tex0) == tex0Bits(b.tex0) && a.tex1 == b.tex1 &&
-               a.clamp == b.clamp && a.alpha == b.alpha && a.test == b.test && a.fba == b.fba;
+               a.clamp == b.clamp && a.alpha == b.alpha && a.test == b.test && a.fba == b.fba &&
+               a.miptbp1 == b.miptbp1 && a.miptbp2 == b.miptbp2;
     };
     for (size_t i = 0; i < count; ++i)   // one state for the whole batch
     {
@@ -573,9 +599,49 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         st.texa = uint32_t(s.texa.ta0) | (uint32_t(s.texa.ta1) << 8);
         st.regionU = minu | (maxu << 10);
         st.regionV = minv | (maxv << 10);
+        // M2: texture filtering for 3D surfaces (perspective STQ, not 2D sprites at their texels): bilinear, the
+        // texture's mip levels blended (trilinear) and anisotropic taps along the footprint's long axis
+        const uint32_t filterTaps = s.prim.fst ? 0u : uint32_t(native::Scene::textureFilter());
+        const uint32_t mxl = uint32_t(c.tex1 >> 2) & 7u;
+        if (filterTaps)
+        {
+            uint32_t tapsLog2 = 0;
+            while ((2u << tapsLog2) <= filterTaps) ++tapsLog2;
+            const bool fixedLevel = (c.tex1 & 1u) != 0u;
+            const uint32_t k = uint32_t(c.tex1 >> 32) & 0xFFFu;
+            st.mip = std::min(mxl, 6u) | (uint32_t(fixedLevel) << 3) | (tapsLog2 << 4) | (k << 7);
+            flags |= (1u << 24) | (1u << 21);   // filtering on, always bilinear
+            // the game's levels: MIPTBP1/2, or (MTBA) packed after level 0 with half the buffer width each
+            uint32_t base = c.tex0.tbp0, bw = c.tex0.tbw;
+            const uint32_t bits = psm == 0x13 ? 8u : psm == 0x14 ? 4u : (psm == 0x02 || psm == 0x0A) ? 16u :
+                                  (psm == 0x1B || psm == 0x24 || psm == 0x2C) ? 32u : 32u;
+            const bool autoBase = ((c.tex1 >> 9) & 1u) != 0u && c.miptbp1 == 0u;
+            for (uint32_t l = 1; l <= std::min(mxl, 6u); ++l)
+            {
+                uint32_t lb, lw;
+                if (autoBase)
+                {
+                    const uint32_t pw = std::max(1u, tw >> (l - 1u)), ph = std::max(1u, th >> (l - 1u));
+                    base += std::max(1u, pw * ph * bits / 8u / 256u);
+                    bw = std::max(1u, bw / 2u);
+                    lb = base; lw = bw;
+                }
+                else
+                {
+                    const uint64_t reg = l <= 3u ? c.miptbp1 : c.miptbp2;
+                    const uint32_t shift = ((l - 1u) % 3u) * 20u;
+                    lb = uint32_t(reg >> shift) & 0x3FFFu;
+                    lw = uint32_t(reg >> (shift + 14u)) & 0x3Fu;
+                }
+                st.mipBase[l - 1u] = lb | (lw << 14);
+            }
+        }
         d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa));
         if (d.texture)
+        {
             flags |= 1u << 20;
+            d.anisotropy = uint8_t(filterTaps);
+        }
         else
         {
             // the pages its texels and palette live in: an upload into them, or drawing into them, needs the queue
@@ -594,7 +660,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
                 }
             const double pad = d.linear ? 0.5 : 0.0;
-            inside = inside && u0 - pad >= 0.0 && v0 - pad >= 0.0 && u1 + pad <= double(tw) && v1 + pad <= double(th);
+            inside = inside && !filterTaps &&   // M2: anisotropic taps reach past the vertices' texels
+                      u0 - pad >= 0.0 && v0 - pad >= 0.0 && u1 + pad <= double(tw) && v1 + pad <= double(th);
             if (inside)
             {
                 const uint32_t x0 = uint32_t(std::floor(u0 - pad)), y0 = uint32_t(std::floor(v0 - pad));
@@ -606,6 +673,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, std::max(tw, wms >= 2u ? maxu + 1u : 0u),
                           std::max(th, wmt >= 2u ? maxv + 1u : 0u));
             if (pal) markPages(texPages, c.tex0.cbp, 1, c.tex0.cpsm, 0, 0, 16, 16);
+            for (uint32_t l = 1; l <= (st.mip & 7u); ++l)   // M2: the game's smaller levels are read too
+                markPages(texPages, st.mipBase[l - 1u] & 0x3FFFu, std::max(1u, st.mipBase[l - 1u] >> 14), psm, 0, 0,
+                          std::max(1u, tw >> l), std::max(1u, th >> l));
         }
     }
     if (s.prim.fge) flags |= 1u << 4;
@@ -789,7 +859,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
-    static_assert(sizeof(State) == 112, "State must match native_draw.frag DrawState");
+    static_assert(sizeof(State) == 144, "State must match native_draw.frag DrawState");
     if (m_draws.empty()) return;
     ++m_stats.groups;
     ++native::counters().groups;
@@ -978,8 +1048,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
             std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
             bindShadow();
-            cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
-                            d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+            if (d.texture && d.anisotropy)
+                cmd.set_texture(0, 0, d.texture->get_view(), impl.filteredSampler(d.anisotropy));
+            else
+                cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
+                                d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);
             ++m_stats.runs;

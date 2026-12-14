@@ -41,7 +41,7 @@ struct DrawState
 	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11-12 WMS, 13-14 blend
 	                    // factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows, 18 world lighting (the vertex
 	                    // colour is the program's input colour), 19 world drawn after the ground pass: shadowed as the
-	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT
+	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT, 24 texture filtering (M2)
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -51,7 +51,9 @@ struct DrawState
 	uint texa;          // TA0 (8), TA1 (8)
 	uint region_u;      // MINU (10), MAXU (10)
 	uint region_v;      // MINV (10), MAXV (10)
-	uint pad;
+	uint mip;           // M2: MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12, signed 7.4)
+	uint mip_base[6];   // M2: the game's levels 1-6: TBP (14), TBW (6)
+	uint pad2[2];
 	vec4 light;         // per-pixel lighting: the view-space light direction
 	vec4 light_color;
 	vec4 ambient;
@@ -102,10 +104,10 @@ uint clut_color(uint index, bool wide, uint cbp, uint cpsm, uint ta0, uint ta1, 
 	return expand16(vram_half(swizzle_PS2(x, y, cbp, 1u, cpsm, mask)), ta0, ta1, aem);
 }
 
-// One texel (integer texel coordinates, already wrapped), RGBA 0..255.
-vec4 texel(ivec2 p)
+// One texel of the level at tbp/tbw (integer texel coordinates, already wrapped), RGBA 0..255.
+vec4 texel(ivec2 p, uint tbp, uint tbw)
 {
-	uint tbp = ST.tex0 & 0x3fffu, tbw = (ST.tex0 >> 14u) & 63u, psm = (ST.tex0 >> 20u) & 63u;
+	uint psm = (ST.tex0 >> 20u) & 63u;
 	uint cbp = (ST.tex1 >> 4u) & 0x3fffu, cpsm = (ST.tex1 >> 18u) & 15u;
 	bool aem = ((ST.tex1 >> 22u) & 1u) != 0u;
 	uint ta0 = ST.texa & 255u, ta1 = (ST.texa >> 8u) & 255u;
@@ -135,35 +137,80 @@ vec4 texel(ivec2 p)
 	return vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, c >> 24u);
 }
 
-// GS wrap modes on an integer texel coordinate: 0 repeat, 1 clamp, 2 region clamp, 3 region repeat.
-int wrap(int v, uint mode, int size, uint region)
+// GS wrap modes on an integer texel coordinate: 0 repeat, 1 clamp, 2 region clamp, 3 region repeat (level: the
+// region of a smaller mip level, halved per level).
+int wrap(int v, uint mode, int size, uint region, uint level)
 {
-	int lo = int(region & 1023u), hi = int((region >> 10u) & 1023u);
+	int lo = int(region & 1023u) >> level, hi = int((region >> 10u) & 1023u) >> level;
 	if (mode == 0u) return v & (size - 1);
 	if (mode == 1u) return clamp(v, 0, size - 1);
 	if (mode == 2u) return clamp(v, lo, hi);
 	return (v & lo) | hi;
 }
 
-vec4 sample_vram(vec2 t)   // t in texels
+// One sample of mip level `level` (0: TEX0's texture); t in that level's texels.
+vec4 sample_level(vec2 t, uint level)
 {
-	ivec2 size = ivec2(1) << ivec2(int((ST.tex0 >> 26u) & 15u), int(ST.tex1 & 15u));
+	uint tbp = ST.tex0 & 0x3fffu, tbw = (ST.tex0 >> 14u) & 63u;
+	if (level > 0u)
+	{
+		tbp = ST.mip_base[level - 1u] & 0x3fffu;
+		tbw = max((ST.mip_base[level - 1u] >> 14u) & 63u, 1u);
+	}
+	ivec2 size = max(ivec2(1) << ivec2(int((ST.tex0 >> 26u) & 15u), int(ST.tex1 & 15u)) >> int(level), ivec2(1));
 	uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
 	if (!flag(21))
 	{
 		ivec2 p = ivec2(floor(t));
-		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u), wrap(p.y, wmt, size.y, ST.region_v)));
+		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u, level), wrap(p.y, wmt, size.y, ST.region_v, level)), tbp, tbw);
 	}
 	vec2 f = t - 0.5;
 	ivec2 p = ivec2(floor(f));
 	vec2 w = f - vec2(p);
-	int x0 = wrap(p.x, wms, size.x, ST.region_u), x1 = wrap(p.x + 1, wms, size.x, ST.region_u);
-	int y0 = wrap(p.y, wmt, size.y, ST.region_v), y1 = wrap(p.y + 1, wmt, size.y, ST.region_v);
-	return mix(mix(texel(ivec2(x0, y0)), texel(ivec2(x1, y0)), w.x), mix(texel(ivec2(x0, y1)), texel(ivec2(x1, y1)), w.x), w.y);
+	int x0 = wrap(p.x, wms, size.x, ST.region_u, level), x1 = wrap(p.x + 1, wms, size.x, ST.region_u, level);
+	int y0 = wrap(p.y, wmt, size.y, ST.region_v, level), y1 = wrap(p.y + 1, wmt, size.y, ST.region_v, level);
+	return mix(mix(texel(ivec2(x0, y0), tbp, tbw), texel(ivec2(x1, y0), tbp, tbw), w.x),
+	           mix(texel(ivec2(x0, y1), tbp, tbw), texel(ivec2(x1, y1), tbp, tbw), w.x), w.y);
+}
+
+vec4 sample_vram(vec2 t) { return sample_level(t, 0u); }   // t in texels
+
+// M2 (texture filtering): t in level-0 texels, dx/dy its screen-space change per pixel. Up to N bilinear taps along
+// the footprint's long axis, at the level where the short side is one texel (as GPUs pick it, not the PS2's 1/Q
+// formula), blended between two of the game's levels (trilinear). LCM (fixed level): the game's K picks the level.
+vec4 sample_filtered(vec2 t, vec2 dx, vec2 dy)
+{
+	float lx = length(dx), ly = length(dy);
+	float major = max(lx, ly), minor = max(min(lx, ly), 1e-6);
+	float maxTaps = float(1u << ((ST.mip >> 4u) & 7u));
+	float taps = clamp(ceil(major / minor), 1.0, maxTaps);
+	uint mxl = ST.mip & 7u;
+	float lod = log2(max(major / taps, 1e-6));
+	if ((ST.mip & 8u) != 0u)
+		lod = float(int(ST.mip << 13u) >> 20) / 16.0;   // K, signed 7.4
+	lod = clamp(lod, 0.0, float(mxl));
+	uint l0 = uint(floor(lod)), l1 = min(l0 + 1u, mxl);
+	float blend = lod - float(l0);
+	vec2 axis = lx >= ly ? dx : dy;
+	vec4 a = vec4(0.0), b = vec4(0.0);
+	int n = int(taps);
+	for (int i = 0; i < n; i++)
+	{
+		vec2 p = t + axis * ((float(i) + 0.5) / taps - 0.5);
+		a += sample_level(p / float(1u << l0), l0);
+		if (blend > 0.0 && l1 != l0)
+			b += sample_level(p / float(1u << l1), l1);
+	}
+	a /= taps;
+	return (blend > 0.0 && l1 != l0) ? mix(a, b / taps, blend) : a;
 }
 
 void main()
 {
+	// M2: the texture coordinate's change per pixel, taken here in uniform control flow (in texels of level 0)
+	vec2 texSize = 1.0 / (ST.texel_scale * 16.0);
+	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
+	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
 	vec4 cv = vColor * 255.0;
 	if (flag(16))
 	{
@@ -187,7 +234,15 @@ void main()
 		vec2 size = 1.0 / (ST.texel_scale * 16.0);
 		vec2 t = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * size;
 		vec4 ct;
-		if (flag(20))
+		if (flag(24))
+		{
+			// M2: filtered (mip levels, anisotropic), from the unsnapped coordinates and their screen-space change
+			if (flag(20))
+				ct = roundEven(textureGrad(uTexture, t / size, tdx / size, tdy / size) * 255.0);
+			else
+				ct = roundEven(sample_filtered(t, tdx, tdy));
+		}
+		else if (flag(20))
 		{
 			// an HD replacement, sampled where the PS2 texture would be (clamped to the texel centres)
 			if (((ST.flags >> 11u) & 3u) == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);

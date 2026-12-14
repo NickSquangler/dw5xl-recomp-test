@@ -114,6 +114,11 @@ namespace ps2x::native
         // Phase 2: one bounce of light between what is on screen (screen-space global illumination; default on)
         static bool globalIllumination();
         static void setGlobalIllumination(bool on);
+        // Issue 101 M2: texture filtering of the native renderer: 0 as the PS2 (the game's filter, level 0 of HD
+        // textures), else the game's and the HD textures' mip levels, trilinear, up to this many anisotropic taps
+        // (2, 4, 8, 16; default 8)
+        static int textureFilter();
+        static void setTextureFilter(int maxAnisotropy);
         // Phase 3: the terrain and the buildings go through the native renderer too (default on; with NEW RENDERER)
         static bool nativeTerrain();
         static void setNativeTerrain(bool on);

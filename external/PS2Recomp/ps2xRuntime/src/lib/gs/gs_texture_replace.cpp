@@ -11,6 +11,7 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "device.hpp"
 #include "gs_texture_dds.h"
+#include "gs_texture_mips.h"
 #include "gs_texture_png.h"
 
 #define XXH_INLINE_ALL
@@ -628,6 +629,7 @@ GSTextureReplacer::Parsed GSTextureReplacer::parse(const std::filesystem::path &
         p.dds = true;
         p.ok = ps2x::gs::loadDds(file.string(), p.image, error);
         if (!p.ok) std::fprintf(stderr, "[gs:textures] cannot use %s: %s\n", file.string().c_str(), error.c_str());
+        else completeMips(p.image);   // issue 101 M2: levels the file lacks (BC7 keeps what it has)
         return p;
     }
     int w = 0, h = 0;
@@ -640,6 +642,7 @@ GSTextureReplacer::Parsed GSTextureReplacer::parse(const std::filesystem::path &
     p.image.width = uint32_t(w);
     p.image.height = uint32_t(h);
     p.ok = true;
+    completeMips(p.image);   // issue 101 M2: the smaller levels for filtering (PNG files have only level 0)
     return p;
 }
 
@@ -664,9 +667,15 @@ Vulkan::ImageHandle GSTextureReplacer::upload(Vulkan::Device &device, const Text
     }
     auto info = Vulkan::ImageCreateInfo::immutable_2d_image(p.image.width, p.image.height, format);
     info.misc |= kReplacementImageMisc;
-    Vulkan::ImageInitialData initial = {};
-    initial.data = p.image.data.data();
-    return device.create_image(info, &initial);
+    info.levels = std::max(1u, p.image.levels);   // issue 101 M2: every level (the file's and the ones made)
+    std::vector<Vulkan::ImageInitialData> initial(info.levels);
+    size_t at = 0;
+    for (uint32_t l = 0; l < info.levels; ++l)
+    {
+        initial[l].data = p.image.data.data() + at;
+        at += ddsLevelBytes(p.image.format, ddsMipSide(p.image.width, l), ddsMipSide(p.image.height, l));
+    }
+    return device.create_image(info, initial.data());
 }
 
 GSTextureReplacer::~GSTextureReplacer()

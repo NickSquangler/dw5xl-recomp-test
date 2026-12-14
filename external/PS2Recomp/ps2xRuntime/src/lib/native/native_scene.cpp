@@ -306,6 +306,12 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_gi{true}; }
     bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
     void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_filter{8}; }
+    int Scene::textureFilter() { return g_filter.load(std::memory_order_relaxed); }
+    void Scene::setTextureFilter(int n)
+    {
+        g_filter.store(n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0, std::memory_order_relaxed);
+    }
     namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}, g_props{true}; }
     bool Scene::nativeProps() { return g_props.load(std::memory_order_relaxed); }
     void Scene::setNativeProps(bool on) { g_props.store(on, std::memory_order_relaxed); }

@@ -3,6 +3,7 @@
 // (DDS_HEADER, DDS_PIXELFORMAT, DDS_HEADER_DXT10).
 #include "gs_texture_dds.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -17,6 +18,7 @@ constexpr uint32_t fourCC(char a, char b, char c, char d)
 uint32_t le32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 
 constexpr size_t kHeader = 4 + 124, kDx10 = 20;
+constexpr uint32_t kMipMapCount = 0x20000;
 constexpr uint32_t kPfAlphaPixels = 0x1, kPfFourCC = 0x4, kPfRgb = 0x40;
 constexpr uint32_t kCaps2Cubemap = 0x200, kCaps2Volume = 0x200000;
 constexpr uint32_t kDx10Texture2D = 3, kDx10MiscCube = 0x4;
@@ -44,6 +46,13 @@ size_t ddsLevelBytes(DdsFormat format, uint32_t width, uint32_t height)
     if (format == DdsFormat::RGBA8) return size_t(width) * height * 4u;
     const size_t blocks = size_t((width + 3u) / 4u) * size_t((height + 3u) / 4u);
     return blocks * (format == DdsFormat::BC1 ? 8u : 16u);
+}
+
+size_t ddsChainBytes(DdsFormat format, uint32_t width, uint32_t height, uint32_t levels)
+{
+    size_t bytes = 0;
+    for (uint32_t l = 0; l < levels; ++l) bytes += ddsLevelBytes(format, ddsMipSide(width, l), ddsMipSide(height, l));
+    return bytes;
 }
 
 const char *ddsFormatName(DdsFormat format)
@@ -148,9 +157,20 @@ bool parseDds(const uint8_t *bytes, size_t size, DdsImage &out, std::string &err
         error = "file shorter than its first level (" + std::to_string(level) + " bytes)";
         return false;
     }
-    out.data.assign(bytes + offset, bytes + offset + level);
+    // The mip levels the file has (DDSD_MIPMAPCOUNT), as many as are complete; a chain ends at 1x1.
+    uint32_t levels = 1;
+    if (le32(bytes + 8) & kMipMapCount) {
+        const uint32_t count = le32(bytes + 28);
+        uint32_t full = 1;
+        while ((width >> full) || (height >> full)) ++full;
+        levels = std::max(1u, std::min(count, full));
+        while (levels > 1u && size - offset < ddsChainBytes(out.format, width, height, levels)) --levels;
+    }
+    out.levels = levels;
+    const size_t all = ddsChainBytes(out.format, width, height, levels);
+    out.data.assign(bytes + offset, bytes + offset + all);
     if (convert) {
-        for (size_t i = 0; i < level; i += 4) {
+        for (size_t i = 0; i < all; i += 4) {
             const uint32_t t = le32(&out.data[i]);
             for (int c = 0; c < 4; ++c)
                 out.data[i + size_t(c)] = shift[c] < 0 ? uint8_t(255) : uint8_t((t >> shift[c]) & 0xFFu);
