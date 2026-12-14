@@ -531,6 +531,81 @@ void benchCaptured(const std::string &prefix, int count, int iterations, bool li
         std::cout << "captured interp: " << ns[0] / cycles[0] << " ns/cycle over " << cycles[0] << " cycles\n";
 }
 
+// Issue 100: the captured runs through the exact and the fast native code: registers, ACC, Q, I, clip flags, VU
+// memory and every XGKICK packet must be identical (the fast code drops MAC/status flags nothing in the program
+// reads; differences there are counted, not failed). Then each mode is timed.
+void benchFast(const std::string &prefix, int count, int iterations)
+{
+    double ns[2] = {0, 0};
+    uint64_t cycles[2] = {0, 0};
+    int flagDiffs = 0, cycleDiffs = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        const std::string stem = prefix + "." + std::to_string(capture);
+        const auto code = loadFile(stem + ".code"), image = loadFile(stem + ".data"), stateBytes = loadFile(stem + ".state");
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        std::vector<uint8_t> endData[2], gif[2];
+        VU1State endState[2]{};
+        for (int fast : {0, 1})
+        {
+            PS2Runtime rt;
+            require(rt.memory().initialize(), "bench memory init");
+            std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+            uint8_t *data = rt.memory().getVU1Data();
+            auto &vu = rt.vu1();
+            vl::setEnabledOverride(1);
+            vl::setFastOverride(fast);
+            uint64_t last = 0;
+            for (int n = -1; n < iterations; ++n)
+            {
+                std::memcpy(data, image.data(), 16384);
+                vu.state() = initial;
+                if (n < 0)
+                    vl::LiftAccess::captureGifForTest(vu, &gif[fast]);
+                const auto t0 = std::chrono::steady_clock::now();
+                vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), initial.pc, initial.top,
+                           initial.itop, 100000);
+                if (n < 0)
+                {
+                    vl::LiftAccess::captureGifForTest(vu, nullptr);
+                    endState[fast] = vu.state();
+                    endData[fast].assign(data, data + 16384);
+                }
+                else
+                {
+                    ns[fast] += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+                    cycles[fast] += vu.state().cycles - last;
+                }
+                last = vu.state().cycles;
+            }
+            vl::setFastOverride(-1);
+            vl::setEnabledOverride(-1);
+        }
+        const VU1State &e = endState[0], &f = endState[1];
+        const bool same = std::memcmp(e.vf, f.vf, sizeof(e.vf)) == 0 && std::memcmp(e.vi, f.vi, sizeof(e.vi)) == 0 &&
+                          std::memcmp(e.acc, f.acc, sizeof(e.acc)) == 0 && e.q == f.q && e.i == f.i &&
+                          e.clip == f.clip && e.pc == f.pc && endData[0] == endData[1] && gif[0] == gif[1];
+        if (!same)
+        {
+            std::cout << "capture " << capture << ": fast and exact differ (gif " << gif[0].size() << "/"
+                      << gif[1].size() << " bytes, data " << (endData[0] == endData[1] ? "same" : "differs") << ")\n";
+            for (int r = 0; r < 32; ++r)
+                if (std::memcmp(e.vf[r], f.vf[r], 16) != 0)
+                    std::cout << "  vf" << r << ": " << e.vf[r][0] << "," << e.vf[r][1] << "," << e.vf[r][2] << ","
+                              << e.vf[r][3] << " vs " << f.vf[r][0] << "," << f.vf[r][1] << "," << f.vf[r][2] << ","
+                              << f.vf[r][3] << "\n";
+            require(false, "fast mode changed a captured run");
+        }
+        flagDiffs += (e.mac != f.mac || e.status != f.status) ? 1 : 0;
+        cycleDiffs += e.cycles != f.cycles ? 1 : 0;
+    }
+    std::cout << "exact: " << ns[0] / cycles[0] << " ns/cycle, fast: " << ns[1] / cycles[1] << " ns/cycle over "
+              << cycles[1] << " cycles; " << count << " runs identical (MAC/status differ in " << flagDiffs
+              << ", cycle counts in " << cycleDiffs << ")\n";
+}
+
 // Issue 018: replays one saved run (PS2X_VU1_VERIFY_DUMP or PS2X_VU1_RUN_CAPTURE files) through the native code
 // and the interpreter and compares registers, flags, VU memory and the cycle count. Returns false on a difference.
 bool replayCaptured(const std::string &stem)
@@ -581,6 +656,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "benchcap")
         {
             benchCaptured(argv[2], std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 2000, argc >= 6);
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "benchfast")
+        {
+            benchFast(argv[2], std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 300);
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "benchimage")

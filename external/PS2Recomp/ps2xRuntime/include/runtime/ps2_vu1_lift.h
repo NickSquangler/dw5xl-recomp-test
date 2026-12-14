@@ -571,6 +571,8 @@ namespace vl
             q.extra[i] = extraSticky;
         }
 
+        // Tests: the XGKICK packets a run sends are appended to `out` (size, then bytes); null stops it.
+        static void captureGifForTest(VU1Interpreter &v, std::vector<uint8_t> *out) { v.m_gifCapture = out; }
         static void xgkickAt(Run &c, uint64_t cyc, uint32_t qwordAddress)
         {
             if (resetRequested())
@@ -628,6 +630,11 @@ namespace vl
     // DMA pause alone never cancels a program that VIF already accepted.
     bool resetRequested() noexcept;
     void checkReset(Run &c);
+
+    // Issue 100 (fork goal): fast-mode programs (plain math, no PS2 cycle timing) unless PS2X_VU_EXACT=1.
+    // Tests: setFastOverride(-1 follow the environment, 0 exact, 1 fast).
+    bool fastVu() noexcept;
+    void setFastOverride(int value);
 
     // PATH1 ------------------------------------------------------------------
     void kickCatchUpSlow(Run &c, uint64_t cycle);

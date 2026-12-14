@@ -54,6 +54,13 @@ std::string S(long long v) { return std::to_string(v); }
 // microprograms the EE starts with VCALLMS). VU0 has no PATH1/XGKICK, no EFU, no XTOP/XITOP and no WAITP/MFP.
 bool g_vu0 = false;
 
+// Issue 100 (fork goal: better than a PS2), stage A: fast math. In the fast version of a program, every FMAC whose
+// flags nothing can observe (no flag reader in the program, or a dead push: findDeadPushes) is plain SSE math on
+// unnormalised operands; the run sets flush-to-zero and denormals-are-zero (rounding is already toward zero), so
+// results match the exact FMAC except for Inf/NaN operands (the PS2 has none; the exact path clamps them). Timing,
+// Q, clip flags, XGKICK and every observable flag stay exact. Set per pair while it is translated.
+bool g_fastPair = false;
+
 uint32_t pcMask() { return g_vu0 ? 0x0fffu : 0x3fffu; }
 
 std::string memLq(const std::string &addr)
@@ -241,6 +248,8 @@ const std::map<uint32_t, uint32_t> *g_normKnown = nullptr;
 
 std::string nv(uint32_t r, uint32_t lanes)
 {
+    if (g_fastPair)
+        return F("vf[%u]", r);
     if (g_normKnown && r != 0)
     {
         const auto it = g_normKnown->find(r);
@@ -248,6 +257,18 @@ std::string nv(uint32_t r, uint32_t lanes)
             return F("vf[%u]", r);
     }
     return F("norm(vf[%u])", r);
+}
+
+void replaceAll(std::string &text, const std::string &from, const std::string &to);
+
+// The fast form of a translated upper op (stage A): plain FMAC math without flags.
+std::string fastUpper(std::string code)
+{
+    if (!g_fastPair)
+        return code;
+    replaceAll(code, "fmac<", "vl::ffmac<");
+    replaceAll(code, ", acc, fl)", ", acc)");
+    return code;
 }
 
 // ---- translate_upper ----
@@ -1062,6 +1083,24 @@ struct Segment
 {
     const std::vector<uint8_t> &code;
     bool queueFmacFlags = true;
+    bool fast = false;              // issue 100: this is the fast version
+    bool readsStatus = false;       // FSEQ/FSAND/FSOR: the sticky bits of every FMAC can be seen
+    uint32_t fastPairs = 0;         // FMACs translated as plain math
+
+    // Issue 100: plain math for this pair's FMAC when its flags cannot be observed.
+    bool fastMath(uint32_t pc) const
+    {
+        if (!fast)
+            return false;
+        if (!queueFmacFlags)
+            return true;
+        return !readsStatus && deadPushes.count(pc) != 0;
+    }
+    struct FastPairScope
+    {
+        FastPairScope(Segment &s, uint32_t pc) { g_fastPair = s.fastMath(pc); }
+        ~FastPairScope() { g_fastPair = false; }
+    };
     std::set<uint32_t> deadPushes;
     std::vector<std::pair<uint32_t, PairTiming>> timings;
     std::map<uint32_t, std::map<uint32_t, uint32_t>> normStates; // V1
@@ -1109,17 +1148,22 @@ struct Segment
             }
         }
         std::string upCode;
+        bool plain = false;
         {
             const NormScope scope(*this, pc);
-            upCode = translateUpper(u);
+            const FastPairScope fastScope(*this, pc);
+            upCode = fastUpper(translateUpper(u));
+            plain = g_fastPair && contains(upCode, "ffmac<");
         }
+        if (plain)
+            ++fastPairs;
         std::string loCode = translateLower(l, lo, iBit, pc);
         if (shadow)
             replaceAll(loCode, F("vf[%u]", shadow), "shadow_vf");
         if (!upCode.empty())
         {
             out.push_back("    " + upCode);
-            if (contains(upCode, "fmac<"))
+            if (!plain && contains(upCode, "fmac<"))
                 out.push_back(fmacFlagCode(pc));
         }
         if (!loCode.empty())
@@ -1465,13 +1509,14 @@ std::vector<uint32_t> findReachable(const std::vector<uint8_t> &code, uint32_t e
 }
 
 // ---- translate_segment ----
-std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc, const std::string &fnName,
-                             bool staticTiming)
+std::string translateSegmentImpl(const std::vector<uint8_t> &code, uint32_t entryPc, const std::string &fnName,
+                                 bool staticTiming, bool fast, uint32_t *fastPairs)
 {
     const Reachable reach = findReachableWithCalls(code, entryPc);
     const std::vector<uint32_t> &reachable = reach.pcs;
     Segment seg{code};
     seg.queueFmacFlags = false;
+    seg.fast = fast;
     for (uint32_t rpc : reachable)
     {
         const auto [rlo, rup] = unpackPair(code, rpc);
@@ -1480,6 +1525,8 @@ std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc,
         const Lower rl = decodeLower(rlo, rpc);
         if (rl.type == LType::NORM && kMacStatusReaders.count(rl.op))
             seg.queueFmacFlags = true;
+        if (rl.type == LType::NORM && (rl.op == 0x14 || rl.op == 0x16 || rl.op == 0x17))
+            seg.readsStatus = true;
     }
 
     std::map<uint32_t, std::pair<uint32_t, std::string>> branchInfo;
@@ -1547,10 +1594,12 @@ std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc,
 
     const bool queue = seg.queueFmacFlags;
     std::vector<std::string> out;
-    out.push_back("void " + fnName + "(vl::Run &c)");
+    out.push_back((fast ? "static void " : "void ") + fnName + "(vl::Run &c)");
     out.push_back("{");
     out.push_back("    using namespace vl;");
     out.push_back("@@TIMING_TABLE@@");
+    if (fast)
+        out.push_back("    const vl::FastFloatScope floatScope; // flush-to-zero, denormals-are-zero (issue 100)");
     out.push_back("    vl::checkReset(c);");
     out.push_back("    alignas(16) V vf[32];");
     out.push_back("    for (int i = 0; i < 32; ++i) vf[i] = _mm_loadu_ps(c.st.vf[i]);");
@@ -1637,14 +1686,19 @@ std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc,
                 out.push_back(F("    // %04x: branch to %04x", pc, tgt));
                 append(seg.timingBegin(pc));
                 std::string upCode;
+                bool plain = false;
                 {
                     const Segment::NormScope scope(seg, pc);
-                    upCode = translateUpper(u);
+                    const Segment::FastPairScope fastScope(seg, pc);
+                    upCode = fastUpper(translateUpper(u));
+                    plain = g_fastPair && contains(upCode, "ffmac<");
                 }
+                if (plain)
+                    ++seg.fastPairs;
                 if (!upCode.empty())
                 {
                     out.push_back("    " + upCode);
-                    if (contains(upCode, "fmac<"))
+                    if (!plain && contains(upCode, "fmac<"))
                         out.push_back(seg.fmacFlagCode(pc));
                 }
                 out.push_back(F("    taken_%04x = ", pc) + cond + ";");
@@ -1742,7 +1796,29 @@ std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc,
     out.erase(at);
     out.insert(out.begin() + std::ptrdiff_t(index), table.begin(), table.end());
     // Every program uses the inlined FMAC fast path (issue 025 v10 V4b: -19.5 % on the large programs, exact).
+    if (fastPairs)
+        *fastPairs = seg.fastPairs;
     return join(out, "\n");
+}
+
+// Issue 100: every VU1 program gets a fast version (stage A: plain math where flags are unobservable) next to the
+// exact one; vl::fastVu() picks one per run (PS2X_VU_EXACT=1: always exact).
+std::string translateSegment(const std::vector<uint8_t> &code, uint32_t entryPc, const std::string &fnName,
+                             bool staticTiming)
+{
+    std::string exact = translateSegmentImpl(code, entryPc, fnName, staticTiming, false, nullptr);
+    if (g_vu0)
+        return exact;
+    uint32_t plain = 0;
+    const std::string fast = translateSegmentImpl(code, entryPc, fnName + "_fast", staticTiming, true, &plain);
+    if (plain == 0)
+        return exact;
+    const std::string head = "void " + fnName + "(vl::Run &c)";
+    if (exact.compare(0, head.size(), head) != 0)
+        fail("unexpected segment header for " + fnName);
+    exact.replace(0, head.size(), "static void " + fnName + "_exact(vl::Run &c)");
+    return exact + "\n\n" + fast + "\n\n" + head + "\n{\n    if (vl::fastVu()) " + fnName + "_fast(c); else " +
+           fnName + "_exact(c);\n}";
 }
 
 // ---- __main__ (disc mode) ----

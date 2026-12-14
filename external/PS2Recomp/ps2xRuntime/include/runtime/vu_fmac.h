@@ -312,6 +312,34 @@ namespace vl
         return r;
     }
 
+    // Fast mode (issue 100, fork goal): plain SSE math. The run sets flush-to-zero, denormals-are-zero and round
+    // toward zero (vl::FastFloatScope), so underflow gives a signed zero and overflow the signed maximum, as the VU
+    // does; no flags.
+    template <FmacOp Op, int Dest>
+    [[gnu::always_inline]] inline V ffmac(V a, V b, V acc)
+    {
+        if constexpr (Op == Add)
+            return _mm_add_ps(a, b);
+        else if constexpr (Op == Sub)
+            return _mm_sub_ps(a, b);
+        else if constexpr (Op == Mul)
+            return _mm_mul_ps(a, b);
+        else if constexpr (Op == MAdd)
+            return _mm_add_ps(acc, _mm_mul_ps(a, b));
+        else
+            return _mm_sub_ps(acc, _mm_mul_ps(a, b));
+    }
+
+    // Flush-to-zero and denormals-are-zero for a fast-mode run; the caller's MXCSR comes back afterwards.
+    struct FastFloatScope
+    {
+        unsigned saved;
+        FastFloatScope() : saved(_mm_getcsr()) { _mm_setcsr(saved | 0x8040u); }
+        ~FastFloatScope() { _mm_setcsr(saved); }
+        FastFloatScope(const FastFloatScope &) = delete;
+        FastFloatScope &operator=(const FastFloatScope &) = delete;
+    };
+
     // fmac kept out of line. Inlined into the very large segments that keep only
     // their last flags (e.g. actor skinning) the fast path made them ~37 % slower
     // (register pressure); called, it is ~18 % faster there than fmacExact

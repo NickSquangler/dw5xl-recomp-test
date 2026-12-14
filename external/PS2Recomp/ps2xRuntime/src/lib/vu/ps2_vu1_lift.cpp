@@ -33,6 +33,23 @@ namespace vl
     void checkReset(Run &) { if (resetRequested()) throw ResetCanceled{}; }
     namespace
     {
+        std::atomic<int> g_fastOverride{-1};
+        const bool g_fastFromEnv = []
+        {
+            const char *env = std::getenv("PS2X_VU_EXACT");
+            const bool exact = env && env[0] == '1';
+            std::fprintf(stderr, "[vulift] %s\n", exact ? "exact PS2 timing (PS2X_VU_EXACT=1)" : "fast mode");
+            return !exact;
+        }();
+    }
+    bool fastVu() noexcept
+    {
+        const int forced = g_fastOverride.load(std::memory_order_relaxed);
+        return forced < 0 ? g_fastFromEnv : forced != 0;
+    }
+    void setFastOverride(int value) { g_fastOverride.store(value, std::memory_order_relaxed); }
+    namespace
+    {
         std::vector<Registration> &registry()
         {
             static std::vector<Registration> entries;
