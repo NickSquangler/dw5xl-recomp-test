@@ -6,6 +6,8 @@
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/ps2_device_queue.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
 
 #include <atomic>
 #include <cmath>
@@ -48,6 +50,7 @@ PS2Runtime *g_runtime = nullptr;
 PS2Runtime::RecompiledFunction originalCamera, originalViewAngle, originalScene, original2dStart, originalFades, originalPause, originalBattleEnd, originalQueue, allocate, release;
 bool g_scene = false;                            // inside the battle loop: 3D is widened and the picture is wide
 bool g_hud = false;                              // from the game's 2D start to its fades
+int g_lastCamera = -1;   // issue 101 A2: the camera rebuilt last
 int g_sceneAspect = dw5xl::widescreen::Aspect4x3, g_sceneFov = dw5xl::widescreen::kFovDefault;   // the settings of the picture being drawn
 uint32_t g_copies = 0;                           // a game heap block for the squeezed copies; two lists; battle long
 bool g_searchCopies = false;                     // a state was loaded: its heap may hold a block of ours
@@ -104,6 +107,7 @@ bool usesFov(int cam) { return g_scene && g_sceneFov != dw5xl::widescreen::kFovD
 void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     const int cam = int(getRegU32(ctx, 4));
+    g_lastCamera = cam;   // issue 101 A2: the camera a picture is drawn with
     const bool fov = usesFov(cam);
     float angles[2];
     uint8_t *angleData = ram + kCameraAngles + (cam >= 0 && cam < kCameras ? uint32_t(cam) * 0x100u : 0u);
@@ -149,6 +153,26 @@ void afterStateLoad(PS2Runtime *runtime)
     g_searchCopies = true;
 }
 
+// Issue 101 A2: the battle picture just built, for the native renderer: its number and the camera that drew it (the
+// last one rebuilt), its matrices as the game stores them.
+void recordGameFrame(const uint8_t *ram, PS2Runtime *runtime)
+{
+    static uint64_t s_frame = 0;
+    ps2x::native::Scene::GameFrame f;
+    f.id = ++s_frame;
+    const int cam = g_lastCamera >= 0 && g_lastCamera < kCameras ? g_lastCamera : 0;
+    f.camera = cam;
+    const uint32_t offset = uint32_t(cam) * 0x40u;
+    std::memcpy(f.screen, ram + kScreen + offset, sizeof(f.screen));
+    std::memcpy(f.projection, ram + kProjection + offset, sizeof(f.projection));
+    std::memcpy(f.viewport, ram + kViewport + offset, sizeof(f.viewport));
+    if (!ps2x::native::Scene::drawNative()) return;
+    // In stream order: after every GS packet the game sent before this point (as the field scanout is queued)
+    auto queue = [runtime, f] { runtime->gifArbiter().submitCall([f] { ps2x::native::Scene::pushGameFrame(f); }); };
+    if (!ps2x::device::submitGsCall(runtime->memory(), queue))
+        queue();
+}
+
 void scene(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     afterStateLoad(runtime);
@@ -160,6 +184,7 @@ void scene(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         std::fprintf(stderr, "[widescreen] aspect=%s xscale=%.3f fov=%d\n", dw5xl::widescreen::kAspectNames[aspect], kFactors[aspect], fov);
     }
     originalScene(ram, ctx, runtime);
+    recordGameFrame(ram, runtime);   // issue 101 A2
     if (g_trace) {
         std::fprintf(stderr, "[widescreen:picture] stage=%d characters=%d angle=%.4f built=%.4f volume=%.4f yscale=%.6f const=%08X,%08X\n", g_stageObjects, g_characters,
                      g_gameAngle, g_builtAngle, g_volumeAngle, g_yScale, readWord(ram, kMathConstants[0]), readWord(ram, kMathConstants[1]));

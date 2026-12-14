@@ -94,7 +94,13 @@ namespace ps2x::native
         std::atomic<uint64_t> shadowMaps{0};
         // issue 101 M1: high-resolution pictures read from VRAM / written back to VRAM (each a full copy)
         std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
-        std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};   // draws reading a picture; GPU copies for those
+        std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
+        // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
+        // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
+        // dropped because nothing took them (8 waiting: another screen, NEW RENDERER off)
+        std::atomic<uint64_t> gameFrames{0}, gameFramesDropped{0};
+        std::atomic<uint64_t> framesWithoutRecord{0}, framesWithOneRecord{0}, framesWithMoreRecords{0};
+        std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
@@ -125,6 +131,18 @@ namespace ps2x::native
         // Issue 101 M2: texture filtering of the native renderer: 0 as the PS2 (the game's filter, level 0 of HD
         // textures), else the game's and the HD textures' mip levels, trilinear, up to this many anisotropic taps
         // (2, 4, 8, 16; default 8)
+        // Issue 101 A2: one game frame as the game's own frame routine finished it: its number and the camera that drew
+        // it (the game's 4x4 matrices as stored, 16 floats each: world -> screen, projection with the camera's turn,
+        // viewport). Recorded at the end of the game's frame routine and sent through the GS stream, so the renderer
+        // finds it after every draw the game sent before that point.
+        struct GameFrame
+        {
+            uint64_t id = 0;
+            int camera = -1;
+            float screen[16] = {}, projection[16] = {}, viewport[16] = {};
+        };
+        static void pushGameFrame(const GameFrame &frame);
+        static bool popGameFrame(GameFrame &frame);
         static int textureFilter();
         static void setTextureFilter(int maxAnisotropy);
         // Issue 101 M1: RESOLUTION of the native renderer's pictures: 0 NATIVE (the window's picture area, in screen

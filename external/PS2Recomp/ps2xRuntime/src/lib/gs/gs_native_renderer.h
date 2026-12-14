@@ -7,6 +7,7 @@
 // drawn together (one load, one render pass, one store) when anything else comes.
 #include "runtime/gs/gs_backend.h"
 #include "image.hpp"   // Vulkan::ImageHandle (Granite)
+#include "runtime/native/native_scene.h"
 
 #include <cstdint>
 #include <array>
@@ -135,6 +136,9 @@ private:
     uint32_t m_sceneFbp = ~0u;    // the frame buffer the characters are drawn into (~0: none seen yet)
     bool m_sceneClears = false;   // that buffer has been seen cleared: its clears mark the frames
     bool m_frameBuilt = false;   // this field's ground passes are set up (at its first character draw)
+    // A2: the game frame being drawn and the one before (number, camera), from the game's frame routine
+    native::Scene::GameFrame m_gameFrame, m_previousGameFrame;
+    uint32_t m_recordsThisFrame = 0;   // records arrived since the frame started
     // xyzw per vertex, 3 per triangle: this frame's casters (characters; phase 3 also buildings, trees and fences),
     // last frame's, and those of last frame's that make this frame's shadow map (near the characters)
     std::vector<float> m_casters, m_shadowCasters, m_shadowDraw;

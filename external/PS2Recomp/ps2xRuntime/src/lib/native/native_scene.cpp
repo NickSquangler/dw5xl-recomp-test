@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <deque>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -327,6 +329,30 @@ namespace ps2x::native
         const float targetW = mode == 0 && window ? ww : targetH * aspect;
         kx = std::clamp(targetW / float(width), 1.0f, 16.0f);
         ky = std::clamp(targetH / float(height), 1.0f, 16.0f);
+    }
+    namespace
+    {
+        std::mutex g_gameFramesLock;
+        std::deque<Scene::GameFrame> g_gameFrames;
+    }
+    void Scene::pushGameFrame(const GameFrame &frame)
+    {
+        std::lock_guard<std::mutex> lock(g_gameFramesLock);
+        if (g_gameFrames.size() >= 8u)   // the renderer is not taking them (another screen, NEW RENDERER off)
+        {
+            g_gameFrames.pop_front();
+            ++counters().gameFramesDropped;
+        }
+        g_gameFrames.push_back(frame);
+        ++counters().gameFrames;
+    }
+    bool Scene::popGameFrame(GameFrame &frame)
+    {
+        std::lock_guard<std::mutex> lock(g_gameFramesLock);
+        if (g_gameFrames.empty()) return false;
+        frame = g_gameFrames.front();
+        g_gameFrames.pop_front();
+        return true;
     }
     namespace { std::atomic<int> g_filter{8}; }
     int Scene::textureFilter() { return g_filter.load(std::memory_order_relaxed); }

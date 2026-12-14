@@ -683,6 +683,12 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // from part of the characters, so shadows came and went. Until the scene buffer has been seen cleared (or when
     // it is not cleared for 4 fields), a field change still starts a frame.
     const bool character = mesh && mesh->kind == native::Kind::Character;
+    for (native::Scene::GameFrame record; native::Scene::popGameFrame(record);)   // A2: arrived in stream order
+    {
+        m_previousGameFrame = m_gameFrame;
+        m_gameFrame = record;
+        if (m_recordsThisFrame++ == 0 && !m_frameBuilt) ++native::counters().recordsBeforeCharacters;
+    }
     bool clearsScene = false;
     if (sprite && !s.prim.tme && !s.prim.abe && c.frame.fbp == m_sceneFbp)
     {
@@ -708,6 +714,10 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (clearsScene) m_sceneClears = true;
     if (newFrame)
     {
+        auto &n = native::counters();
+        (m_recordsThisFrame == 0 ? n.framesWithoutRecord : m_recordsThisFrame == 1 ? n.framesWithOneRecord
+                                                                                   : n.framesWithMoreRecords)++;
+        m_recordsThisFrame = 0;
         m_frameField = m_field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
