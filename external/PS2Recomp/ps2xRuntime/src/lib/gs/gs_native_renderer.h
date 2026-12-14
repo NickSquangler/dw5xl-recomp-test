@@ -8,6 +8,8 @@
 #include "runtime/gs/gs_backend.h"
 
 #include <cstdint>
+#include <array>
+#include <bitset>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -27,7 +29,15 @@ public:
 
     // Queues the draw. false: its state is not supported natively; the caller draws its triangles as before
     // (after calling flush()). Texture data is read now, so later uploads cannot change what it draws.
-    bool add(const GSNativeDraw &draw, GSTextureReplacer *textures);
+    // Ok: queued (or nothing to draw). Flush: draw what is queued (flush()), then ask again. No: not drawable
+    // natively (counted as refused): the caller draws it the PS2 way after flushing.
+    enum class Add { Ok, Flush, No };
+    // A decoded VU1 batch with its 3D mesh.
+    Add add(const GSNativeDraw &draw, GSTextureReplacer *textures);
+    // Scene pass (issue 101 phase 3): any GS triangle or sprite, as the GS got it.
+    Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
+    // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
+    bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty(); }
     // Draws everything queued (inside the GS stream, through GSInterface::native_draw).
     void flush(ParallelGS::GSInterface &gs);
@@ -38,6 +48,7 @@ public:
     struct Stats
     {
         uint64_t draws = 0, refused = 0, groups = 0, triangles = 0, shadowFrames = 0, aoFrames = 0, giFrames = 0;
+        uint64_t runs = 0, drawCalls = 0;   // runs of draws with one pipeline state; Vulkan draw calls
     };
     const Stats &stats() const { return m_stats; }
 
@@ -47,7 +58,7 @@ public:
 
     struct Vertex
     {
-        float pos[4];      // GS pixel x, y (absolute), depth Z / 2^32, unused
+        float pos[4];      // GS pixel x, y (absolute), depth Z / 2^32, the draw state's index
         uint8_t color[4];
         float stqf[4];     // S, T, Q (U, V, 1 with FST), fog / 255
         float normal[4];
@@ -64,10 +75,16 @@ private:
         }
     };
     struct Draw;
+    struct State;
     struct Impl;
+    Add addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
+                 const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures);
     void buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi);
     std::unique_ptr<Impl> m_impl;
-    std::vector<Draw> m_draws;
+    std::vector<Draw> m_draws;       // runs of draws that share their pipeline state
+    std::vector<State> m_states;     // the GS state of each queued draw (consecutive equal ones share an entry)
+    std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
+    std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;

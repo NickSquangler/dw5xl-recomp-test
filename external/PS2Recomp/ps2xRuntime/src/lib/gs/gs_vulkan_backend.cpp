@@ -208,13 +208,14 @@ struct GSVulkanBackend::Impl
                 static_cast<unsigned long long>(convertedPresentations));
     }
 
-    std::unique_lock<std::mutex> access()
+    // flush false: for calls that neither read nor write what queued native draws work on (issue 101 scene pass)
+    std::unique_lock<std::mutex> access(bool flush = true)
     {
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
-        flushNative();   // issue 101: queued native draws come before anything else
+        if (flush) flushNative();   // issue 101: queued native draws come before anything else
         return lock;
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
@@ -227,29 +228,59 @@ struct GSVulkanBackend::Impl
             dirty = true;
         }
     }
-    bool submitNative(const GSNativeDraw &draw)
+    bool nativeReady()
     {
+        if (!ps2x::native::Scene::drawNative()) return false;
         ensureTextures();
-        if (!native)
-        {
-            if (!ps2x::native::Scene::drawNative()) return false;
-            native = std::make_unique<ps2x::gs::NativeRenderer>(device);
-        }
-        if (!native->add(draw, textures.get()))
-        {
-            // another frame buffer: draw what is queued, then try once more
-            if (!native->pending()) return false;
-            flushNative();
-            if (!native->add(draw, textures.get())) return false;
-        }
-        ++ps2x::native::counters().accepted;   // DW5XL-DEBUG issue 101
-        if (textures) textures->memory().noteDraw(draw.triangles.front().state);
+        if (!native) native = std::make_unique<ps2x::gs::NativeRenderer>(device);
+        return true;
+    }
+    void nativeStats()
+    {
         static const bool s_stats = [] { const char *v = std::getenv("PS2X_STATS"); return v && *v && *v != '0'; }();
         const auto &st = native->stats();
-        if (s_stats && st.draws % 20000u == 1u)
-            std::fprintf(stderr, "[native] draws=%llu groups=%llu triangles=%llu refused=%llu\n",
+        if (s_stats && st.draws % 100000u == 1u)
+            std::fprintf(stderr, "[native] draws=%llu groups=%llu runs=%llu drawCalls=%llu triangles=%llu refused=%llu\n",
                          static_cast<unsigned long long>(st.draws), static_cast<unsigned long long>(st.groups),
+                         static_cast<unsigned long long>(st.runs), static_cast<unsigned long long>(st.drawCalls),
                          static_cast<unsigned long long>(st.triangles), static_cast<unsigned long long>(st.refused));
+    }
+    // A decoded VU1 batch (with its 3D mesh). false: its triangles come again through Submit.
+    bool submitNative(const GSNativeDraw &draw)
+    {
+        using Add = ps2x::gs::NativeRenderer::Add;
+        if (!nativeReady()) return false;
+        Add r = native->add(draw, textures.get());
+        if (r == Add::Flush)
+        {
+            flushNative();
+            r = native->add(draw, textures.get());
+        }
+        if (r != Add::Ok) return false;
+        ++ps2x::native::counters().accepted;   // DW5XL-DEBUG issue 101
+        if (textures) textures->memory().noteDraw(draw.triangles.front().state);
+        nativeStats();
+        return true;
+    }
+    // Issue 101 scene pass: any GS triangle or sprite. false: paraLLEl-GS draws it (after the queue).
+    bool submitPlainNative(const GSPrimitiveBatch &batch)
+    {
+        using Add = ps2x::gs::NativeRenderer::Add;
+        if (!nativeReady()) return false;
+        Add r = native->add(batch, textures.get());
+        if (r == Add::Flush)
+        {
+            flushNative();
+            r = native->add(batch, textures.get());
+        }
+        if (r != Add::Ok)
+        {
+            ++ps2x::native::counters().fallback;
+            return false;
+        }
+        ++ps2x::native::counters().plain;
+        if (textures) textures->memory().noteDraw(batch.state);
+        nativeStats();
         return true;
     }
 
@@ -368,7 +399,14 @@ void GSVulkanBackend::Reset()
     m_impl->transferState = {}; m_impl->transferState.direction = 3;
     m_impl->fifo.clear(); m_impl->fifoRead = 0; m_impl->uploadTail.clear();
 }
-void GSVulkanBackend::Submit(const GSPrimitiveBatch &b) { auto lock = m_impl->access(); m_impl->submit(b); }
+void GSVulkanBackend::Submit(const GSPrimitiveBatch &b)
+{
+    auto lock = m_impl->access(false);
+    if (m_impl->submitPlainNative(b)) return;   // issue 101: the scene pass
+    ps2x::native::counters().endReason = 2u;
+    m_impl->flushNative();
+    m_impl->submit(b);
+}
 uint64_t GSVulkanBackend::NativeDrawCount() const
 {
     std::unique_lock lock(m_impl->mutex);
@@ -382,13 +420,15 @@ bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
 }
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
 {
-    auto lock = m_impl->access();
+    auto lock = m_impl->access(false);   // registers only: queued native draws read their palettes from VRAM
     m_impl->reg(Reg::TEXCLUT, texclutBits(c)); m_impl->reg(Reg::TEX0_1, tex0Bits(t, true), true);
 }
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
 {
-    auto lock = m_impl->access();
+    auto lock = m_impl->access(false);
     auto &p = *m_impl;
+    // Issue 101: an upload ends the queued native draws only when it changes what they read or draw into
+    if (p.native && p.native->pending() && (c.direction != 0 || p.native->readsTransferTarget(c))) { ps2x::native::counters().endReason = 3u; p.flushNative(); }
     p.transfer = c; p.transferState = {}; p.transferState.direction = c.direction;
     p.ensureTextures();
     if (p.textures) p.textures->memory().beginTransfer(c);
@@ -416,7 +456,8 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
 void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
 {
     if (!data || !bytes) return;
-    auto lock = m_impl->access(); auto &p = *m_impl;
+    auto lock = m_impl->access(false); auto &p = *m_impl;
+    if (p.native && p.native->pending() && (p.transferState.direction != 0 || p.native->readsTransferTarget(p.transfer))) { ps2x::native::counters().endReason = 3u; p.flushNative(); }
     if (p.transferState.direction != 0 || !p.transferState.totalPixels) return;
     const uint32_t bits = transferBits(p.transfer.bitbltbuf.dpsm);
     if (!bits || !p.transfer.trxreg.rrw) return;
@@ -432,7 +473,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
     if (complete) { p.transferState.direction = 3; p.transferState.totalPixels = 0; }
 }
 void GSVulkanBackend::Flush() { auto lock = m_impl->access(); m_impl->flushIfDirty(); }
-void GSVulkanBackend::TextureFlush() { auto lock = m_impl->access(); m_impl->reg(Reg::TEXFLUSH, 0, true); }
+void GSVulkanBackend::TextureFlush() { auto lock = m_impl->access(false); m_impl->reg(Reg::TEXFLUSH, 0, true); }
 void GSVulkanBackend::Sync(GSSyncReason reason)
 {
     auto lock = m_impl->access(); m_impl->flushIfDirty();

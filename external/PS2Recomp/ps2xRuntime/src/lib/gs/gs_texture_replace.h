@@ -103,9 +103,14 @@ public:
     const uint8_t *data() const { return m_mem.data(); }
     // Changes whenever memory or its known/unknown state may have changed (issue 101: cache keys).
     uint64_t generation() const { return m_generation; }
+    // Issue 101 scene pass: a stamp that changes whenever the pages of this rectangle of a buffer may have changed
+    // (uploads, copies, draws into them), so a texture is named again only when its own memory changed.
+    uint64_t version(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t w, uint32_t h) const;
 
 private:
     void markRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool dirty);
+    void bumpRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    std::vector<uint64_t> m_pageVersion = std::vector<uint64_t>(kBlocks / 32u + 1u, 0);   // per 8 KB page; the last: resets
     std::vector<uint8_t> m_mem;
     std::vector<uint8_t> m_unknown;    // per 256-byte block: 1 = written by the GS (not by the game's uploads)
     GSTransferCommand m_transfer{};

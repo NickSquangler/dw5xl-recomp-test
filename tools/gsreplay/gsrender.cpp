@@ -18,6 +18,7 @@
 // they are replayed as the PS2 triangles they replace, with --native by the native renderer (Vulkan only), so the
 // same frame can be compared both ways (tools/debug/compare_frames.py).
 
+#include "runtime/native/native_scene.h"
 #include "gs/gs_record_format.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
@@ -312,6 +313,21 @@ int main(int argc, char **argv)
                     if (nativeRecords)
                         std::printf("tick %lu: native batches %llu, drawn natively %llu\n", (unsigned long)request.vsyncTick,
                                     (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn);
+                    if (native)
+                    {
+                        // Issue 101 scene pass: totals up to this tick (plain: GS draws taken natively; fallback:
+                        // left to paraLLEl-GS; groups: hand-overs between the two)
+                        const auto &n = ps2x::native::counters();
+                        std::printf("tick %lu: scene pass: plain %llu, fallback %llu, refused %llu (last at line %u), groups %llu, "
+                                    "draw calls %llu\n", (unsigned long)request.vsyncTick, (unsigned long long)n.plain.load(),
+                                    (unsigned long long)n.fallback.load(), (unsigned long long)n.refused.load(),
+                                    n.refuseLine.load(), (unsigned long long)n.groups.load(),
+                                    (unsigned long long)n.drawCalls.load());
+                        std::printf("  groups ended by: target/feedback %llu, ground passes %llu, fallback %llu, upload %llu, other %llu\n",
+                                    (unsigned long long)n.ended[0].load(), (unsigned long long)n.ended[1].load(),
+                                    (unsigned long long)n.ended[2].load(), (unsigned long long)n.ended[3].load(),
+                                    (unsigned long long)n.ended[4].load());
+                    }
                     if (ticks.empty())
                         return 0;
                 }

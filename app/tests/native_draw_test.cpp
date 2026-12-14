@@ -205,6 +205,15 @@ GSVertex gsVertex(const StripVertex &x)
     return v;
 }
 
+// The reference: a draw through paraLLEl-GS, as before the scene pass (issue 101 phase 3: with the new renderer on,
+// plain Submits are drawn natively too).
+void oldSubmit(GSVulkanBackend &b, const GSPrimitiveBatch &p)
+{
+    ps2x::native::Scene::setDrawNative(false);
+    b.Submit(p);
+    ps2x::native::Scene::setDrawNative(true);
+}
+
 // texture: 0 none, 1 nearest, 2 bilinear; lit: phase 2 per-pixel lighting with one normal and light for the whole
 // strip, the vertex colours being what the program's formula gives (so both paths must agree)
 // wrongColors: the vertex colours are not the formula's: per-pixel lighting must replace them (the paths differ)
@@ -249,7 +258,7 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             p.state = s;
             p.vertexCount = 3;
             for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[i]]);
-            b.Submit(p);
+            oldSubmit(b, p);
         }
     }
     // the strip: paraLLEl-GS into A, natively into B
@@ -308,7 +317,7 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             p.vertices[size_t(i)].s = v[e - 2 + i].px / 160.0f;   // the texture repeats across the strip
             p.vertices[size_t(i)].t = v[e - 2 + i].py / 96.0f;
         }
-        b.Submit(p);
+        oldSubmit(b, p);
         p.state.context.frame.fbp = fbB;
         p.state.context.zbuf.zbp = zB;
         draw.triangles.push_back(p);
@@ -388,7 +397,7 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
                 p.state = s;
                 p.vertexCount = 3;
                 for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(g[t[i]]);
-                b.Submit(p);
+                oldSubmit(b, p);
             }
         }
         const std::vector<StripVertex> small = {{240.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
@@ -456,7 +465,7 @@ std::vector<uint32_t> occlusionFrame(bool on, bool gi = false)
             p.state = s;
             p.vertexCount = 3;
             for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[i]]);
-            b.Submit(p);
+            oldSubmit(b, p);
         }
     };
     rect(0, 0, 256, 192, floorZ, gi ? 90 : 120);

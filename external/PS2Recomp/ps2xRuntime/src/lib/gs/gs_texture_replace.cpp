@@ -109,6 +109,7 @@ GSMemoryShadow::GSMemoryShadow() : m_mem(kBytes, 0), m_unknown(kBlocks, 1) {}
 void GSMemoryShadow::reset(const uint8_t *vram)
 {
     ++m_generation;
+    ++m_pageVersion.back();
     if (vram) std::memcpy(m_mem.data(), vram, kBytes);
     std::fill(m_unknown.begin(), m_unknown.end(), vram ? 0 : 1);
     m_pending.clear();
@@ -177,9 +178,35 @@ void GSMemoryShadow::write(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, u
     }
 }
 
+void GSMemoryShadow::bumpRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    const Format f = format(psm);
+    if (!f.pw || !f.ph) { ++m_pageVersion.back(); return; }
+    const uint32_t pages = kBlocks / 32u, pagesPerRow = std::max(1u, (bw * 64u) / f.pw);
+    if (y1 / f.ph - y0 / f.ph >= pages) { ++m_pageVersion.back(); return; }
+    for (uint32_t py = y0 / f.ph; py <= y1 / f.ph; ++py)
+        for (uint32_t px = x0 / f.pw; px <= x1 / f.pw; ++px)
+            for (uint32_t k = 0; k <= ((bp % 32u) ? 1u : 0u); ++k)   // a base inside a page spills into the next
+                ++m_pageVersion[(bp / 32u + py * pagesPerRow + px + k) % pages];
+}
+
+uint64_t GSMemoryShadow::version(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t w, uint32_t h) const
+{
+    const Format f = format(psm);
+    uint64_t v = m_pageVersion.back();
+    if (!f.pw || !f.ph || !w || !h) return v;
+    const uint32_t pages = kBlocks / 32u, pagesPerRow = std::max(1u, (bw * 64u) / f.pw);
+    for (uint32_t py = 0; py <= (h - 1u) / f.ph && py < pages; ++py)
+        for (uint32_t px = 0; px <= (w - 1u) / f.pw; ++px)
+            for (uint32_t k = 0; k <= ((bp % 32u) ? 1u : 0u); ++k)
+                v += m_pageVersion[(bp / 32u + py * pagesPerRow + px + k) % pages];
+    return v;
+}
+
 void GSMemoryShadow::markRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool dirty)
 {
     ++m_generation;
+    bumpRect(psm, bp, bw, x0, y0, x1, y1);
     // Page granular: covers every format's own block arrangement inside a page.
     const Format f = format(psm);
     const uint32_t pagesPerRow = std::max(1u, (bw * 64u) / f.pw);
@@ -234,6 +261,7 @@ void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
                                    b.dbp, b.dbw, x, y) >> 8] = 0;
         }
     }
+    bumpRect(b.dpsm, b.dbp, b.dbw, x0, y0, x0 + w - 1u, y0 + h - 1u);
     m_pending.clear();
     m_transfer.direction = 3;
 }
@@ -245,6 +273,7 @@ void GSMemoryShadow::localCopy(const GSTransferCommand &c)
     const uint32_t w = c.trxreg.rrw, h = c.trxreg.rrh;
     if (!w || !h) return;
     const uint32_t sx = c.trxpos.ssax, sy = c.trxpos.ssay, dx = c.trxpos.dsax, dy = c.trxpos.dsay;
+    bumpRect(b.dpsm, b.dbp, b.dbw, dx, dy, dx + w - 1u, dy + h - 1u);
     const Format fs = format(b.spsm), fd = format(b.dpsm);
     if (!fs.supported || !fd.supported)
     {

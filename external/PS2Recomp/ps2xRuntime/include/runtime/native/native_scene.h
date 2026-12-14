@@ -81,6 +81,14 @@ namespace ps2x::native
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
         std::atomic<uint64_t> accepted{0};        // ... drawn natively
         std::atomic<uint64_t> refused{0};         // ... refused by the renderer (then drawn the PS2 way)
+        std::atomic<uint64_t> plain{0};           // scene pass: plain GS triangles/sprites drawn natively
+        std::atomic<uint64_t> fallback{0};        // ... left to paraLLEl-GS (refused; ends the native group)
+        std::atomic<uint64_t> groups{0};          // hand-overs: native groups drawn (load, draw, store)
+        std::atomic<uint64_t> drawCalls{0};       // Vulkan draw calls of those groups
+        // why groups ended: 0 another target or a texture the queue draws into, 1 the ground passes (first character),
+        // 2 a draw left to paraLLEl-GS, 3 an upload into what the queue reads, 4 anything else (present, sync, readback)
+        std::atomic<uint64_t> ended[5] = {};
+        std::atomic<uint32_t> endReason{4};       // the reason of the next flush
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch
     };

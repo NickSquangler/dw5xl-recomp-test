@@ -32,19 +32,10 @@ struct DrawPush
 {
     float offset[2];
     float scale[2];
-    uint32_t flags;
-    uint32_t alphaRef;
-    float fix;
-    uint32_t fogColor;
-    float texelScale[2];
-    uint32_t pass;
-    uint32_t pad0;
-    float light[4];       // phase 2: per-pixel lighting
-    float lightColor[4];
-    float ambient[4];
-    float maxColor[4];
+    uint32_t pass;        // bit 0 blending pass, bit 1 the part that fails the alpha test
+    uint32_t vramWords;
 };
-static_assert(sizeof(DrawPush) == 112 && offsetof(DrawPush, light) == 48, "DrawPush must match native_draw.vert/.frag");
+static_assert(sizeof(DrawPush) == 24, "DrawPush must match native_draw.vert/.frag");
 
 // The load/store shaders' push constants (native_common.h Registers).
 struct VramPush
@@ -131,10 +122,11 @@ ResourceLayout shadowVertexLayout()
 ResourceLayout fragmentLayout()
 {
     ResourceLayout l{};
-    l.sets[0].sampled_image_mask = 3u;   // the texture, the shadow map
+    l.sets[0].sampled_image_mask = 3u;   // an HD replacement, the shadow map
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
+    l.sets[0].storage_buffer_mask = 0x18u;   // VRAM (texels, CLUTs), the draw states
     l.sets[0].fp_mask = 3u;
-    for (int i = 0; i < 3; ++i) l.sets[0].meta[i].array_size = 1;
+    for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
     l.output_mask = 1u;
     l.push_constant_size = sizeof(DrawPush);
     return l;
@@ -185,17 +177,44 @@ uint64_t texaBits(const GSTexaReg &t) { return t.ta0 | (uint64_t(t.aem) << 15) |
 
 namespace ps2x::gs
 {
+// One draw's GS state for the fragment shader (native_draw.frag DrawState).
+struct NativeRenderer::State
+{
+    uint32_t flags;
+    uint32_t alphaRef;
+    float fix;
+    uint32_t fogColor;
+    float texelScale[2];
+    uint32_t tex0, tex1, texa, regionU, regionV, pad;
+    float light[4];       // phase 2: per-pixel lighting
+    float lightColor[4];
+    float ambient[4];
+    float maxColor[4];
+};
+static_assert(sizeof(NativeRenderer::Vertex) == 68, "vertex layout");
+
+// A run of queued draws with the same pipeline state (their GS states differ per vertex).
 struct NativeRenderer::Draw
 {
     std::vector<Vertex> vertices;
-    Vulkan::ImageHandle texture;  // null without TME
+    Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM)
     bool linear = false;
     BlendSetup blend;
     bool alphaPass = false;       // blended into a 32-bit frame buffer: alpha written by a second pass
     bool depthTest = false, depthWrite = false;
     VkCompareOp depthCompare = VK_COMPARE_OP_ALWAYS;
+    bool passPart = true;         // false: ATST NEVER, nothing passes the alpha test
+    uint8_t failMode = 0;         // what failing pixels still write: 0 nothing (KEEP), 1 FB_ONLY, 2 ZB_ONLY, 3 RGB_ONLY
     int32_t scissor[4];           // x0, y0, x1, y1 inclusive
-    DrawPush push{};
+
+    bool sameRun(const Draw &o) const
+    {
+        return texture.get() == o.texture.get() && linear == o.linear && blend.blend == o.blend.blend &&
+               blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
+               blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
+               depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
+               failMode == o.failMode && std::memcmp(scissor, o.scissor, sizeof(scissor)) == 0;
+    }
 };
 
 struct NativeRenderer::Impl
@@ -206,14 +225,6 @@ struct NativeRenderer::Impl
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     uint32_t imageWidth = 0, imageHeight = 0;
-
-    // Textures: (TEX0, TEXA, memory generation) -> name -> image.
-    struct KeyHash
-    {
-        size_t operator()(const std::array<uint64_t, 3> &k) const { return size_t(k[0] * 31u ^ k[1] * 131u ^ k[2]); }
-    };
-    std::unordered_map<std::array<uint64_t, 3>, TextureName, KeyHash> names;
-    std::unordered_map<TextureName, ImageHandle, TextureNameHash> images;
 
     explicit Impl(Device &d) : device(d)
     {
@@ -242,37 +253,32 @@ struct NativeRenderer::Impl
         blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
     }
 
-    ImageHandle texture(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa)
+    // An HD replacement for this texture when the pack has one (the same lookup paraLLEl-GS's textures use). Naming a
+    // texture hashes its texels, so the answer is kept until the texture's own memory (or palette) changes.
+    struct Replacement { uint64_t version = ~0ull; ImageHandle image; };
+    struct PairHash
+    {
+        size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
+    };
+    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements;
+    ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa)
     {
         if (!textures) return {};
-        const std::array<uint64_t, 3> key{tex0, texa, textures->memory().generation()};
-        auto it = names.find(key);
-        TextureName name;
-        std::vector<uint32_t> rgba;
-        bool decoded = false;
-        if (it != names.end())
-            name = it->second;
-        else
-        {
-            if (!textures->name(tex0, texa, name, &rgba, 0)) return {};
-            if (names.size() > 4096) names.clear();
-            names.emplace(key, name);
-            decoded = true;
-        }
-        const uint32_t w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+        const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+        const GSMemoryShadow &memory = textures->memory();
+        const uint64_t version = memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
+                                 memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
+        if (replacements.size() > 8192) replacements.clear();
+        Replacement &r = replacements[{tex0, texa}];
+        if (r.version == version) return r.image;
         bool pending = false;
-        // An HD replacement when one is there (the same lookup paraLLEl-GS's textures use).
-        if (ImageHandle hd = textures->lookup(device, tex0, texa, 0, 0, 0, w, h, pending)) return hd;
-        auto found = images.find(name);
-        if (found != images.end()) return found->second;
-        if (!decoded && !textures->name(tex0, texa, name, &rgba, 0)) return {};
-        if (rgba.size() != size_t(w) * h) return {};
-        ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(w, h, VK_FORMAT_R8G8B8A8_UNORM);
-        ImageInitialData init{rgba.data(), 0, 0};
-        ImageHandle image = device.create_image(info, &init);
-        if (images.size() > 1024) images.clear();
-        images.emplace(name, image);
-        return image;
+        ImageHandle hd = textures->lookup(device, tex0, texa, 0, 0, 0, w, h, pending);
+        if (hd || !pending)   // while one is still loading, ask again
+        {
+            r.version = version;
+            r.image = hd;
+        }
+        return hd;
     }
 
     void ensureTargets(uint32_t w, uint32_t h, VkDeviceSize scratchBytes)
@@ -397,17 +403,77 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     m_shadow.valid = true;
 }
 
-bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
+namespace
+{
+// The VRAM pages (8 KB each, 512 of them) a rectangle of a buffer covers. base in blocks (256 bytes), width in
+// 64-pixel units, PS2 pixel format; conservative (a base inside a page also marks the page after each one).
+void markPages(std::bitset<512> &pages, uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
+{
+    uint32_t pw = 64, ph = 32;   // 32- and 24-bit formats
+    switch (psm & 0x3Fu)
+    {
+    case 0x02: case 0x0A: case 0x32: case 0x3A: ph = 64; break;   // 16-bit
+    case 0x13: pw = 128; ph = 64; break;                           // 8-bit
+    case 0x14: pw = 128; ph = 128; break;                          // 4-bit
+    default: break;
+    }
+    if (!w || !h) return;
+    const uint32_t stride = std::max<uint32_t>(bw * 64u / pw, 1u);
+    const uint32_t first = base / 32u, spill = (base % 32u) ? 1u : 0u;
+    const uint32_t px0 = x0 / pw, px1 = std::min((x0 + w - 1u) / pw, stride - 1u), py0 = y0 / ph, py1 = (y0 + h - 1u) / ph;
+    if (py1 - py0 >= 512u) { pages.set(); return; }
+    for (uint32_t py = py0; py <= py1; ++py)
+        for (uint32_t px = px0; px <= px1; ++px)
+            for (uint32_t k = 0; k <= spill; ++k)
+                pages.set((first + py * stride + px + k) & 511u);
+}
+} // namespace
+
+NativeRenderer::Add NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
+{
+    if (!draw.mesh || draw.triangles.empty() || draw.meshIndex.size() != draw.triangles.size())
+    {
+        ++m_stats.refused;
+        return Add::No;
+    }
+    return addPrims(draw.mesh.get(), draw.triangles.data(), draw.triangles.size(), draw.meshIndex.data(), textures);
+}
+
+NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures)
+{
+    return addPrims(nullptr, &prim, 1, nullptr, textures);
+}
+
+bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
+{
+    if (m_draws.empty()) return false;
+    std::bitset<512> pages, reads = m_texPages;
+    // ... or pixels they draw into (the queue's frame and Z buffers)
+    const uint32_t rw = uint32_t(m_rect[2] - m_rect[0] + 1), rh = uint32_t(m_rect[3] - m_rect[1] + 1);
+    markPages(reads, m_target.fbp * 32u, m_target.fbw, m_target.fpsm, uint32_t(m_rect[0]), uint32_t(m_rect[1]), rw, rh);
+    if (m_target.zbp != ~0u)
+        markPages(reads, m_target.zbp * 32u, m_target.fbw, m_target.zpsm, uint32_t(m_rect[0]), uint32_t(m_rect[1]), rw, rh);
+    markPages(pages, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
+              command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+    return (pages & reads).any();
+}
+
+NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
+                                             const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
 {
     const auto refuse = [&](int line) {
         ++m_stats.refused;
         ++native::counters().refused;   // DW5XL-DEBUG issue 101: which check refused (source line)
         native::counters().refuseLine = uint32_t(line);
-        return false;
+        return Add::No;
     };
-    if (!draw.mesh || draw.triangles.empty()) return refuse(__LINE__);
-    const GSDrawState &s = draw.triangles.front().state;
+    if (!count) return refuse(__LINE__);
+    const GSDrawState &s = prims[0].state;
     const GSContext &c = s.context;
+    const bool sprite = s.prim.type == GS_PRIM_SPRITE;
+    if (s.prim.type != GS_PRIM_TRIANGLE && s.prim.type != GS_PRIM_TRISTRIP && s.prim.type != GS_PRIM_TRIFAN && !sprite)
+        return refuse(__LINE__);   // points and lines
+    if (sprite && mesh) return refuse(__LINE__);
     const auto sameContext = [](const GSContext &a, const GSContext &b) {   // field by field: padding may differ
         return a.frame.fbp == b.frame.fbp && a.frame.fbw == b.frame.fbw && a.frame.psm == b.frame.psm &&
                a.frame.fbmsk == b.frame.fbmsk && a.zbuf.zbp == b.zbuf.zbp && a.zbuf.psm == b.zbuf.psm &&
@@ -416,29 +482,33 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
                a.xyoffset.ofy == b.xyoffset.ofy && tex0Bits(a.tex0) == tex0Bits(b.tex0) && a.tex1 == b.tex1 &&
                a.clamp == b.clamp && a.alpha == b.alpha && a.test == b.test && a.fba == b.fba;
     };
-    for (const GSPrimitiveBatch &t : draw.triangles)   // one state for the whole batch
-        if (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme ||
-            t.state.prim.abe != s.prim.abe || t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip)
+    for (size_t i = 0; i < count; ++i)   // one state for the whole batch
+    {
+        const GSPrimitiveBatch &t = prims[i];
+        if (t.vertexCount != (sprite ? 2u : 3u)) return refuse(__LINE__);
+        if (i && (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme || t.state.prim.abe != s.prim.abe ||
+                  t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip))
             return refuse(__LINE__);
+    }
     const uint32_t fpsm = c.frame.psm, zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
     if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse(__LINE__);
     if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse(__LINE__);
     const uint64_t test = c.test;
-    const bool ate = test & 1u;
     const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
+    const bool ate = (test & 1u) && atst != 1u;   // ALWAYS: no test
     const bool date = (test >> 14) & 1u, zte = (test >> 16) & 1u;
     const uint32_t ztst = (test >> 17) & 3u;
-    if (date || (ate && atst != 1u && afail != 0u)) return refuse(__LINE__);
+    if (date) return refuse(__LINE__);
     const bool zUsed = zte && ztst != 1u;
     const bool zWrite = !c.zbuf.zmask;
     if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(__LINE__);
-    if (zte && ztst == 0u) return true; // never passes: nothing to draw
+    if (zte && ztst == 0u) return Add::Ok; // never passes: nothing to draw
 
-    // Phase 2 shadows: a new frame (field) makes the last frame's characters this frame's shadow casters.
-    const bool character = draw.mesh->kind == native::Kind::Character;
-    if (draw.mesh->field != m_field)
+    // Phase 2 shadows: a new frame (field) makes the last frame's casters this frame's shadow casters.
+    const bool character = mesh && mesh->kind == native::Kind::Character;
+    if (mesh && mesh->field != m_field)
     {
-        m_field = draw.mesh->field;
+        m_field = mesh->field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
         m_shadowCharactersFar = m_charactersFar;
@@ -446,15 +516,20 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
         m_shadow = {};
         m_frameBuilt = false;
     }
-    // The ground passes run before the frame's first character group, over what was drawn until then (phase 3:
-    // the natively drawn terrain and buildings included); the characters' camera and light set them up.
+    // The ground passes (shadows, occlusion, bounce light) work on what is drawn before the frame's first
+    // character: that part of the scene is drawn first, then they run, then the rest of the scene follows.
     if (character && !m_frameBuilt)
     {
+        const bool shadows = native::Scene::shadows() && !m_shadowCasters.empty();
+        const bool ao = native::Scene::ambientOcclusion(), gi = native::Scene::globalIllumination();
+        if (!m_draws.empty() && (shadows || ao || gi))
+        {
+            native::counters().endReason = 1u;
+            return Add::Flush;
+        }
         m_frameBuilt = true;
-        buildShadowFrame(draw.triangles.front().state.context, *draw.mesh,
-                         native::Scene::shadows() && !m_shadowCasters.empty(), native::Scene::ambientOcclusion(),
-                         native::Scene::globalIllumination());
-        std::memcpy(m_light, draw.mesh->light, sizeof(m_light));
+        buildShadowFrame(c, *mesh, shadows, ao, gi);
+        std::memcpy(m_light, mesh->light, sizeof(m_light));
     }
 
     Draw d;
@@ -464,26 +539,74 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     d.depthTest = zUsed;
     d.depthWrite = zWrite;
     d.depthCompare = !zUsed ? VK_COMPARE_OP_ALWAYS : ztst == 2u ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
+    d.passPart = !(ate && atst == 0u);
+    d.failMode = ate ? uint8_t(afail) : uint8_t(0);
     d.scissor[0] = c.scissor.x0; d.scissor[1] = c.scissor.y0;
     d.scissor[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
     d.scissor[3] = c.scissor.y1;
 
-    // Texture
+    // Texture: texels straight from VRAM in the fragment shader (every format, CLUTs included), or an HD replacement
+    State st{};
     uint32_t flags = 0;
+    std::bitset<512> texPages;
     if (s.prim.tme)
     {
+        const uint32_t psm = c.tex0.psm & 0x3Fu;
+        const bool pal = psm == 0x13 || psm == 0x14 || psm == 0x1B || psm == 0x24 || psm == 0x2C;
+        if (!pal && psm != 0x00 && psm != 0x01 && psm != 0x02 && psm != 0x0A) return refuse(__LINE__);
+        if (pal && c.tex0.csm != 0) return refuse(__LINE__);   // CSM2 palettes
+        if (c.tex0.tw > 10 || c.tex0.th > 10) return refuse(__LINE__);
         const uint32_t wms = c.clamp & 3u, wmt = (c.clamp >> 2) & 3u;
-        if (wms > 1u || wmt > 1u) return refuse(__LINE__);   // region clamp/repeat: not yet
-        d.texture = m_impl->texture(textures, tex0Bits(c.tex0), texaBits(s.texa));
-        if (!d.texture) return refuse(__LINE__);
+        const uint32_t minu = (c.clamp >> 4) & 0x3FFu, maxu = (c.clamp >> 14) & 0x3FFu;
+        const uint32_t minv = (c.clamp >> 24) & 0x3FFu, maxv = (c.clamp >> 34) & 0x3FFu;
+        const uint32_t tw = 1u << c.tex0.tw, th = 1u << c.tex0.th;
         const uint32_t mmag = (c.tex1 >> 5) & 1u, mmin = (c.tex1 >> 6) & 7u;
         d.linear = mmag != 0u || mmin == 1u || (mmin & 4u) != 0u;
-        flags |= 1u | (uint32_t(c.tex0.tfx & 3u) << 1) | (uint32_t(c.tex0.tcc & 1u) << 3);
+        flags |= 1u | (uint32_t(c.tex0.tfx & 3u) << 1) | (uint32_t(c.tex0.tcc & 1u) << 3) | (wms << 11) | (wmt << 22);
         if (s.prim.fst) flags |= 1u << 5;
-        if (wms == 1u) flags |= 1u << 11;
-        if (wmt == 1u) flags |= 1u << 12;
-        d.push.texelScale[0] = 1.0f / float(1u << std::min<uint32_t>(c.tex0.tw, 10u)) / 16.0f;
-        d.push.texelScale[1] = 1.0f / float(1u << std::min<uint32_t>(c.tex0.th, 10u)) / 16.0f;
+        if (d.linear) flags |= 1u << 21;
+        st.texelScale[0] = 1.0f / float(tw) / 16.0f;
+        st.texelScale[1] = 1.0f / float(th) / 16.0f;
+        st.tex0 = c.tex0.tbp0 | (uint32_t(c.tex0.tbw) << 14) | (psm << 20) | (uint32_t(c.tex0.tw) << 26);
+        st.tex1 = uint32_t(c.tex0.th) | (uint32_t(c.tex0.cbp) << 4) | (uint32_t(c.tex0.cpsm & 15u) << 18) |
+                  (uint32_t(s.texa.aem ? 1u : 0u) << 22);
+        st.texa = uint32_t(s.texa.ta0) | (uint32_t(s.texa.ta1) << 8);
+        st.regionU = minu | (maxu << 10);
+        st.regionV = minv | (maxv << 10);
+        d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa));
+        if (d.texture)
+            flags |= 1u << 20;
+        else
+        {
+            // the pages its texels and palette live in: an upload into them, or drawing into them, needs the queue
+            // drawn first
+            // (the texels the vertices span, when they stay inside the texture; else all of it)
+            double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
+            bool inside = true;
+            for (size_t i = 0; i < count && inside; ++i)
+                for (uint32_t k = 0; k < prims[i].vertexCount; ++k)
+                {
+                    const GSVertex &pv = prims[i].vertices[k];
+                    double u, v;
+                    if (s.prim.fst) { u = pv.u / 16.0; v = pv.v / 16.0; }
+                    else if (pv.q > 0.0f) { u = double(pv.s) / pv.q * tw; v = double(pv.t) / pv.q * th; }
+                    else { inside = false; break; }
+                    u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+                }
+            const double pad = d.linear ? 0.5 : 0.0;
+            inside = inside && u0 - pad >= 0.0 && v0 - pad >= 0.0 && u1 + pad <= double(tw) && v1 + pad <= double(th);
+            if (inside)
+            {
+                const uint32_t x0 = uint32_t(std::floor(u0 - pad)), y0 = uint32_t(std::floor(v0 - pad));
+                const uint32_t x1 = std::max(x0, std::min(tw, uint32_t(std::ceil(u1 + pad))) - 1u);
+                const uint32_t y1 = std::max(y0, std::min(th, uint32_t(std::ceil(v1 + pad))) - 1u);
+                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, x0, y0, x1 - x0 + 1u, y1 - y0 + 1u);
+            }
+            else
+                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, std::max(tw, wms >= 2u ? maxu + 1u : 0u),
+                          std::max(th, wmt >= 2u ? maxv + 1u : 0u));
+            if (pal) markPages(texPages, c.tex0.cbp, 1, c.tex0.cpsm, 0, 0, 16, 16);
+        }
     }
     if (s.prim.fge) flags |= 1u << 4;
     if (ate) flags |= (1u << 6) | (atst << 7);
@@ -491,84 +614,140 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour).
     // Phase 3: the world programs light the vertex's own colour (flag 18: that colour comes in place of the output).
     // Props (trees, fences) are not lit by their program: they keep their output colours.
-    const bool lightable = draw.mesh->kind != native::Kind::Prop;
+    const bool lightable = mesh && mesh->kind != native::Kind::Prop;
     const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !character && lightable;
     if (native::Scene::perPixelLighting() && s.prim.iip && lightable)
     {
-        const native::Batch &b = *draw.mesh;
         flags |= 1u << 16;
         if (worldLight) flags |= 1u << 18;
         for (int k = 0; k < 3; ++k)
         {
-            d.push.light[k] = b.light[k];
-            d.push.lightColor[k] = b.lightColor[k];
-            d.push.ambient[k] = b.ambient[k];
-            d.push.maxColor[k] = b.maxColor[k];
+            st.light[k] = mesh->light[k];
+            st.lightColor[k] = mesh->lightColor[k];
+            st.ambient[k] = mesh->ambient[k];
+            st.maxColor[k] = mesh->maxColor[k];
         }
     }
     const uint32_t csel = (c.alpha >> 4) & 3u;
     flags |= csel << 13;
-    d.push.flags = flags;
-    d.push.alphaRef = aref;
-    d.push.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
-    d.push.fogColor = uint32_t(s.fogR) | (uint32_t(s.fogG) << 8) | (uint32_t(s.fogB) << 16);
+    // Shadows: characters, buildings, trees and fences cast them (the terrain only receives: the ground pass).
+    // Characters receive them while drawn; the world drawn before the first character gets them from the ground
+    // pass, the world drawn after it (flag 19) as the ground does.
+    const bool shadowsOn = mesh && native::Scene::shadows();
+    if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (character ? 0u : 1u << 19);
+    st.flags = flags;
+    st.alphaRef = aref;
+    st.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
+    st.fogColor = uint32_t(s.fogR) | (uint32_t(s.fogG) << 8) | (uint32_t(s.fogB) << 16);
 
-    // Vertices: positions from the 3D mesh (the projection the program uses), everything else from its output.
-    const native::Batch &mesh = *draw.mesh;
+    // Vertices: positions from the 3D mesh (the projection the program uses) or the GS's own, everything else from
+    // the GS vertices.
     const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
-    const bool ps2 = usePs2Positions();
-    d.vertices.reserve(draw.triangles.size() * 3u);
+    const bool ps2 = !mesh || usePs2Positions();
+    d.vertices.reserve(count * (sprite ? 6u : 3u));
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
-    for (size_t t = 0; t < draw.triangles.size(); ++t)
+    const auto bound = [&](double x, double y) {
+        lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
+        hi[0] = std::max(hi[0], int32_t(std::ceil(x))); hi[1] = std::max(hi[1], int32_t(std::ceil(y)));
+    };
+    for (size_t t = 0; t < count; ++t)
     {
-        const GSPrimitiveBatch &tri = draw.triangles[t];
+        const GSPrimitiveBatch &tri = prims[t];
+        if (sprite)
+        {
+            // A sprite: the rectangle between its two vertices; colour, Z and fog of the second, coordinates across.
+            const GSVertex &a = tri.vertices[0], &b = tri.vertices[1];
+            const double z = std::clamp(b.z, 0.0, zmax);
+            const int corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};
+            for (const auto &k : corner)
+            {
+                Vertex v{};
+                const double x = double(k[0] ? b.x : a.x) - ofx, y = double(k[1] ? b.y : a.y) - ofy;
+                v.pos[0] = float(x); v.pos[1] = float(y); v.pos[2] = float(z / 4294967296.0);
+                v.color[0] = b.r; v.color[1] = b.g; v.color[2] = b.b; v.color[3] = b.a;
+                if (s.prim.fst) { v.stqf[0] = k[0] ? b.u : a.u; v.stqf[1] = k[1] ? b.v : a.v; v.stqf[2] = 1.0f; }
+                else { v.stqf[0] = k[0] ? b.s : a.s; v.stqf[1] = k[1] ? b.t : a.t; v.stqf[2] = b.q; }
+                v.stqf[3] = b.fog / 255.0f;
+                d.vertices.push_back(v);
+            }
+            {
+                // the pixels it covers (centres inside, top-left rule): exact, so that strips side by side stay apart
+                const double x0 = std::min(a.x, b.x) - ofx, x1 = std::max(a.x, b.x) - ofx;
+                const double y0 = std::min(a.y, b.y) - ofy, y1 = std::max(a.y, b.y) - ofy;
+                lo[0] = std::min(lo[0], int32_t(std::ceil(x0 - 0.5))); lo[1] = std::min(lo[1], int32_t(std::ceil(y0 - 0.5)));
+                hi[0] = std::max(hi[0], int32_t(std::ceil(x1 - 0.5)) - 1); hi[1] = std::max(hi[1], int32_t(std::ceil(y1 - 0.5)) - 1);
+            }
+            continue;
+        }
         const GSVertex &flat = tri.vertices[2];
         for (int k = 0; k < 3; ++k)
         {
             const GSVertex &pv = tri.vertices[size_t(k)];
-            const uint16_t mi = draw.meshIndex[t][size_t(k)];
-            if (mi >= mesh.vertices.size()) return refuse(__LINE__);
-            const native::Vertex &mv = mesh.vertices[mi];
             Vertex v{};
-            double x, y, z;
+            double x = 0, y = 0, z = 0;
             if (ps2)
             {
                 x = pv.x - ofx;
                 y = pv.y - ofy;
                 z = pv.z;
             }
-            else
+            if (mesh)
             {
-                if (!(mv.pos[2] > 1e-3f)) return refuse(__LINE__);
-                x = double(mesh.camera.fx) * mv.pos[0] / mv.pos[2] + mesh.camera.cx - ofx;
-                y = double(mesh.camera.fy) * mv.pos[1] / mv.pos[2] + mesh.camera.cy - ofy;
-                z = double(mesh.camera.za) + double(mesh.camera.zb) / mv.pos[2];
+                const uint16_t mi = meshIndex[t][size_t(k)];
+                if (mi >= mesh->vertices.size()) return refuse(__LINE__);
+                const native::Vertex &mv = mesh->vertices[mi];
+                if (!ps2)
+                {
+                    if (!(mv.pos[2] > 1e-3f)) return refuse(__LINE__);
+                    x = double(mesh->camera.fx) * mv.pos[0] / mv.pos[2] + mesh->camera.cx - ofx;
+                    y = double(mesh->camera.fy) * mv.pos[1] / mv.pos[2] + mesh->camera.cy - ofy;
+                    z = double(mesh->camera.za) + double(mesh->camera.zb) / mv.pos[2];
+                }
+                std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
+                v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
+                if (worldLight)
+                    for (int ch = 0; ch < 3; ++ch) v.color[ch] = uint8_t(std::lround(std::clamp(mv.color[ch], 0.0f, 255.0f)));
             }
             z = std::clamp(z, 0.0, zmax);
             v.pos[0] = float(x);
             v.pos[1] = float(y);
             v.pos[2] = float(z / 4294967296.0);
             const GSVertex &col = s.prim.iip ? pv : flat;
-            v.color[0] = col.r; v.color[1] = col.g; v.color[2] = col.b; v.color[3] = col.a;
-            if (worldLight)
-                for (int c = 0; c < 3; ++c) v.color[c] = uint8_t(std::lround(std::clamp(mv.color[c], 0.0f, 255.0f)));
+            if (!worldLight) { v.color[0] = col.r; v.color[1] = col.g; v.color[2] = col.b; }
+            v.color[3] = col.a;
             if (s.prim.fst) { v.stqf[0] = pv.u; v.stqf[1] = pv.v; v.stqf[2] = 1.0f; }
             else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
             v.stqf[3] = pv.fog / 255.0f;
-            std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
-            v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
-            lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
-            hi[0] = std::max(hi[0], int32_t(std::ceil(x))); hi[1] = std::max(hi[1], int32_t(std::ceil(y)));
+            bound(x, y);
             d.vertices.push_back(v);
         }
     }
     const int32_t rect[4] = {std::max(lo[0], d.scissor[0]), std::max(lo[1], d.scissor[1]),
                              std::min(hi[0], d.scissor[2]), std::min(hi[1], d.scissor[3])};
-    if (rect[0] > rect[2] || rect[1] > rect[3]) return true;   // off screen: nothing to draw
+    if (rect[0] > rect[2] || rect[1] > rect[3]) return Add::Ok;   // off screen: nothing to draw
+
+    // Does it read, as a texture, pixels the queued draws write (frame-buffer effects)? Then those come first.
+    if (!m_draws.empty() && (m_writtenPages & texPages).any())
+    {
+        native::counters().endReason = 0u;
+        return Add::Flush;
+    }
 
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
-    if (!m_draws.empty() && !(target == m_target)) return refuse(__LINE__);   // the caller flushes and asks again
+    if (!m_draws.empty() && !(target == m_target))
+    {
+        // the same colour buffer with and without Z stays one group
+        const bool sameColor = target.fbp == m_target.fbp && target.fbw == m_target.fbw && target.fpsm == m_target.fpsm;
+        const bool zJoins = sameColor && (target.zbp == ~0u || m_target.zbp == ~0u ||
+                                          (target.zbp == m_target.zbp && target.zpsm == m_target.zpsm));
+        if (!zJoins)
+        {
+            native::counters().endReason = 0u;
+            return Add::Flush;
+        }
+        if (m_target.zbp == ~0u) m_target = target;
+    }
     if (m_draws.empty())
     {
         m_target = target;
@@ -579,27 +758,43 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
         m_rect[0] = std::min(m_rect[0], rect[0]); m_rect[1] = std::min(m_rect[1], rect[1]);
         m_rect[2] = std::max(m_rect[2], rect[2]); m_rect[3] = std::max(m_rect[3], rect[3]);
     }
-    m_stats.triangles += draw.triangles.size();
+    m_stats.triangles += d.vertices.size() / 3u;
     ++m_stats.draws;
-    // Shadows: characters, buildings, trees and fences cast them (the terrain only receives: the ground pass). Characters
-    // receive them while drawn; the world drawn before the first character group gets them from the ground pass,
-    // the world drawn after it (flag 19) as the ground does.
-    if (native::Scene::shadows())
+    if (shadowsOn)
     {
-        if (draw.mesh->kind != native::Kind::Terrain)
+        if (mesh->kind != native::Kind::Terrain)
             for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
         if (character)
             for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
-        if (m_shadow.valid && (character || m_frameBuilt)) d.push.flags |= (1u << 17) | (character ? 0u : 1u << 19);
     }
-    m_draws.push_back(std::move(d));
-    return true;
+    m_texPages |= texPages;
+    {
+        // the pages this draw writes: colour where it changes it, Z where it writes it
+        const uint32_t rw = uint32_t(rect[2] - rect[0] + 1), rh = uint32_t(rect[3] - rect[1] + 1);
+        if (d.blend.writeColor || d.alphaPass)
+            markPages(m_writtenPages, c.frame.fbp * 32u, c.frame.fbw, fpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+        if (zWrite)
+            markPages(m_writtenPages, c.zbuf.zbp * 32u, c.frame.fbw, zpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+    }
+    // the draw's state: consecutive equal ones share an entry
+    if (m_states.empty() || std::memcmp(&m_states.back(), &st, sizeof(st)) != 0) m_states.push_back(st);
+    const float stateIndex = float(m_states.size() - 1u);
+    for (Vertex &v : d.vertices) v.pos[3] = stateIndex;
+    if (!m_draws.empty() && m_draws.back().sameRun(d))
+        m_draws.back().vertices.insert(m_draws.back().vertices.end(), d.vertices.begin(), d.vertices.end());
+    else
+        m_draws.push_back(std::move(d));
+    return Add::Ok;
 }
 
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
+    static_assert(sizeof(State) == 112, "State must match native_draw.frag DrawState");
     if (m_draws.empty()) return;
     ++m_stats.groups;
+    ++native::counters().groups;
+    ++native::counters().ended[std::min<uint32_t>(native::counters().endReason.exchange(4u), 4u)];
+    const uint64_t callsBefore = m_stats.drawCalls;
     const Target t = m_target;
     // the frame's first group with shadows: the whole frame (the ground gets its shadows first)
     const bool ground = m_shadow.groundPending && t.zbp != ~0u && m_shadow.frame[0] <= m_shadow.frame[2] &&
@@ -769,53 +964,78 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
         cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
         cmd.set_cull_mode(VK_CULL_MODE_NONE);
+        // the draws' GS states, and VRAM for their texels
+        BufferCreateInfo sinfo{};
+        sinfo.size = m_states.size() * sizeof(State);
+        sinfo.domain = BufferDomain::Host;
+        sinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        BufferHandle states = impl.device.create_buffer(sinfo, m_states.data());
         for (const Draw &d : m_draws)
         {
+            const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];
+            const int32_t sx1 = std::min(d.scissor[2], m_rect[2]) - m_rect[0], sy1 = std::min(d.scissor[3], m_rect[3]) - m_rect[1];
+            if (sx0 > sx1 || sy0 > sy1) continue;
             const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
             std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
             bindShadow();
             cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
                             d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
-            const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];
-            const int32_t sx1 = std::min(d.scissor[2], m_rect[2]) - m_rect[0], sy1 = std::min(d.scissor[3], m_rect[3]) - m_rect[1];
-            if (sx0 > sx1 || sy0 > sy1) continue;
-            for (uint32_t s = 0; s < samples; ++s)
-            {
-                float ox, oy;
-                samplePosition(s, pass.sampling_rate_x_log2, pass.sampling_rate_y_log2, ox, oy);
-                DrawPush push = d.push;
-                push.offset[0] = 0.5f - ox - float(m_rect[0]);
-                push.offset[1] = 0.5f - oy - float(m_rect[1]);
-                push.scale[0] = 2.0f / float(w);
-                push.scale[1] = 2.0f / float(h);
-                cmd.set_viewport({0.0f, float(s * h), float(w), float(h), 0.0f, 1.0f});
-                cmd.set_scissor({{sx0, int32_t(s * h) + sy0}, {uint32_t(sx1 - sx0 + 1), uint32_t(sy1 - sy0 + 1)}});
-                for (uint32_t passIndex = 1; passIndex <= (d.alphaPass ? 2u : 1u); ++passIndex)
+            cmd.set_storage_buffer(0, 3, *pass.vram);
+            cmd.set_storage_buffer(0, 4, *states);
+            ++m_stats.runs;
+            const bool depth = t.zbp != ~0u;
+            // One part of the run: colour (blended or not), then alpha where blending keeps it out of the first
+            // pass. fail: the pixels that fail the alpha test (they still write what AFAIL keeps).
+            const auto part = [&](DrawPush push, bool fail, bool writeRgb, bool writeAlpha, bool writeZ) {
+                const bool colour = writeRgb && d.blend.writeColor;
+                for (uint32_t passIndex = 1; passIndex <= ((d.alphaPass && writeAlpha) ? 2u : 1u); ++passIndex)
                 {
                     const bool second = passIndex == 2u;
-                    push.pass = (d.blend.blend && !second) ? 1u : 0u;
+                    push.pass = ((d.blend.blend && !second) ? 1u : 0u) | (fail ? 2u : 0u);
                     cmd.push_constants(&push, 0, sizeof(push));
-                    cmd.set_depth_test(d.depthTest || d.depthWrite, d.depthWrite && !second);
-                    cmd.set_depth_compare(second && d.depthWrite ? VK_COMPARE_OP_GREATER_OR_EQUAL : d.depthCompare);
+                    cmd.set_depth_test(depth && (d.depthTest || (writeZ && !second)), depth && writeZ && !second);
+                    cmd.set_depth_compare(second && writeZ ? VK_COMPARE_OP_GREATER_OR_EQUAL : d.depthCompare);
+                    uint32_t mask = 0;
                     if (second)
                     {
                         cmd.set_blend_enable(false);
-                        cmd.set_color_write_mask(VK_COLOR_COMPONENT_A_BIT);
+                        mask = VK_COLOR_COMPONENT_A_BIT;
                     }
                     else
                     {
-                        cmd.set_blend_enable(d.blend.blend);
-                        if (d.blend.blend)
+                        cmd.set_blend_enable(d.blend.blend && colour);
+                        if (d.blend.blend && colour)
                         {
                             cmd.set_blend_factors(d.blend.src, VK_BLEND_FACTOR_ZERO, d.blend.dst, VK_BLEND_FACTOR_ONE);
                             cmd.set_blend_op(d.blend.op, VK_BLEND_OP_ADD);
                         }
-                        uint32_t mask = d.blend.writeColor ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) : 0u;
-                        if (!d.blend.blend && t.fpsm == kCT32) mask |= VK_COLOR_COMPONENT_A_BIT;   // unblended: alpha with colour
-                        cmd.set_color_write_mask(mask);
+                        if (colour) mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                        if (!d.blend.blend && writeAlpha && t.fpsm == kCT32) mask |= VK_COLOR_COMPONENT_A_BIT;   // unblended: alpha with colour
                     }
+                    if (!mask && !(writeZ && !second)) continue;   // nothing to write
+                    cmd.set_color_write_mask(mask);
                     cmd.draw(uint32_t(d.vertices.size()));
+                    ++m_stats.drawCalls;
                 }
+            };
+            for (uint32_t s = 0; s < samples; ++s)
+            {
+                float ox, oy;
+                samplePosition(s, pass.sampling_rate_x_log2, pass.sampling_rate_y_log2, ox, oy);
+                DrawPush push{};
+                push.offset[0] = 0.5f - ox - float(m_rect[0]);
+                push.offset[1] = 0.5f - oy - float(m_rect[1]);
+                push.scale[0] = 2.0f / float(w);
+                push.scale[1] = 2.0f / float(h);
+                push.vramWords = pass.vram_size / 4u;
+                cmd.set_viewport({0.0f, float(s * h), float(w), float(h), 0.0f, 1.0f});
+                cmd.set_scissor({{sx0, int32_t(s * h) + sy0}, {uint32_t(sx1 - sx0 + 1), uint32_t(sy1 - sy0 + 1)}});
+                // What passes the alpha test first (it writes Z), then what fails it: FB_ONLY colour and alpha
+                // without Z, ZB_ONLY Z alone, RGB_ONLY colour alone.
+                if (d.passPart) part(push, false, true, true, d.depthWrite);
+                if (d.failMode == 1u) part(push, true, true, true, false);
+                else if (d.failMode == 2u) part(push, true, false, false, d.depthWrite);
+                else if (d.failMode == 3u) part(push, true, true, false, false);
             }
         }
         cmd.end_render_pass();
@@ -837,6 +1057,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         cmd.push_constants(&vp, 0, sizeof(vp));
         cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
     });
+    native::counters().drawCalls += m_stats.drawCalls - callsBefore;
     m_draws.clear();
+    m_states.clear();
+    m_texPages.reset();
+    m_writtenPages.reset();
 }
 } // namespace ps2x::gs

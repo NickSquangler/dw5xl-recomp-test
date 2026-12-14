@@ -1,12 +1,18 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "data_structures.h"
+#include "swizzle_utils.h"
 // The GS's texture function, fog, alpha test and output for one natively drawn batch (see native_draw.vert).
 layout(location = 0) noperspective in vec4 vColor;
 layout(location = 1) noperspective in vec4 vSTQF;
 layout(location = 2) in vec3 vNormal;
 layout(location = 3) in float vNormalLength;
 layout(location = 4) in vec3 vView;
+layout(location = 5) flat in uint vState;
 
-layout(set = 0, binding = 0) uniform sampler2D uTexture;
+layout(set = 0, binding = 0) uniform sampler2D uTexture;   // an HD replacement (flags bit 20); else VRAM texels
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // phase 2: the characters' shadow map (flags bit 17)
 layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // strength, ground bias, texel, character bias
 
@@ -27,28 +33,134 @@ float shadow_lit()   // 1 in the light, 0 fully in a shadow
 	return 1.0 - covered / 9.0;
 }
 
+layout(std430, set = 0, binding = 3) readonly buffer VRAM { uint data[]; } vram;
+
+// One draw's GS state (NativeRenderer's DrawState).
+struct DrawState
+{
+	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11-12 WMS, 13-14 blend
+	                    // factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows, 18 world lighting (the vertex
+	                    // colour is the program's input colour), 19 world drawn after the ground pass: shadowed as the
+	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT
+	uint alpha_ref;
+	float fix;          // FIX / 128
+	uint fog_color;
+	vec2 texel_scale;   // 1 / (texture size * 16)
+	uint tex0;          // TBP0 (14), TBW (6), PSM (6), TW (4)
+	uint tex1;          // TH (4), CBP (14), CPSM (4), AEM (1)
+	uint texa;          // TA0 (8), TA1 (8)
+	uint region_u;      // MINU (10), MAXU (10)
+	uint region_v;      // MINV (10), MAXV (10)
+	uint pad;
+	vec4 light;         // per-pixel lighting: the view-space light direction
+	vec4 light_color;
+	vec4 ambient;
+	vec4 max_color;
+};
+layout(std430, set = 0, binding = 4) readonly buffer States { DrawState s[]; } states;
+
 layout(push_constant) uniform Registers
 {
 	vec2 offset;
 	vec2 scale;
-	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11 clamp S, 12 clamp T,
-	                    // 13-14 blend factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows,
-	                    // 18 world lighting (the vertex colour is the program's input colour),
-	                    // 19 world drawn after the ground pass: shadowed as the ground is
-	uint alpha_ref;
-	float fix;          // FIX / 128
-	uint fog_color;
-	vec2 texel_scale;
-	uint pass;
-	vec4 light;
-	vec4 light_color;
-	vec4 ambient;
-	vec4 max_color;
+	uint pass;          // bit 0: blending pass (colour, the blend factor in alpha); bit 1: the part that FAILS the
+	                    // alpha test (AFAIL modes), else the part that passes
+	uint vram_words;    // words per VRAM copy
 } registers;
 
 layout(location = 0) out vec4 FragColor;
 
-bool flag(uint bit) { return (registers.flags & (1u << bit)) != 0u; }
+#define ST states.s[vState]
+bool flag(uint bit) { return (ST.flags & (1u << bit)) != 0u; }
+
+uint vram_byte(uint i) { return (vram.data[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu; }
+uint vram_half(uint i) { return (vram.data[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu; }
+
+uint expand16(uint c, uint ta0, uint ta1, bool aem)
+{
+	uint r = (c & 31u) << 3u, g = ((c >> 5u) & 31u) << 3u, b = ((c >> 10u) & 31u) << 3u;
+	uint a = (c & 0x8000u) != 0u ? ta1 : ((aem && (c & 0x7fffu) == 0u) ? 0u : ta0);
+	return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+// The CLUT entry straight from VRAM (CSM1 layout at CBP), 32 bits.
+uint clut_color(uint index, bool wide, uint cbp, uint cpsm, uint ta0, uint ta1, bool aem)
+{
+	uint x, y;
+	if (wide)
+	{
+		uint p = (index & ~0x18u) | ((index & 0x08u) << 1u) | ((index & 0x10u) >> 1u);
+		x = p & 15u; y = p >> 4u;
+	}
+	else
+	{
+		x = index & 7u; y = index >> 3u;
+	}
+	uint mask = registers.vram_words * 4u - 1u;
+	if (cpsm == PSMCT32 || cpsm == PSMCT24)
+		return vram.data[swizzle_PS2(x, y, cbp, 1u, PSMCT32, mask)];
+	return expand16(vram_half(swizzle_PS2(x, y, cbp, 1u, cpsm, mask)), ta0, ta1, aem);
+}
+
+// One texel (integer texel coordinates, already wrapped), RGBA 0..255.
+vec4 texel(ivec2 p)
+{
+	uint tbp = ST.tex0 & 0x3fffu, tbw = (ST.tex0 >> 14u) & 63u, psm = (ST.tex0 >> 20u) & 63u;
+	uint cbp = (ST.tex1 >> 4u) & 0x3fffu, cpsm = (ST.tex1 >> 18u) & 15u;
+	bool aem = ((ST.tex1 >> 22u) & 1u) != 0u;
+	uint ta0 = ST.texa & 255u, ta1 = (ST.texa >> 8u) & 255u;
+	uint mask = registers.vram_words * 4u - 1u;
+	uint x = uint(p.x), y = uint(p.y), c;
+	if (psm == PSMT8)
+		c = clut_color(vram_byte(swizzle_PS2(x, y, tbp, tbw, PSMT8, mask)), true, cbp, cpsm, ta0, ta1, aem);
+	else if (psm == PSMT4)
+	{
+		uint n = swizzle_PS2(x, y, tbp, tbw, PSMT4, mask);
+		c = clut_color((vram_byte(n >> 1u) >> ((n & 1u) * 4u)) & 15u, false, cbp, cpsm, ta0, ta1, aem);
+	}
+	else if (psm == PSMT8H)
+		c = clut_color(vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 24u, true, cbp, cpsm, ta0, ta1, aem);
+	else if (psm == PSMT4HL)
+		c = clut_color((vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 24u) & 15u, false, cbp, cpsm, ta0, ta1, aem);
+	else if (psm == PSMT4HH)
+		c = clut_color(vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 28u, false, cbp, cpsm, ta0, ta1, aem);
+	else if (psm == PSMCT16 || psm == PSMCT16S)
+		c = expand16(vram_half(swizzle_PS2(x, y, tbp, tbw, psm, mask)), ta0, ta1, aem);
+	else
+	{
+		c = vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)];
+		if (psm == PSMCT24)
+			c = (c & 0xffffffu) | (((aem && (c & 0xffffffu) == 0u) ? 0u : ta0) << 24u);
+	}
+	return vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, c >> 24u);
+}
+
+// GS wrap modes on an integer texel coordinate: 0 repeat, 1 clamp, 2 region clamp, 3 region repeat.
+int wrap(int v, uint mode, int size, uint region)
+{
+	int lo = int(region & 1023u), hi = int((region >> 10u) & 1023u);
+	if (mode == 0u) return v & (size - 1);
+	if (mode == 1u) return clamp(v, 0, size - 1);
+	if (mode == 2u) return clamp(v, lo, hi);
+	return (v & lo) | hi;
+}
+
+vec4 sample_vram(vec2 t)   // t in texels
+{
+	ivec2 size = ivec2(1) << ivec2(int((ST.tex0 >> 26u) & 15u), int(ST.tex1 & 15u));
+	uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
+	if (!flag(21))
+	{
+		ivec2 p = ivec2(floor(t));
+		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u), wrap(p.y, wmt, size.y, ST.region_v)));
+	}
+	vec2 f = t - 0.5;
+	ivec2 p = ivec2(floor(f));
+	vec2 w = f - vec2(p);
+	int x0 = wrap(p.x, wms, size.x, ST.region_u), x1 = wrap(p.x + 1, wms, size.x, ST.region_u);
+	int y0 = wrap(p.y, wmt, size.y, ST.region_v), y1 = wrap(p.y + 1, wmt, size.y, ST.region_v);
+	return mix(mix(texel(ivec2(x0, y0)), texel(ivec2(x1, y0)), w.x), mix(texel(ivec2(x0, y1)), texel(ivec2(x1, y1)), w.x), w.y);
+}
 
 void main()
 {
@@ -59,26 +171,36 @@ void main()
 		// at the corners (N: the interpolated normal at the corners' length, as the game's weighted normals).
 		float len = length(vNormal);
 		vec3 n = len > 1e-6 ? vNormal * (vNormalLength / len) : vec3(0.0);
-		float nl = max(dot(n, registers.light.xyz), 0.0);
+		float nl = max(dot(n, ST.light.xyz), 0.0);
 		if (flag(17) && !flag(19))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
 		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
-			cv.rgb = min(floor(cv.rgb * (registers.ambient.rgb + registers.light_color.rgb * nl)), registers.max_color.rgb);
+			cv.rgb = min(floor(cv.rgb * (ST.ambient.rgb + ST.light_color.rgb * nl)), ST.max_color.rgb);
 		else
-			cv.rgb = floor(min(registers.light_color.rgb * nl + registers.ambient.rgb, registers.max_color.rgb) + 0.5);
+			cv.rgb = floor(min(ST.light_color.rgb * nl + ST.ambient.rgb, ST.max_color.rgb) + 0.5);
 	}
 	vec4 c = cv;
 	if (flag(0))
 	{
 		// As paraLLEl-GS's ubershader (sample_texture): coordinates in the PS2 texture's texels, clamped to the
 		// texel centres, snapped to 1/16 texel; an HD replacement is sampled at the same place.
-		vec2 size = 1.0 / (registers.texel_scale * 16.0);
+		vec2 size = 1.0 / (ST.texel_scale * 16.0);
 		vec2 t = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * size;
-		if (flag(11)) t.x = clamp(t.x, 0.5, size.x - 0.5);
-		if (flag(12)) t.y = clamp(t.y, 0.5, size.y - 0.5);
-		t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
-		vec4 ct = roundEven(textureLod(uTexture, t / size, 0.0) * 255.0);
-		uint tfx = (registers.flags >> 1u) & 3u;
+		vec4 ct;
+		if (flag(20))
+		{
+			// an HD replacement, sampled where the PS2 texture would be (clamped to the texel centres)
+			if (((ST.flags >> 11u) & 3u) == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);
+			if (((ST.flags >> 22u) & 3u) == 1u) t.y = clamp(t.y, 0.5, size.y - 0.5);
+			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
+			ct = roundEven(textureLod(uTexture, t / size, 0.0) * 255.0);
+		}
+		else
+		{
+			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;   // snapped to 1/16 texel as the GS
+			ct = roundEven(sample_vram(t));
+		}
+		uint tfx = (ST.flags >> 1u) & 3u;
 		bool tcc = flag(3);
 		if (tfx == 0u)
 		{
@@ -103,15 +225,15 @@ void main()
 	if (flag(4))
 	{
 		float f = floor(vSTQF.w * 255.0 + 0.5);
-		vec3 fog = vec3(unpackUnorm4x8(registers.fog_color).rgb) * 255.0;
+		vec3 fog = vec3(unpackUnorm4x8(ST.fog_color).rgb) * 255.0;
 		c.rgb = floor(fog + (c.rgb - fog) * f * (1.0 / 256.0) + 0.5);
 	}
 
 	if (flag(6))
 	{
-		uint a = uint(c.a), ref = registers.alpha_ref;
+		uint a = uint(c.a), ref = ST.alpha_ref;
 		bool pass;
-		switch ((registers.flags >> 7u) & 7u)
+		switch ((ST.flags >> 7u) & 7u)
 		{
 		case 0u: pass = false; break;
 		case 1u: pass = true; break;
@@ -122,15 +244,17 @@ void main()
 		case 6u: pass = a > ref; break;
 		default: pass = a != ref; break;
 		}
-		if (!pass)
-			discard;
+		if (pass == ((registers.pass & 2u) != 0u))
+			discard;   // each pass draws its part: what passes the test, or (AFAIL modes) what fails it
 	}
+	else if ((registers.pass & 2u) != 0u)
+		discard;
 
 	float stored_alpha = flag(10) ? float(uint(c.a) | 0x80u) : c.a;
-	if (registers.pass == 1u)
+	if ((registers.pass & 1u) != 0u)
 	{
 		// blending pass: the colour, and the blend factor in alpha (alpha written by the second pass)
-		float factor = ((registers.flags >> 13u) & 3u) == 2u ? registers.fix : c.a / 128.0;
+		float factor = ((ST.flags >> 13u) & 3u) == 2u ? ST.fix : c.a / 128.0;
 		FragColor = vec4(c.rgb / 255.0, min(factor, 1.0));
 	}
 	else
