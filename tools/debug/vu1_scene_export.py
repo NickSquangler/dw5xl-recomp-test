@@ -6,8 +6,9 @@ usage: scene_export.py <capture prefix> <out.gltf>   (reads <prefix>.N.code/.dat
 Game-derived output: keep it local."""
 import glob, json, struct, sys, base64, numpy as np
 
-DA28 = {0x8d905f87f3bcba9d, 0xfb6ec66cb41b245f, 0xec79aa0410a94ef6}
-ACTOR = {0xc93b67a8d567d56f, 0x8c315034cbd43ebc}   # battle actor program at 0x0800
+# A program is recognised by its own code, whatever else the 16 KB microcode image holds.
+DA28 = (0x0010, 0x0950, 0x0064f9db3e75f3eb)     # characters/soldiers: entry, code range, FNV-1a of that range
+ACTOR = (0x0800, 0x0c50, 0x8bdbf87a5cdf5932)    # scenery ("battle actor" in the lift tables)
 
 def fnv(b):
     h = 1469598103934665603
@@ -79,16 +80,17 @@ def main(prefix, out):
     for code_file in sorted(glob.glob(prefix + '.*.code'), key=lambda f: int(f.rsplit('.', 2)[1])):
         stem = code_file[:-5]
         code = open(code_file, 'rb').read()
-        h = fnv(code)
-        if h not in DA28 and h not in ACTOR: continue
+        isDa28 = fnv(code[DA28[0]:DA28[1]]) == DA28[2]
+        isActor = fnv(code[ACTOR[0]:ACTOR[1]]) == ACTOR[2]
+        if not (isDa28 or isActor): continue
         st = open(stem + '.state', 'rb').read(); d = open(stem + '.data', 'rb').read()
         try: tick = struct.unpack('<Q', open(stem + '.tick', 'rb').read())[0]
         except OSError: tick = 0
         vf = np.array(struct.unpack_from('<128f', st, 0)).reshape(32, 4)
         off = (512 + 64 + 16 + 16 + 16 + 8 + 6 + 3) // 4 * 4; top, = struct.unpack_from('<I', st, off)
         pc, = struct.unpack_from('<I', st, 512 + 64 + 16 + 16)
-        if h in DA28 and pc == 0x10: m = run_mesh(d, top, vf)
-        elif h in ACTOR and pc == 0x800: m = actor_mesh(d, top, vf)
+        if isDa28 and pc == DA28[0]: m = run_mesh(d, top, vf)
+        elif isActor and pc == ACTOR[0]: m = actor_mesh(d, top, vf)
         else: continue
         if m[4]: meshes.append(m + (tick,)); ticks[tick] = ticks.get(tick, 0) + 1
     if not meshes:

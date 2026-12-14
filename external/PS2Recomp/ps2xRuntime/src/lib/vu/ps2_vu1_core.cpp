@@ -2089,6 +2089,26 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         static const bool s_capKey = ps2x::capture_key::requested("PS2X_VU1_RUN_CAPTURE_FROM");
         static const uint32_t s_capCount = std::getenv("PS2X_VU1_RUN_CAPTURE_COUNT") ? static_cast<uint32_t>(std::strtoul(std::getenv("PS2X_VU1_RUN_CAPTURE_COUNT"), nullptr, 0)) : 8u;
         static uint32_t s_captured = 0u;
+        // Issue 101: runs per field while an F11 capture is armed or running (checks that every run is seen).
+        if (s_capKey)
+        {
+            static uint64_t s_field = UINT64_MAX;
+            static uint32_t s_fieldRuns = 0u, s_fieldCaptured = 0u, s_capturedAtStart = 0u;
+            const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
+            if (tick != s_field)
+            {
+                const uint64_t start = ps2x::capture_key::startTick().load(std::memory_order_acquire);
+                if (s_field != UINT64_MAX && start != UINT64_MAX && s_field + 2u >= start &&
+                    s_field < start + ps2x::capture_key::length() + 2u)
+                    std::fprintf(stderr, "[vu1capture] field %llu: %u runs, %u captured\n",
+                                 static_cast<unsigned long long>(s_field), s_fieldRuns, s_captured - s_capturedAtStart);
+                s_field = tick;
+                s_fieldRuns = 0u;
+                s_capturedAtStart = s_captured;
+                (void)s_fieldCaptured;
+            }
+            ++s_fieldRuns;
+        }
         if (s_captured < s_capCount && (s_capPc < 0 || static_cast<uint32_t>(s_capPc) == m_state.pc) &&
             [&] {
                 const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
