@@ -583,6 +583,14 @@ void benchFast(const std::string &prefix, int count, int iterations)
             vl::setFastOverride(-1);
             vl::setEnabledOverride(-1);
         }
+        // Issue 101: PS2X_BENCH_GIF_DUMP=<prefix> keeps each run's XGKICK packets (<prefix>.N.gif, game data) for
+        // tools/debug/vu1_da28_check.py.
+        if (const char *gifPrefix = std::getenv("PS2X_BENCH_GIF_DUMP"))
+            if (FILE *g = std::fopen((std::string(gifPrefix) + "." + std::to_string(capture) + ".gif").c_str(), "wb"))
+            {
+                std::fwrite(gif[0].data(), 1, gif[0].size(), g);
+                std::fclose(g);
+            }
         const VU1State &e = endState[0], &f = endState[1];
         const bool same = std::memcmp(e.vf, f.vf, sizeof(e.vf)) == 0 && std::memcmp(e.vi, f.vi, sizeof(e.vi)) == 0 &&
                           std::memcmp(e.acc, f.acc, sizeof(e.acc)) == 0 && e.q == f.q && e.i == f.i &&

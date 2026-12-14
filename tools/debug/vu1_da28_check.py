@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Issue 101 phase 0: decode the da28 (characters/soldiers) VU1 program's inputs from captured runs and check them
-against the GIF packets the program sent (benchfast TEMP_GIF_DUMP output). Game data stays local."""
+against the GIF packets the program sent. Game data stays local.
+usage: PS2X_BENCH_GIF_DUMP=<gifprefix> dw5xl_vu1_lift_test benchfast <prefix> <n> 1
+       vu1_da28_check.py <prefix> <gifprefix> <n>"""
 import struct, sys, numpy as np
 
 def load(cap, gif):
