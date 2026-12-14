@@ -49,6 +49,7 @@
 #include "capture_key.h"
 #include "nis_present.h"
 #include "runtime/ps2_present_feedback.h"
+#include "runtime/host_window.h"
 
 namespace ps2_stubs
 {
@@ -1551,7 +1552,7 @@ PS2Runtime::~PS2Runtime()
             m_debugUiInitialized = false;
         }
 
-        if (IsWindowReady())
+        if (ps2x::host::ready())
         {
             CloseWindow();
         }
@@ -1978,9 +1979,9 @@ bool PS2Runtime::initialize(const char *title)
             std::fprintf(stderr, "[window] vsync %s (%s)\n", vsyncOn ? "on" : "off", vsyncSource);
         }
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
-        ps2x::present_feedback::start(GetWindowHandle()); // DW5XL-DEBUG issue 023 3S: PS2X_PRESENT_LOG
-        if (loadFullscreenSetting() && !IsWindowHidden())   // issue 023 3S: display=fullscreen (borderless)
-            ToggleBorderlessWindowed();
+        ps2x::present_feedback::start(ps2x::host::nativeHandle()); // DW5XL-DEBUG issue 023 3S: PS2X_PRESENT_LOG
+        if (loadFullscreenSetting() && !ps2x::host::hidden())   // issue 023 3S: display=fullscreen (borderless)
+            ps2x::host::toggleBorderless();
         InitAudioDevice();
         // DW5XL-DEBUG (issue 025): PS2X_MUTE=1 silences the output for test runs where no silent sink exists
         // (Windows); the audio device and stream keep running exactly as in normal play, only the volume is 0.
@@ -4017,9 +4018,9 @@ void PS2Runtime::run()
         const float aspectHeight = static_cast<float>(std::max<uint32_t>(1u, displayHeight));
         const float pictureShape = s_pictureShape.load(std::memory_order_relaxed);   // DW5XL issue 047
         const float aspectWidth = pictureShape > 0.0f ? aspectHeight * pictureShape : static_cast<float>(std::max<uint32_t>(1u, displayWidth));
-        // DW5XL issue 047: the real window. GetScreenWidth() already holds a size asked for, which the window manager may refuse.
-        const float screenWidth = static_cast<float>(GetRenderWidth());
-        const float screenHeight = static_cast<float>(GetRenderHeight());
+        // DW5XL issue 047: the real window. ps2x::host::screenWidth() already holds a size asked for, which the window manager may refuse.
+        const float screenWidth = static_cast<float>(ps2x::host::renderWidth());
+        const float screenHeight = static_cast<float>(ps2x::host::renderHeight());
         const float scale = std::min(screenWidth / aspectWidth, screenHeight / aspectHeight);
         const float dstWidth = aspectWidth * scale;
         const float dstHeight = aspectHeight * scale;
@@ -4099,7 +4100,7 @@ void PS2Runtime::run()
         // with F2 too; PS2X_FPS=1 turns it on for a run.
         static const bool s_showFpsInit = [this]() { m_showFps.store(loadShowFpsSetting(), std::memory_order_relaxed); return true; }();
         (void)s_showFpsInit;
-        if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::FpsOverlay)))
+        if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::FpsOverlay)))
         {
             setShowFps(!showFps());
             ps2x::settings::saveText("show_fps", showFps() ? "on" : "off");
@@ -4107,7 +4108,7 @@ void PS2Runtime::run()
         const bool s_showFpsOverlay = showFps();
         // F11: developer capture (capture_key.h), only when a recorder waits for the key.
         static const bool s_captureKey = ps2x::capture_key::anyRequested();
-        if (s_captureKey && IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::Capture)))
+        if (s_captureKey && ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::Capture)))
         {
             const uint64_t now = eeScheduler().currentVSyncTick();
             if (ps2x::capture_key::start(now))
@@ -4118,14 +4119,14 @@ void PS2Runtime::run()
         }
         // F8: build ID and game tick, to match screenshots with logs (off by default).
         static bool s_showBuildOverlay = false;
-        if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::BuildOverlay)))
+        if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::BuildOverlay)))
         {
             s_showBuildOverlay = !s_showBuildOverlay;
         }
         // F4 cycles native/2x/4x output; F3 cycles the anti-aliasing choice (1-16 samples
         // per output pixel). The two are independent: 2x/4x use 4/16 samples to build the
         // larger image and AA multiplies that, up to the 16-sample limit (4x: no extra AA).
-        if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::OutputScale)))
+        if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::OutputScale)))
         {
             const uint32_t current = m_gs.getResolutionScale();
             m_gs.setResolutionScale(current == 1u ? 2u : current == 2u ? 4u : 1u);
@@ -4133,7 +4134,7 @@ void PS2Runtime::run()
                 m_gs.setResolutionScale(1u);
             saveIniValue("resolution_scale", m_gs.getResolutionScale());
         }
-        if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::AntiAliasing)))
+        if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::AntiAliasing)))
         {
             s_aaChoice = s_aaChoice >= 16u ? 1u : s_aaChoice * 2u;
             m_gs.setAASamples(s_aaChoice);
@@ -4145,10 +4146,10 @@ void PS2Runtime::run()
         {
             static const std::filesystem::path s_stateDir = stateDirectory();
             const uint64_t tick = eeScheduler().currentVSyncTick();
-            const bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-            const bool loadKey = IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::LoadState));
+            const bool shift = ps2x::host::keyDown(KEY_LEFT_SHIFT) || ps2x::host::keyDown(KEY_RIGHT_SHIFT);
+            const bool loadKey = ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::LoadState));
             const std::string quick = (s_stateDir / "quick.state").string(), backup = (s_stateDir / "before-load.state").string();
-            if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::SaveState)) || ps2_host_input::scriptedKeyPress("F5", tick))
+            if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::SaveState)) || ps2_host_input::scriptedKeyPress("F5", tick))
                 requestStateWithPicture(true, quick);
             else if ((loadKey && shift) || ps2_host_input::scriptedKeyPress("SHIFT+F9", tick))
                 eeScheduler().requestState(EeScheduler::StateRequestKind::Load, backup);
@@ -4170,7 +4171,7 @@ void PS2Runtime::run()
         static float s_vsyncRate = 0.0f;
         static float s_gameFps = 0.0f;
         static float s_maxFrameMs = 0.0f; // worst host frame in the HUD window
-        s_maxFrameMs = std::max(s_maxFrameMs, GetFrameTime() * 1000.0f);
+        s_maxFrameMs = std::max(s_maxFrameMs, ps2x::host::frameTime() * 1000.0f);
 
         const auto nowFps = std::chrono::steady_clock::now();
         const float elapsedFps = std::chrono::duration<float>(nowFps - s_lastFpsTime).count();
@@ -4212,7 +4213,7 @@ void PS2Runtime::run()
                 static const bool s_hudLog = [] { const char *v = std::getenv("PS2X_HUD_LOG"); return v && *v && *v != '0'; }();
                 if (s_hudLog)
                     std::fprintf(stderr, "[hud] tick=%llu fps=%.1f vsync=%.1f frameMs=%.1f maxFrameMs=%.1f\n",
-                                 static_cast<unsigned long long>(currentVsync), s_gameFps, s_vsyncRate, GetFrameTime() * 1000.0f, s_maxFrameMs);
+                                 static_cast<unsigned long long>(currentVsync), s_gameFps, s_vsyncRate, ps2x::host::frameTime() * 1000.0f, s_maxFrameMs);
             }
             s_stateLoads = stateLoads;
             s_lastVsyncTick = tick;
@@ -4223,7 +4224,7 @@ void PS2Runtime::run()
             s_maxFrameMs = 0.0f;
         }
 
-        if (s_showFpsOverlay && !IsWindowHidden())
+        if (s_showFpsOverlay && !ps2x::host::hidden())
         {
             const uint32_t aaNow = m_gs.getAASamples();
             const char *fpsText = TextFormat("FPS: %.0f  |  VSync: %.1f  |  Output: %ux (%ux%u)  |  AA: %ux%s",
@@ -4236,7 +4237,7 @@ void PS2Runtime::run()
                                     (s_gameFps >= 25.0f && s_vsyncRate >= 25.0f) ? YELLOW : RED;
             DrawText(fpsText, 16, 13, kFontSize, statColor);
         }
-        if (s_showBuildOverlay && !IsWindowHidden())
+        if (s_showBuildOverlay && !ps2x::host::hidden())
         {
             const char *buildText = TextFormat("Build: %s  |  Tick: %llu",
                 m_buildId.empty() ? "unknown" : m_buildId.c_str(), static_cast<unsigned long long>(currentVsync));
@@ -4247,11 +4248,11 @@ void PS2Runtime::run()
         }
         // Issue 027 v3: the result of F5 / F9 for a few seconds, centred at the bottom of the window. While a host screen
         // pauses the game (027 v4: the states menu), that screen shows it in its own help line.
-        if (const std::string message = stateMessage(); !message.empty() && !IsWindowHidden() && !eeScheduler().hostPaused())
+        if (const std::string message = stateMessage(); !message.empty() && !ps2x::host::hidden() && !eeScheduler().hostPaused())
         {
             constexpr int kFontSize = 22;
             const int textW = MeasureText(message.c_str(), kFontSize);
-            const int x = (GetRenderWidth() - textW) / 2, y = GetRenderHeight() - kFontSize - 40;
+            const int x = (ps2x::host::renderWidth() - textW) / 2, y = ps2x::host::renderHeight() - kFontSize - 40;
             DrawRectangle(x - 12, y - 7, textW + 24, kFontSize + 14, Fade(BLACK, 0.75f));
             DrawText(message.c_str(), x, y, kFontSize, WHITE);
         }

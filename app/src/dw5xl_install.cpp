@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include "runtime/hotkeys.h"
+#include "runtime/host_window.h"
 
 namespace fs = std::filesystem;
 using namespace dw5xl::setup;
@@ -208,7 +209,7 @@ const DiscSpec &dw5Disc() { return kSupportedDiscs[1]; }
 
 bool overlayWanted()
 {
-    if (IsKeyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::Discs)))
+    if (ps2x::host::keyPressed(ps2x::hotkeys::key(ps2x::hotkeys::Action::Discs)))
         g_discsWindow = !g_discsWindow;
     return g_discWait.waiting() || g_discsWindow || (g_panel && g_panel->running());
 }
@@ -227,7 +228,7 @@ void drawOverlay()
             g_panel->dropped(fromUtf8(files.paths[0]));
         UnloadDroppedFiles(files);
     }
-    const ImVec2 screen{float(GetScreenWidth()), float(GetScreenHeight())};
+    const ImVec2 screen{float(ps2x::host::screenWidth()), float(ps2x::host::screenHeight())};
     ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_Appearing);
     bool open = true;

@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "runtime/host_window.h"
 
 namespace ps2x_dev
 {
@@ -182,7 +183,7 @@ namespace ps2_host_input
     void hideGameButtonsUntilRelease(uint16_t mask) { gHideUntilRelease.fetch_or(mask); }
     void tapGameButtons(uint16_t mask)
     {
-        const double now = IsWindowReady() ? GetTime() : 0.0;
+        const double now = ps2x::host::ready() ? ps2x::host::time() : 0.0;
         std::lock_guard<std::mutex> sampleLock(gSampleMutex);   // a script reads the inputs on the game's thread
         for (unsigned bit = 0; bit < 16; ++bit)
             if (mask & (1u << bit)) gTapUntil[bit] = now + 0.1;
@@ -266,7 +267,7 @@ namespace ps2_host_input
     static void readInputs(uint64_t vsyncTick)
     {
         initScript();
-        if (!IsWindowReady() && !gScripted) return;
+        if (!ps2x::host::ready() && !gScripted) return;
         bool verdite, gameplay, captured;
         {
             std::lock_guard<std::mutex> lock(gMutex);
@@ -274,12 +275,12 @@ namespace ps2_host_input
             gameplay = gState.gameplay;
             captured = gState.captured;
         }
-        const bool focused = gScripted || (IsWindowReady() && IsWindowFocused());
-        const double now = IsWindowReady() ? GetTime() : 0.0;
+        const bool focused = gScripted || (ps2x::host::ready() && ps2x::host::focused());
+        const double now = ps2x::host::ready() ? ps2x::host::time() : 0.0;
         uint16_t pressed = 0;
         std::array<uint8_t, 4> sticks{128, 128, 128, 128};
         auto key = [&](int code, const char *name) {
-            return focused && (gScripted ? scriptedDown(name, vsyncTick) : (IsWindowReady() && IsKeyDown(code)));
+            return focused && (gScripted ? scriptedDown(name, vsyncTick) : (ps2x::host::ready() && ps2x::host::keyDown(code)));
         };
         auto bind = [&](bool down, uint16_t mask) { if (down) pressed |= mask; };
         bind(key(KEY_UP, "UP") || key(KEY_W, "W"), PAD_UP);
@@ -317,7 +318,7 @@ namespace ps2_host_input
         if (focused && !gScripted)
         {
             for (int index = 0; index < 4; ++index)
-                if (IsGamepadAvailable(index)) { gamepad = index; break; }
+                if (ps2x::host::gamepadAvailable(index)) { gamepad = index; break; }
         }
         if (gamepad >= 0)
         {
@@ -331,12 +332,12 @@ namespace ps2_host_input
                 {GAMEPAD_BUTTON_MIDDLE_RIGHT, PAD_START},
                 {GAMEPAD_BUTTON_LEFT_THUMB, PAD_L3}, {GAMEPAD_BUTTON_RIGHT_THUMB, PAD_R3}
             };
-            for (const auto &button : buttons) bind(IsGamepadButtonDown(gamepad, button.first), button.second);
-            padBack = IsGamepadButtonDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT);
-            sticks[0] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X));
-            sticks[1] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y));
-            sticks[2] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X));
-            sticks[3] = stickByte(GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y));
+            for (const auto &button : buttons) bind(ps2x::host::gamepadDown(gamepad, button.first), button.second);
+            padBack = ps2x::host::gamepadDown(gamepad, GAMEPAD_BUTTON_MIDDLE_LEFT);
+            sticks[0] = stickByte(ps2x::host::gamepadAxis(gamepad, GAMEPAD_AXIS_RIGHT_X));
+            sticks[1] = stickByte(ps2x::host::gamepadAxis(gamepad, GAMEPAD_AXIS_RIGHT_Y));
+            sticks[2] = stickByte(ps2x::host::gamepadAxis(gamepad, GAMEPAD_AXIS_LEFT_X));
+            sticks[3] = stickByte(ps2x::host::gamepadAxis(gamepad, GAMEPAD_AXIS_LEFT_Y));
         }
         else if (gScripted)   // issue 058: the pad's Back and Start in a script, through the same rule as a real pad
         {
@@ -360,7 +361,7 @@ namespace ps2_host_input
         std::array<bool, 3> mouse{};
         const char *mouseNames[] = {"MOUSELEFT", "MOUSERIGHT", "MOUSEMIDDLE"};
         for (int index = 0; index < 3; ++index)
-            mouse[index] = focused && (gScripted ? scriptedDown(mouseNames[index], vsyncTick) : IsMouseButtonDown(index));
+            mouse[index] = focused && (gScripted ? scriptedDown(mouseNames[index], vsyncTick) : ps2x::host::mouseDown(index));
         const bool wasCaptured = captured;
         bool discardMotion = focused != gPreviousFocus || gameplay != gPreviousGameplay;
         if (!focused)
@@ -410,7 +411,7 @@ namespace ps2_host_input
                 bind(mouse[0] && !gSwallowedMouse[0], PAD_CROSS);
                 bind(mouse[1] && !gSwallowedMouse[1], PAD_CIRCLE);
                 bind(mouse[2] && !gSwallowedMouse[2], PAD_CROSS);
-                const float wheel = gScripted ? 0.0f : GetMouseWheelMove();
+                const float wheel = gScripted ? 0.0f : ps2x::host::mouseWheel();
                 bind(wheel > 0.0f, PAD_UP);
                 bind(wheel < 0.0f, PAD_DOWN);
             }
@@ -418,10 +419,11 @@ namespace ps2_host_input
         if (captured != wasCaptured) discardMotion = true;
         if (!gScripted && captured != gCursorDisabled)
         {
-            if (captured) DisableCursor(); else EnableCursor();
+            ps2x::host::setCursorCaptured(captured);
             gCursorDisabled = captured;
         }
-        Vector2 delta = gScripted ? Vector2{0.0f, 0.0f} : GetMouseDelta();
+        Vector2 delta{0.0f, 0.0f};
+        if (!gScripted) ps2x::host::mouseDelta(delta.x, delta.y);
         for (Event &event : gEvents)
         {
             if (event.name == "MOUSE" && !event.consumed && vsyncTick >= event.tick)

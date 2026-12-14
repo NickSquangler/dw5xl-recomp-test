@@ -42,6 +42,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include "runtime/host_window.h"
 
 namespace dw5xl::pcsettings { bool trace(); }   // PS2X_PCSETTINGS_TRACE (below)
 
@@ -913,21 +914,21 @@ Presses readPresses()
 {
     Presses p;
     if (ps2_host_input::scripted()) return p;         // a scripted run: only the screen's own script steps
-    auto key = [](int k) { return IsKeyPressed(k) || IsKeyPressedRepeat(k); };
+    auto key = [](int k) { return ps2x::host::keyPressed(k) || ps2x::host::keyPressedRepeat(k); };
     p.up = key(KEY_UP) || key(KEY_W); p.down = key(KEY_DOWN) || key(KEY_S);
     p.left = key(KEY_LEFT) || key(KEY_A); p.right = key(KEY_RIGHT) || key(KEY_D);
-    p.cross = IsKeyPressed(KEY_X) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_ENTER);
-    p.back = IsKeyPressed(KEY_V) || IsKeyPressed(KEY_KP_1);
+    p.cross = ps2x::host::keyPressed(KEY_X) || ps2x::host::keyPressed(KEY_SPACE) || ps2x::host::keyPressed(KEY_ENTER);
+    p.back = ps2x::host::keyPressed(KEY_V) || ps2x::host::keyPressed(KEY_KP_1);
     for (int pad = 0; pad < 4; ++pad) {
-        if (!IsGamepadAvailable(pad)) continue;
-        p.up |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
-        p.down |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
-        p.left |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
-        p.right |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
-        p.cross |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
-        p.back |= IsGamepadButtonPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_UP);
+        if (!ps2x::host::gamepadAvailable(pad)) continue;
+        p.up |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_UP);
+        p.down |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+        p.left |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+        p.right |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
+        p.cross |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+        p.back |= ps2x::host::gamepadPressed(pad, GAMEPAD_BUTTON_RIGHT_FACE_UP);
         static int s_stick = 0;                       // 0 centred, else the direction already counted
-        const float x = GetGamepadAxisMovement(pad, GAMEPAD_AXIS_LEFT_X), y = GetGamepadAxisMovement(pad, GAMEPAD_AXIS_LEFT_Y);
+        const float x = ps2x::host::gamepadAxis(pad, GAMEPAD_AXIS_LEFT_X), y = ps2x::host::gamepadAxis(pad, GAMEPAD_AXIS_LEFT_Y);
         const int dir = y < -0.5f ? 1 : y > 0.5f ? 2 : x < -0.5f ? 3 : x > 0.5f ? 4 : 0;
         if (dir != s_stick && dir) { p.up |= dir == 1; p.down |= dir == 2; p.left |= dir == 3; p.right |= dir == 4; }
         s_stick = dir;
@@ -1032,7 +1033,7 @@ bool frame(bool allowOpen)
     const std::string script = scriptAction();
     std::string shot;
     if (script.rfind("shot=", 0) == 0) shot = script.substr(5);
-    const bool esc = (IsKeyPressed(KEY_ESCAPE) && !ps2_host_input::scripted()) || script == "esc";
+    const bool esc = (ps2x::host::keyPressed(KEY_ESCAPE) && !ps2_host_input::scripted()) || script == "esc";
     const bool held = g_backHeld.exchange(false, std::memory_order_acq_rel) || script == "hold";
     const Mode mode = snapshot().mode;
     Presses p;
@@ -1041,7 +1042,7 @@ bool frame(bool allowOpen)
         p.up |= script == "up"; p.down |= script == "down"; p.left |= script == "left"; p.right |= script == "right";
         p.cross |= script == "cross"; p.back |= script == "back";
     } else if (mode == Mode::Options) {               // the game's routine does not use Cross; its Back leaves the screen
-        p.cross = IsKeyPressed(KEY_X) || IsKeyPressed(KEY_SPACE) || IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN) || script == "cross";
+        p.cross = ps2x::host::keyPressed(KEY_X) || ps2x::host::keyPressed(KEY_SPACE) || ps2x::host::gamepadPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_DOWN) || script == "cross";
         p.back = readPresses().back || script == "back";
     }
     if (mode == Mode::Closed && (esc || held) && allowOpen) openInPlay(held && !esc);
@@ -1505,10 +1506,10 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     if (gs.getResolutionScale() != gsScale) ps2x::settings::setResolutionScale(gs, gsScale);
     if (gs.getAASamples() != kSamples[s.values.antiAliasing]) ps2x::settings::setAntiAliasing(gs, kSamples[s.values.antiAliasing]);
     const bool vsync = s.values.vsync == 0;
-    if (vsync != IsWindowState(FLAG_VSYNC_HINT)) { if (vsync) SetWindowState(FLAG_VSYNC_HINT); else ClearWindowState(FLAG_VSYNC_HINT); }
+    if (vsync != ps2x::host::vsync()) ps2x::host::setVsync(vsync);
     ps2x::settings::saveText("vsync", vsync ? "on" : "off");
-    const bool full = s.values.display == 1, isFull = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE);
-    if (full != isFull && !IsWindowHidden()) ToggleBorderlessWindowed();
+    const bool full = s.values.display == 1, isFull = ps2x::host::borderless();
+    if (full != isFull && !ps2x::host::hidden()) ps2x::host::toggleBorderless();
     ps2x::settings::saveText("display", full ? "fullscreen" : "window");
     g_runtime->setShowFps(s.values.showFps == 0);
     ps2x::settings::saveText("show_fps", s.values.showFps == 0 ? "on" : "off");
@@ -1548,19 +1549,20 @@ namespace dw5xl::pcsettings {
 void sizeWindowForAspect()
 {
     static int sizedFor = -1, windowedHeight = 448;   // the height the window opens at
-    const bool full = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE), maximized = IsWindowMaximized();
+    const bool full = ps2x::host::borderless(), maximized = ps2x::host::maximized();
     const int key = full ? -2 : maximized ? -3 : int(dw5xl::widescreen::aspect());
-    if (key == sizedFor) { if (key >= 0) windowedHeight = GetRenderHeight(); return; }
+    if (key == sizedFor) { if (key >= 0) windowedHeight = ps2x::host::renderHeight(); return; }
     const bool wasNormal = sizedFor >= 0;
     sizedFor = key;
-    if (full || maximized || IsWindowHidden()) return;
+    if (full || maximized || ps2x::host::hidden()) return;
     const float shape = dw5xl::widescreen::shape();
-    const int most = GetMonitorWidth(GetCurrentMonitor());
+    const int most = ps2x::host::monitorWidth();
     int height = windowedHeight, width = int(float(height) * shape + 0.5f);
     if (most > 0 && width > most) { width = most; height = int(float(width) / shape + 0.5f); }
-    const Vector2 place = GetWindowPosition();
-    SetWindowSize(width, height);
-    if (wasNormal) SetWindowPosition(int(place.x), int(place.y));
+    int placeX = 0, placeY = 0;
+    ps2x::host::position(placeX, placeY);
+    ps2x::host::setSize(width, height);
+    if (wasNormal) ps2x::host::setPosition(placeX, placeY);
 }
 
 void drawOverlay()
@@ -1570,11 +1572,11 @@ void drawOverlay()
     if (s.needsInit) {
         Values v;
         const uint32_t scale = g_runtime->gs().getResolutionScale(), samples = g_runtime->gs().getAASamples();
-        v.vsync = IsWindowState(FLAG_VSYNC_HINT) ? 0 : 1;
+        v.vsync = ps2x::host::vsync() ? 0 : 1;
         v.resolution = ps2x::native::Scene::resolution();
         (void)scale;
         v.antiAliasing = samples >= 16 ? 4 : samples >= 8 ? 3 : samples >= 4 ? 2 : samples >= 2 ? 1 : 0;
-        v.display = IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) ? 1 : 0;
+        v.display = ps2x::host::borderless() ? 1 : 0;
         v.showFps = g_runtime->showFps() ? 0 : 1;
         v.aspect = dw5xl::widescreen::aspect();
         v.fov = (dw5xl::widescreen::fov() - 80) / 5;
