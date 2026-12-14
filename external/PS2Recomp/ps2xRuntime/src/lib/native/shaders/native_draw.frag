@@ -54,6 +54,7 @@ struct DrawState
 	uint mip;           // M2: MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12, signed 7.4)
 	uint mip_base[6];   // M2: the game's levels 1-6: TBP (14), TBW (6)
 	uint pad2[2];
+	vec4 hd_rect;       // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
 	vec4 light;         // per-pixel lighting: the view-space light direction
 	vec4 light_color;
 	vec4 ambient;
@@ -238,17 +239,19 @@ void main()
 		{
 			// M2: filtered (mip levels, anisotropic), from the unsnapped coordinates and their screen-space change
 			if (flag(20))
-				ct = roundEven(textureGrad(uTexture, t / size, tdx / size, tdy / size) * 255.0);
+				ct = roundEven(textureGrad(uTexture, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw) * 255.0);
 			else
 				ct = roundEven(sample_filtered(t, tdx, tdy));
 		}
 		else if (flag(20))
 		{
 			// an HD replacement, sampled where the PS2 texture would be (clamped to the texel centres)
-			if (((ST.flags >> 11u) & 3u) == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);
-			if (((ST.flags >> 22u) & 3u) == 1u) t.y = clamp(t.y, 0.5, size.y - 0.5);
+			// (a region-clamped draw's replacement covers its region only: clamped to the region's texel centres)
+			uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
+			if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + 0.5, ST.hd_rect.x + ST.hd_rect.z - 0.5);
+			if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + 0.5, ST.hd_rect.y + ST.hd_rect.w - 0.5);
 			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
-			ct = roundEven(textureLod(uTexture, t / size, 0.0) * 255.0);
+			ct = roundEven(textureLod(uTexture, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
 		}
 		else
 		{

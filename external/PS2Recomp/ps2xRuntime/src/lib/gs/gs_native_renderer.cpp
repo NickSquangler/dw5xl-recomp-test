@@ -189,6 +189,7 @@ struct NativeRenderer::State
     uint32_t mip;         // M2 (texture filtering): MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12)
     uint32_t mipBase[6];  // M2: the game's levels 1-6: TBP (14), TBW (6)
     uint32_t pad[2];
+    float hdRect[4];      // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
     float light[4];       // phase 2: per-pixel lighting
     float lightColor[4];
     float ambient[4];
@@ -286,18 +287,22 @@ struct NativeRenderer::Impl
         size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
     };
     std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements;
-    ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa)
+    // clamp: the draw's CLAMP register. Region-clamped draws (menu text, icons, portraits) use replacements named after
+    // their region, as PCSX2 names them; rect gets the texels the replacement covers.
+    ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t rect[4])
     {
         if (!textures) return {};
         const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+        TextureRegion::fromClamp(tex0, clamp).rect(tex0, rect[0], rect[1], rect[2], rect[3]);
         const GSMemoryShadow &memory = textures->memory();
         const uint64_t version = memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
                                  memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
         if (replacements.size() > 8192) replacements.clear();
-        Replacement &r = replacements[{tex0, texa}];
+        const uint64_t regionKey = (uint64_t(rect[0]) << 48) ^ (uint64_t(rect[1]) << 32) ^ (uint64_t(rect[2]) << 16) ^ rect[3];
+        Replacement &r = replacements[{tex0 ^ (regionKey * 0x9E3779B97F4A7C15ull), texa}];
         if (r.version == version) return r.image;
         bool pending = false;
-        ImageHandle hd = textures->lookup(device, tex0, texa, 0, 0, 0, w, h, pending);
+        ImageHandle hd = textures->lookup(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending);
         if (hd || !pending)   // while one is still loading, ask again
         {
             r.version = version;
@@ -636,10 +641,12 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 st.mipBase[l - 1u] = lb | (lw << 14);
             }
         }
-        d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa));
+        uint32_t hdRect[4];
+        d.texture = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, hdRect);
         if (d.texture)
         {
             flags |= 1u << 20;
+            for (int k = 0; k < 4; ++k) st.hdRect[k] = float(hdRect[k]);
             d.anisotropy = uint8_t(filterTaps);
         }
         else
@@ -859,7 +866,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
-    static_assert(sizeof(State) == 144, "State must match native_draw.frag DrawState");
+    static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty()) return;
     ++m_stats.groups;
     ++native::counters().groups;
