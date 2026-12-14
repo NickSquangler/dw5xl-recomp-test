@@ -2,6 +2,7 @@
 #include "runtime/native/native_scene.h"
 #include "runtime/ps2_vu1.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -32,20 +33,13 @@ namespace ps2x::native
             return q;
         }
 
-        // One bone: its clip matrix (4 column qwords at base + 296) split into the projection and the bone's
-        // view-space transform (scaled rotation sr, translation t); see tools/debug/vu1_scene_export.py split().
-        struct Bone { float sr[3][3]; float t[3]; Camera cam; float lightLocal[3]; bool ok; };
+        // A clip matrix (m[row][column], columns as the program keeps them) split into the projection (Camera) and
+        // the view-space transform: view = sr * p + t, sr a rotation scaled by `scale` (the model's own scale).
+        struct Split { float sr[3][3]; float t[3]; float scale; Camera cam; bool ok; };
 
-        Bone bone(const uint8_t *data, uint32_t base)
+        Split splitClip(const float (&m)[4][4])
         {
-            Bone b{};
-            float m[4][4]; // m[row][column]
-            for (int c = 0; c < 4; ++c)
-            {
-                const Q col = qw(data, base + 296u + uint32_t(c));
-                for (int r = 0; r < 4; ++r)
-                    m[r][c] = col.f[r];
-            }
+            Split b{};
             const float rw[3] = {m[3][0], m[3][1], m[3][2]};
             const float tw = m[3][3];
             const float sc = std::sqrt(rw[0] * rw[0] + rw[1] * rw[1] + rw[2] * rw[2]);
@@ -73,12 +67,44 @@ namespace ps2x::native
             b.t[0] = (m[0][3] - cx * tw) / fx;
             b.t[1] = (m[1][3] - cy * tw) / fy;
             b.t[2] = tw;
+            b.scale = sc;
             b.cam = Camera{fx, fy, cx, cy, za, m[2][3] - za * tw};
+            b.ok = true;
+            return b;
+        }
+
+        // One bone: its clip matrix (4 column qwords at base + 296); see tools/debug/vu1_scene_export.py split().
+        struct Bone { float sr[3][3]; float t[3]; Camera cam; float lightLocal[3]; bool ok; };
+
+        Bone bone(const uint8_t *data, uint32_t base)
+        {
+            Bone b{};
+            float m[4][4]; // m[row][column]
+            for (int c = 0; c < 4; ++c)
+            {
+                const Q col = qw(data, base + 296u + uint32_t(c));
+                for (int r = 0; r < 4; ++r)
+                    m[r][c] = col.f[r];
+            }
+            const Split s = splitClip(m);
+            if (!s.ok)
+                return b;
+            std::memcpy(b.sr, s.sr, sizeof(b.sr));
+            std::memcpy(b.t, s.t, sizeof(b.t));
+            b.cam = s.cam;
             for (int k = 0; k < 3; ++k)
                 b.lightLocal[k] = qw(data, base + 16u + uint32_t(k)).f[0];
             b.ok = true;
             return b;
         }
+
+        // Phase 3: the world programs whose inputs are decoded, by entry and code (up to the program's end bit).
+        struct WorldProgram { uint32_t entry, end; uint64_t hash; Kind kind; };
+        constexpr WorldProgram kWorld[] = {
+            {0x0800, 0x0C48, 0x6086210887cf982cull, Kind::Terrain},  // the ground and hills
+            {0x2400, 0x27E0, 0x871dd9aa513d6534ull, Kind::Building}, // walls, gates, towers
+            {0x2400, 0x2750, 0x1924deb5ab14f303ull, Kind::Building}, // buildings further away
+        };
     } // namespace
 
     bool isCharacterProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration)
@@ -95,6 +121,85 @@ namespace ps2x::native
             s_match = fnv(vuCode + kEntry, kEnd - kEntry) == kCodeHash;
         }
         return s_match;
+    }
+
+    bool isWorldProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind)
+    {
+        if ((pc != 0x0800 && pc != 0x2400) || !vuCode)
+            return false;
+        struct Cache { uint64_t generation = ~0ull; const uint8_t *code = nullptr; int match = -1; };
+        thread_local Cache s_cache[2];
+        Cache &c = s_cache[pc == 0x2400 ? 1 : 0];
+        if (codeGeneration != c.generation || vuCode != c.code)
+        {
+            c.generation = codeGeneration;
+            c.code = vuCode;
+            c.match = -1;
+            for (int i = 0; i < int(sizeof(kWorld) / sizeof(kWorld[0])); ++i)
+                if (kWorld[i].entry == pc && fnv(vuCode + kWorld[i].entry, kWorld[i].end - kWorld[i].entry) == kWorld[i].hash)
+                {
+                    c.match = i;
+                    break;
+                }
+        }
+        if (c.match < 0)
+            return false;
+        kind = kWorld[c.match].kind;
+        return true;
+    }
+
+    bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out)
+    {
+        float m[4][4]; // the clip matrix: vf1-vf4 are its columns
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                m[r][c] = state.vf[1 + c][r];
+        const Split s = splitClip(m);
+        if (!s.ok)
+            return false;
+        out.kind = kind;
+        out.camera = s.cam;
+        const uint32_t top = state.top & 0x3FFu;
+        const int32_t batches = std::max<int32_t>(qw(vuData, top).i[0], 1);
+        if (batches > 64)
+            return false;
+        out.vertices.clear();
+        uint32_t p = top + 1u;
+        for (int32_t b = 0; b < batches; ++b)
+        {
+            const uint32_t n = uint32_t(qw(vuData, p).i[0]) & 0x7FFFu;
+            ++p;
+            if (n > 1024u || out.vertices.size() + n > 4096u)
+                return false;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const Q pos = qw(vuData, p + i), nrm = qw(vuData, p + n + i), col = qw(vuData, p + 2u * n + i),
+                        uv = qw(vuData, p + 3u * n + i);
+                Vertex vx{};
+                for (int r = 0; r < 3; ++r)
+                {
+                    vx.pos[r] = s.sr[r][0] * pos.f[0] + s.sr[r][1] * pos.f[1] + s.sr[r][2] * pos.f[2] + s.t[r];
+                    vx.normal[r] = (s.sr[r][0] * nrm.f[0] + s.sr[r][1] * nrm.f[1] + s.sr[r][2] * nrm.f[2]) / s.scale;
+                }
+                for (int k = 0; k < 4; ++k)
+                    vx.color[k] = col.f[k];
+                vx.uv[0] = uv.f[0];
+                vx.uv[1] = uv.f[1];
+                out.vertices.push_back(vx);
+            }
+            p += 4u * n;
+        }
+        // The light in model space (vf5-vf7, x) turned into view space: the program lights with N.L in model space,
+        // the same number in view space (the rotation keeps lengths and angles).
+        const float L[3] = {state.vf[5][0], state.vf[6][0], state.vf[7][0]};
+        for (int r = 0; r < 3; ++r)
+        {
+            out.light[r] = (s.sr[r][0] * L[0] + s.sr[r][1] * L[1] + s.sr[r][2] * L[2]) / s.scale;
+            out.lightColor[r] = state.vf[8][r];
+            out.ambient[r] = state.vf[11][r];
+            out.maxColor[r] = 255.0f;
+        }
+        return !out.vertices.empty();
     }
 
     bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out)
@@ -189,6 +294,11 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_gi{true}; }
     bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
     void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}; }
+    bool Scene::nativeTerrain() { return g_terrain.load(std::memory_order_relaxed); }
+    void Scene::setNativeTerrain(bool on) { g_terrain.store(on, std::memory_order_relaxed); }
+    bool Scene::nativeBuildings() { return g_buildings.load(std::memory_order_relaxed); }
+    void Scene::setNativeBuildings(bool on) { g_buildings.store(on, std::memory_order_relaxed); }
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

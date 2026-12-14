@@ -32,7 +32,8 @@ layout(push_constant) uniform Registers
 	vec2 offset;
 	vec2 scale;
 	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11 clamp S, 12 clamp T,
-	                    // 13-14 blend factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows
+	                    // 13-14 blend factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows,
+	                    // 18 world lighting (the vertex colour is the program's input colour)
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -60,7 +61,10 @@ void main()
 		float nl = max(dot(n, registers.light.xyz), 0.0);
 		if (flag(17))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
-		cv.rgb = floor(min(registers.light_color.rgb * nl + registers.ambient.rgb, registers.max_color.rgb) + 0.5);
+		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
+			cv.rgb = min(floor(cv.rgb * (registers.ambient.rgb + registers.light_color.rgb * nl)), registers.max_color.rgb);
+		else
+			cv.rgb = floor(min(registers.light_color.rgb * nl + registers.ambient.rgb, registers.max_color.rgb) + 0.5);
 	}
 	vec4 c = cv;
 	if (flag(0))

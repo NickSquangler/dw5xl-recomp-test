@@ -205,7 +205,8 @@ GSVertex gsVertex(const StripVertex &x)
 // texture: 0 none, 1 nearest, 2 bilinear; lit: phase 2 per-pixel lighting with one normal and light for the whole
 // strip, the vertex colours being what the program's formula gives (so both paths must agree)
 // wrongColors: the vertex colours are not the formula's: per-pixel lighting must replace them (the paths differ)
-bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false)
+// world (phase 3): a terrain batch, lit the world programs' way (the vertex's own colour times the light)
+bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false, bool world = false)
 {
     ps2x::native::Scene::setPerPixelLighting(lit);
     ps2x::native::Scene::setShadows(false);
@@ -249,21 +250,34 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
     }
     // the strip: paraLLEl-GS into A, natively into B
     auto v = strip();
+    // world: base colours 100/90/80 (and 140/120/60 at odd vertices), light 0.5/0.6/0.7 * N.L 1 + ambient 0.48/0.5/0.53
+    const float worldLight[3] = {0.5f, 0.6f, 0.7f}, worldAmbient[3] = {0.48f, 0.5f, 0.53f};
+    const float worldBase[2][3] = {{100.0f, 90.0f, 80.0f}, {140.0f, 120.0f, 60.0f}};
     if (lit)
-        for (StripVertex &x : v)   // light 100/80/60 * N.L 1 + ambient 50
+        for (size_t i = 0; i < v.size(); ++i)   // characters: light 100/80/60 * N.L 1 + ambient 50
         {
-            x.r = wrongColors ? 20 : 150; x.g = wrongColors ? 20 : 130; x.b = wrongColors ? 20 : 110;
+            StripVertex &x = v[i];
+            uint8_t *c[3] = {&x.r, &x.g, &x.b};
+            for (int k = 0; k < 3; ++k)
+                *c[k] = wrongColors ? 20 : world ? uint8_t(std::min(std::floor(worldBase[i & 1][k] * (worldAmbient[k] + worldLight[k])), 255.0f))
+                                                 : uint8_t(150 - 20 * k);
         }
     auto litMesh = std::make_shared<ps2x::native::Batch>(*meshFor(v));
     const float lightColor[3] = {100.0f, 80.0f, 60.0f};
     for (int k = 0; k < 3; ++k)
     {
         litMesh->light[k] = k == 2 ? -1.0f : 0.0f;
-        litMesh->lightColor[k] = lightColor[k];
-        litMesh->ambient[k] = 50.0f;
+        litMesh->lightColor[k] = world ? worldLight[k] : lightColor[k];
+        litMesh->ambient[k] = world ? worldAmbient[k] : 50.0f;
         litMesh->maxColor[k] = 255.0f;
     }
-    for (auto &mv : litMesh->vertices) { mv.normal[0] = 0.0f; mv.normal[1] = 0.0f; mv.normal[2] = -1.0f; }
+    if (world) litMesh->kind = ps2x::native::Kind::Terrain;
+    for (size_t i = 0; i < litMesh->vertices.size(); ++i)
+    {
+        auto &mv = litMesh->vertices[i];
+        mv.normal[0] = 0.0f; mv.normal[1] = 0.0f; mv.normal[2] = -1.0f;
+        for (int k = 0; k < 3; ++k) mv.color[k] = worldBase[i & 1][k];
+    }
     const std::shared_ptr<const ps2x::native::Batch> mesh = litMesh;
     GSNativeDraw draw;
     draw.mesh = mesh;
@@ -319,8 +333,8 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             colorOff += d > 2u;
             zOff += (za > zb ? za - zb : zb - za) > 2u;
         }
-    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
-                int(fog), texture, int(lit), wrongColors ? ", game colours replaced" : "", pixels, colorOff, maxDiff, zOff);
+    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
+                int(fog), texture, int(lit), wrongColors ? ", game colours replaced" : "", world ? ", world" : "", pixels, colorOff, maxDiff, zOff);
     // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
     if (wrongColors)
         CHECK(colorOff * 10u > pixels);   // the strip covers about a quarter of the picture
@@ -539,6 +553,8 @@ int main()
         vulkanChecks(true, true, 2);
         vulkanChecks(false, true, 1, true);
         vulkanChecks(false, false, 0, true, true);
+        vulkanChecks(false, true, 1, true, false, true);    // phase 3: terrain lit per pixel
+        vulkanChecks(false, false, 0, true, true, true);    // its game colours replaced by the world lighting
         shadowChecks();
         occlusionChecks();
         bounceChecks();

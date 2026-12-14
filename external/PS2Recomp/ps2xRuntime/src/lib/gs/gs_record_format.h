@@ -1,7 +1,7 @@
 #ifndef PS2X_GS_RECORD_FORMAT_H
 #define PS2X_GS_RECORD_FORMAT_H
 
-// Canonical on-disk format of PS2X_GS_RECORD backend recordings (version 2).
+// Canonical on-disk format of PS2X_GS_RECORD backend recordings (version 3).
 // DW5XL-TEST: shared by the runtime recorder (gs_record.cpp) and the offline
 // tools (tools/gsreplay: dw5xl_gsrec diff/dump, dw5xl_vif1_replay).
 //
@@ -28,7 +28,7 @@
 namespace GSRecord
 {
     inline constexpr char kMagic[8] = {'P', 'S', '2', 'X', 'G', 'S', 'R', '2'};
-    inline constexpr uint32_t kVersion = 2u;
+    inline constexpr uint32_t kVersion = 3u;   // 3: native batches carry kind, colour limit and vertex colours
 
     enum class Op : uint8_t
     {
@@ -215,7 +215,8 @@ namespace GSRecord
 
     // ---- natively drawn batches (issue 101) -------------------------------
     // u32 triangles, per triangle GSPrimitiveBatch and 3 x u16 mesh vertex; the mesh: u64 field, u32 sequence,
-    // 6 camera floats, 9 light floats, 8 x u64 header, u32 vertices, per vertex 8 floats and u8 noKick.
+    // u8 kind, 6 camera floats, 9 light floats, 4 colour-limit floats, 8 x u64 header, u32 vertices, per vertex
+    // 12 floats (position, normal, uv, colour) and u8 noKick.
     inline void putNative(Writer &w, const GSNativeDraw &d)
     {
         w.raw(static_cast<uint32_t>(d.triangles.size()));
@@ -227,9 +228,11 @@ namespace GSRecord
         const ps2x::native::Batch empty;
         const ps2x::native::Batch &b = d.mesh ? *d.mesh : empty;
         w.raw(b.field); w.raw(b.sequence);
+        w.raw(static_cast<uint8_t>(b.kind));
         const float cam[6] = {b.camera.fx, b.camera.fy, b.camera.cx, b.camera.cy, b.camera.za, b.camera.zb};
         for (float f : cam) w.raw(f);
         for (int i = 0; i < 3; ++i) { w.raw(b.light[i]); w.raw(b.lightColor[i]); w.raw(b.ambient[i]); }
+        for (float f : b.maxColor) w.raw(f);
         for (uint64_t h : b.header) w.raw(h);
         w.raw(static_cast<uint32_t>(b.vertices.size()));
         for (const auto &v : b.vertices)
@@ -237,6 +240,7 @@ namespace GSRecord
             for (float f : v.pos) w.raw(f);
             for (float f : v.normal) w.raw(f);
             for (float f : v.uv) w.raw(f);
+            for (float f : v.color) w.raw(f);
             w.raw(static_cast<uint8_t>(v.noKick ? 1u : 0u));
         }
     }
@@ -253,10 +257,14 @@ namespace GSRecord
         }
         auto b = std::make_shared<ps2x::native::Batch>();
         r.raw(b->field); r.raw(b->sequence);
+        uint8_t kind = 0;
+        r.raw(kind);
+        b->kind = static_cast<ps2x::native::Kind>(kind);
         float cam[6];
         for (float &f : cam) r.raw(f);
         b->camera = {cam[0], cam[1], cam[2], cam[3], cam[4], cam[5]};
         for (int i = 0; i < 3; ++i) { r.raw(b->light[i]); r.raw(b->lightColor[i]); r.raw(b->ambient[i]); }
+        for (float &f : b->maxColor) r.raw(f);
         for (uint64_t &h : b->header) r.raw(h);
         uint32_t count = 0;
         r.raw(count);
@@ -266,6 +274,7 @@ namespace GSRecord
             for (float &f : v.pos) r.raw(f);
             for (float &f : v.normal) r.raw(f);
             for (float &f : v.uv) r.raw(f);
+            for (float &f : v.color) r.raw(f);
             uint8_t k = 0;
             r.raw(k);
             v.noKick = k != 0u;

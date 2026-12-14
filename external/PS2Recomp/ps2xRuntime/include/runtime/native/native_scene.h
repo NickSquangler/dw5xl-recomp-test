@@ -23,12 +23,23 @@ namespace ps2x::native
         float pos[3];
         float normal[3];
         float uv[2];
+        float color[4];  // phase 3, world programs: the vertex's own colour (0-255) before the program lights it
         bool noKick; // the strip's first two vertices: no triangle ends here (GS ADC)
     };
 
-    // One run of the character program: a textured, Gouraud-shaded, fogged, blended triangle strip.
+    // What a batch is (phase 3 adds the world: the battlefield's ground and its buildings).
+    enum class Kind : uint8_t
+    {
+        Character = 0, // the character program (soldiers, officers, horses)
+        Terrain = 1,   // the ground and hills
+        Building = 2,  // walls, gates, towers
+    };
+
+    // One run of a decoded program: the character program's textured, Gouraud-shaded, fogged, blended triangle
+    // strip, or (phase 3) a world program's triangle list.
     struct Batch
     {
+        Kind kind = Kind::Character;
         uint64_t field = 0;      // GS field counter when the run started
         uint32_t sequence = 0;   // order among this field's VU1 runs (the GS draws them in this order)
         Camera camera;
@@ -36,6 +47,8 @@ namespace ps2x::native
         float lightColor[3] = {};
         float ambient[3] = {};
         float maxColor[4] = {};  // the program's colour limit (vf29); w: the vertex alpha it sends (issue 101 phase 2)
+        // Characters: colour = min(lightColor * max(N.L, 0) + ambient, maxColor) (0-255 units).
+        // World (phase 3): colour = min(floor(vertex colour * (ambient + lightColor * max(N.L, 0))), 255).
         uint64_t header[8] = {}; // the program's 4 header qwords (GIF tag and A+D register writes) it sends first
         std::vector<Vertex> vertices;
     };
@@ -45,6 +58,15 @@ namespace ps2x::native
 
     // Decodes one run from the VU1 data memory and registers at its start. false: not decodable.
     bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out);
+
+    // Phase 3: is this one of the world programs whose inputs are decoded (the terrain program entered at 0x0800,
+    // two building programs at 0x2400)? kind: which. Cached per code image.
+    bool isWorldProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
+
+    // Phase 3: decodes one run of a world program (tools/debug/vu1_actor_check.py: at TOP a batch count, then per
+    // batch a GIF tag, positions, normals, colours and texture coordinates; the clip matrix in vf1-vf4, the light
+    // in vf5-vf7 (x), its colour in vf8, the ambient light in vf11). false: not decodable.
+    bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
 
     // The batches of recent fields, for the renderer (thread safe; written by the VU1 thread).
     class Scene
@@ -66,6 +88,11 @@ namespace ps2x::native
         // Phase 2: one bounce of light between what is on screen (screen-space global illumination; default on)
         static bool globalIllumination();
         static void setGlobalIllumination(bool on);
+        // Phase 3: the terrain and the buildings go through the native renderer too (default on; with NEW RENDERER)
+        static bool nativeTerrain();
+        static void setNativeTerrain(bool on);
+        static bool nativeBuildings();
+        static void setNativeBuildings(bool on);
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

@@ -724,6 +724,133 @@ void nativeCheck(const std::string &prefix, int count)
     require(runs > 0 && within == vertices, "native decode matches the program");
 }
 
+// Issue 101 phase 3: the world programs (terrain, buildings) decoded from captured runs and checked against what
+// they send: screen position (spec: at least 99 % of drawn vertices within 1 px), depth and vertex colour.
+void worldCheck(const std::string &prefix, int count)
+{
+    int runs[3] = {}, refused = 0;
+    long vertices = 0, within = 0, zWithin = 0, colorExact = 0, colorWithin = 0, culled = 0;
+    double worst = 0, zWorst = 0;
+    int colorWorst = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        const std::string stem = prefix + "." + std::to_string(capture);
+        const auto code = loadFile(stem + ".code"), image = loadFile(stem + ".data"), stateBytes = loadFile(stem + ".state");
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        ps2x::native::Kind kind{};
+        if (!ps2x::native::isWorldProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind))
+            continue;
+        ps2x::native::Batch batch;
+        if (!ps2x::native::decodeWorldBatch(image.data(), initial, kind, batch))
+        {
+            ++refused;
+            continue;
+        }
+        PS2Runtime rt;
+        require(rt.memory().initialize(), "memory init");
+        std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+        uint8_t *data = rt.memory().getVU1Data();
+        std::memcpy(data, image.data(), 16384);
+        std::vector<uint8_t> gif;
+        auto &vu = rt.vu1();
+        vu.state() = initial;
+        vl::LiftAccess::captureGifForTest(vu, &gif);
+        vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), initial.pc, initial.top, initial.itop, 100000);
+        vl::LiftAccess::captureGifForTest(vu, nullptr);
+        struct Sent { int x, y; uint32_t z; bool adc; uint32_t rgba[4]; };
+        std::vector<Sent> sent;
+        uint32_t rgba[4] = {};
+        size_t off = 0;
+        while (off + 4 <= gif.size())
+        {
+            uint32_t size = 0;
+            std::memcpy(&size, gif.data() + off, 4);
+            off += 4;
+            const uint8_t *pk = gif.data() + off;
+            size_t p = 0;
+            while (p + 16 <= size)
+            {
+                uint64_t lo = 0, hi = 0;
+                std::memcpy(&lo, pk + p, 8);
+                std::memcpy(&hi, pk + p + 8, 8);
+                p += 16;
+                const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+                const uint32_t flg = uint32_t((lo >> 58) & 3);
+                if (flg != 0)
+                {
+                    p += flg == 1 ? ((nloop * nreg + 1) / 2) * 16 : nloop * 16;
+                    if ((lo >> 15) & 1) break;
+                    continue;
+                }
+                for (uint32_t l = 0; l < nloop; ++l)
+                    for (uint32_t r = 0; r < nreg; ++r, p += 16)
+                    {
+                        const uint32_t reg = uint32_t((hi >> (4 * r)) & 15);
+                        if (reg == 1)
+                            std::memcpy(rgba, pk + p, 16);
+                        else if (reg == 4 || reg == 0xC)
+                        {
+                            uint32_t w[4];
+                            std::memcpy(w, pk + p, 16);
+                            Sent v{int(w[0] & 0xFFFF), int(w[1] & 0xFFFF), (w[2] >> 4) & 0xFFFFFFu, reg == 0xC || ((w[3] >> 15) & 1) != 0, {}};
+                            std::memcpy(v.rgba, rgba, 16);
+                            sent.push_back(v);
+                        }
+                    }
+                if ((lo >> 15) & 1)
+                    break;
+            }
+            off += size;
+        }
+        if (sent.size() != batch.vertices.size())
+        {
+            ++refused;
+            continue;
+        }
+        ++runs[int(kind)];
+        const ps2x::native::Camera &c = batch.camera;
+        for (size_t i = 0; i < sent.size(); ++i)
+        {
+            const auto &v = batch.vertices[i];
+            if (sent[i].adc || !(v.pos[2] > 1e-3f))
+            {
+                ++culled;   // not drawn (the program culled it, or it is behind the camera)
+                continue;
+            }
+            const double x = (c.fx * v.pos[0] / v.pos[2] + c.cx) * 16.0, y = (c.fy * v.pos[1] / v.pos[2] + c.cy) * 16.0;
+            auto wrap = [](double e) { return std::fabs(std::fmod(e + 32768.0 + 655360.0, 65536.0) - 32768.0); };
+            const double err = std::max(wrap(x - sent[i].x), wrap(y - sent[i].y)) / 16.0;
+            const double zerr = std::fabs(double(c.za) + double(c.zb) / v.pos[2] - double(sent[i].z));
+            ++vertices;
+            within += err <= 1.0;
+            zWithin += zerr <= 1.0;
+            worst = std::max(worst, err);
+            zWorst = std::max(zWorst, zerr);
+            const float nl = std::max(0.0f, v.normal[0] * batch.light[0] + v.normal[1] * batch.light[1] + v.normal[2] * batch.light[2]);
+            int d = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                const float pred = std::min(std::floor(v.color[k] * (batch.ambient[k] + batch.lightColor[k] * nl)), 255.0f);
+                d = std::max(d, std::abs(int(pred) - int(sent[i].rgba[k])));
+            }
+            colorExact += d == 0;
+            colorWithin += d <= 1;
+            colorWorst = std::max(colorWorst, d);
+        }
+    }
+    std::cout << "world decode: " << runs[1] << " terrain and " << runs[2] << " building runs (" << refused
+              << " not decodable), " << culled << " vertices culled or behind the camera\n";
+    std::cout << "  position: " << within << "/" << vertices << " drawn vertices within 1 px, worst " << worst << " px\n";
+    std::cout << "  depth: " << zWithin << "/" << vertices << " within 1, worst " << zWorst << "\n";
+    std::cout << "  colour from the decoded lighting: " << colorExact << "/" << vertices << " exact, " << colorWithin
+              << " within 1 (worst " << colorWorst << ")\n";
+    const bool pass = runs[1] + runs[2] > 0 && within * 100 >= vertices * 99;
+    std::cout << (pass ? "PASS" : "FAIL") << " (spec: at least 99 % of drawn vertices within 1 px)\n";
+    require(pass, "world decode matches the programs");
+}
+
 // Issue 018: replays one saved run (PS2X_VU1_VERIFY_DUMP or PS2X_VU1_RUN_CAPTURE files) through the native code
 // and the interpreter and compares registers, flags, VU memory and the cycle count. Returns false on a difference.
 bool replayCaptured(const std::string &stem)
@@ -779,6 +906,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "nativecheck")
         {
             nativeCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "worldcheck")
+        {
+            worldCheck(argv[2], std::atoi(argv[3]));
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "benchfast")

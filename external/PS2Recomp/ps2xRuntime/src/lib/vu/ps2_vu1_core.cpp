@@ -2195,6 +2195,24 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 ps2x::native::Scene::instance().add(std::move(batch));
         }
     }
+    else if (ps2x::native::Kind kind{}; m_unit == Unit::VU1 && memory && !m_verifyShadow &&
+             ps2x::native::Scene::enabled() &&
+             ps2x::native::isWorldProgram(vuCode, m_state.pc, memory->getVU1CodeGeneration(), kind))
+    {
+        // Phase 3: the terrain and buildings, the same way (each with its own switch under NEW RENDERER).
+        m_nativeBatch.reset();
+        const bool wanted = kind == ps2x::native::Kind::Terrain ? ps2x::native::Scene::nativeTerrain()
+                                                                 : ps2x::native::Scene::nativeBuildings();
+        ps2x::native::Batch batch;
+        batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
+        if (wanted && ps2x::native::decodeWorldBatch(vuData, m_state, kind, batch))
+        {
+            if (ps2x::native::Scene::drawNative())
+                m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
+            else
+                ps2x::native::Scene::instance().add(std::move(batch));
+        }
+    }
     else if (m_unit == Unit::VU1 && m_state.pc != 0x0010u)
         m_nativeBatch.reset(); // another program, or not a character run: its packets stay on the PS2 path
     m_lastRunLifted = false;

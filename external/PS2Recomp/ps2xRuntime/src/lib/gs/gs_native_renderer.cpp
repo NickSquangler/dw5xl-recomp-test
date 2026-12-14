@@ -417,12 +417,20 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (zte && ztst == 0u) return true; // never passes: nothing to draw
 
     // Phase 2 shadows: a new frame (field) makes the last frame's characters this frame's shadow casters.
+    const bool character = draw.mesh->kind == native::Kind::Character;
     if (draw.mesh->field != m_field)
     {
         m_field = draw.mesh->field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
         m_shadow = {};
+        m_frameBuilt = false;
+    }
+    // The ground passes run before the frame's first character group, over what was drawn until then (phase 3:
+    // the natively drawn terrain and buildings included); the characters' camera and light set them up.
+    if (character && !m_frameBuilt)
+    {
+        m_frameBuilt = true;
         buildShadowFrame(draw.triangles.front().state.context, *draw.mesh,
                          native::Scene::shadows() && !m_shadowCasters.empty(), native::Scene::ambientOcclusion(),
                          native::Scene::globalIllumination());
@@ -460,11 +468,14 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (s.prim.fge) flags |= 1u << 4;
     if (ate) flags |= (1u << 6) | (atst << 7);
     if (c.fba & 1u) flags |= 1u << 10;
-    // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour)
+    // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour).
+    // Phase 3: the world programs light the vertex's own colour (flag 18: that colour comes in place of the output).
+    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !character;
     if (native::Scene::perPixelLighting() && s.prim.iip)
     {
         const native::Batch &b = *draw.mesh;
         flags |= 1u << 16;
+        if (worldLight) flags |= 1u << 18;
         for (int k = 0; k < 3; ++k)
         {
             d.push.light[k] = b.light[k];
@@ -518,6 +529,8 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
             v.pos[2] = float(z / 4294967296.0);
             const GSVertex &col = s.prim.iip ? pv : flat;
             v.color[0] = col.r; v.color[1] = col.g; v.color[2] = col.b; v.color[3] = col.a;
+            if (worldLight)
+                for (int c = 0; c < 3; ++c) v.color[c] = uint8_t(std::lround(std::clamp(mv.color[c], 0.0f, 255.0f)));
             if (s.prim.fst) { v.stqf[0] = pv.u; v.stqf[1] = pv.v; v.stqf[2] = 1.0f; }
             else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
             v.stqf[3] = pv.fog / 255.0f;
@@ -546,7 +559,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     }
     m_stats.triangles += draw.triangles.size();
     ++m_stats.draws;
-    if (native::Scene::shadows())
+    if (native::Scene::shadows() && character)   // the world gets its shadows from the ground pass (phase 3)
     {
         for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
         if (m_shadow.valid) d.push.flags |= 1u << 17;

@@ -86,6 +86,7 @@ private:
         float camera[6] = {};
     };
     uint64_t m_field = ~0ull;
+    bool m_frameBuilt = false;   // this field's ground passes are set up (at its first character draw)
     std::vector<float> m_casters, m_shadowCasters;   // xyzw per vertex, 3 per triangle
     float m_light[3] = {};
     ShadowFrame m_shadow;
