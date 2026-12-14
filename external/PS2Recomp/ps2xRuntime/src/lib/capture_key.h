@@ -1,5 +1,5 @@
 #pragma once
-// DW5XL-DEBUG: captures started with a key. PS2X_GS_RECORD_FROM=key, PS2X_VIF1_CAPTURE_FROM=key and/or
+// DW5XL-DEBUG: captures started with a key. PS2X_GS_RECORD_FROM=key, PS2X_VIF1_CAPTURE_FROM=key, PS2X_VU1_RUN_CAPTURE_FROM=key and/or
 // PS2X_DUMP_FROM=key (the next pictures the window gets, as PNGs) make those
 // recorders wait for F11 (runtime/hotkeys.h) instead of a tick number; the window then covers the next
 // PS2X_CAPTURE_TICKS fields (default 10), unless their own *_TO variable says otherwise. One capture per run.
@@ -17,7 +17,8 @@ namespace ps2x::capture_key
     }
     inline bool anyRequested()
     {
-        return requested("PS2X_GS_RECORD_FROM") || requested("PS2X_VIF1_CAPTURE_FROM") || requested("PS2X_DUMP_FROM");
+        return requested("PS2X_GS_RECORD_FROM") || requested("PS2X_VIF1_CAPTURE_FROM") || requested("PS2X_DUMP_FROM") ||
+               requested("PS2X_VU1_RUN_CAPTURE_FROM");
     }
     inline std::atomic<uint64_t> &startTick()
     {

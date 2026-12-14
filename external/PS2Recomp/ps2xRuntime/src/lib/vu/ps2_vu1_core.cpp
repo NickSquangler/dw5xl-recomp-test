@@ -1,4 +1,5 @@
 #include "runtime/ps2_vu1.h"
+#include "../capture_key.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
@@ -2083,10 +2084,19 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     {
         static const long s_capPc = std::getenv("PS2X_VU1_RUN_CAPTURE_PC") ? std::strtol(std::getenv("PS2X_VU1_RUN_CAPTURE_PC"), nullptr, 0) : -1;
         static const uint64_t s_capFrom = std::getenv("PS2X_VU1_RUN_CAPTURE_FROM") ? std::strtoull(std::getenv("PS2X_VU1_RUN_CAPTURE_FROM"), nullptr, 0) : 0u;
+        // Issue 101: _FROM=key starts at F11 and covers PS2X_CAPTURE_TICKS fields (capture_key.h); each run's field
+        // goes into <stem>.tick.
+        static const bool s_capKey = ps2x::capture_key::requested("PS2X_VU1_RUN_CAPTURE_FROM");
         static const uint32_t s_capCount = std::getenv("PS2X_VU1_RUN_CAPTURE_COUNT") ? static_cast<uint32_t>(std::strtoul(std::getenv("PS2X_VU1_RUN_CAPTURE_COUNT"), nullptr, 0)) : 8u;
         static uint32_t s_captured = 0u;
         if (s_captured < s_capCount && (s_capPc < 0 || static_cast<uint32_t>(s_capPc) == m_state.pc) &&
-            memory->gs().vsyncTick.load(std::memory_order_acquire) >= s_capFrom &&
+            [&] {
+                const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
+                if (!s_capKey)
+                    return tick >= s_capFrom;
+                const uint64_t start = ps2x::capture_key::startTick().load(std::memory_order_acquire);
+                return start != UINT64_MAX && tick >= start && tick < start + ps2x::capture_key::length();
+            }() &&
             !m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() && m_writebackHorizon <= m_cycle)
         {
             const std::string stem = std::string(s_runCapture) + "." + std::to_string(s_captured++);
@@ -2101,6 +2111,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             dump(".code", vuCode, codeSize);
             dump(".data", vuData, dataSize);
             dump(".state", &m_state, sizeof(m_state));
+            const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
+            dump(".tick", &tick, sizeof(tick));
         }
     }
     m_lastRunLifted = false;

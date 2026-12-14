@@ -253,7 +253,9 @@ Fork fast mode (issue 100): `PS2X_VU_EXACT=1` runs the exact VU1 programs instea
 VU1 exactness/speed: `PS2X_VU1_LIFT_VERIFY=1` (every native VU1 run repeated by the interpreter and compared; slow) ·
 `PS2X_DEVICE_PROFILE=1` with the async trace (device time: transfer/VU1/GIF submit/VIF unpack) ·
 `PS2X_VU1_RUN_CAPTURE=<prefix>` + `_PC/_FROM/_COUNT` (real run starts for `dw5xl_vu1_lift_test benchcap`; game data,
-local only). Translator: `DW5XL_VU1_STATIC=all|none|<segments>` (static timing, default all);
+local only; `_FROM=key` starts at F11 for `PS2X_CAPTURE_TICKS` fields and writes each run's field to `.tick`). Issue 101
+(modern renderer, phase 0): `tools/debug/vu1_scene_export.py <prefix> <out.gltf>` turns one field's character runs into
+a glTF scene in view space; `tools/debug/vu1_da28_check.py` checks the decoded inputs against the program's output. Translator: `DW5XL_VU1_STATIC=all|none|<segments>` (static timing, default all);
 `dw5xl_vu1lift --find-range <census image> <entry pc> <name> [disc files]` prints the `vu1_inputs.h` entries that add
 a VU1 program to the lift from a local census image.
 Graphics: `PS2X_GS_SCALE` / `PS2X_GS_SSAA` · `PS2X_NO_WEAVE` · `PS2X_GS_SYNCREADBACK` · `PS2X_GS_TRACE=<file>` +
