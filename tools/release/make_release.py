@@ -94,6 +94,20 @@ def version_for(test):
     return git('describe', '--tags', '--always').strip()
 
 
+def copy_source_tree(src, dest, skip=()):
+    """Copies an unpacked source release (no git, e.g. SDL3's tarball) to dest, leaving out the top folders in skip."""
+    n = 0
+    for path in sorted(src.rglob('*')):
+        rel = path.relative_to(src).as_posix()
+        if path.is_dir() or any(rel.startswith(s) for s in skip):
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        n += 1
+    return n
+
+
 def copy_tracked(src_repo, rel_paths, dest, skip=()):
     """Copies the files git tracks under rel_paths of src_repo (working-tree contents) to dest."""
     files = git('ls-files', '-z', '--recurse-submodules', '--', *rel_paths, cwd=src_repo).split('\0')
@@ -225,6 +239,7 @@ def windows(build, recomp_build, test):
     n += copy_tracked(deps / 'raylib-src', ['.'], stage / 'app/deps/raylib-src', skip=('examples/', 'projects/'))
     n += copy_tracked(deps / 'imgui-src', ['.'], stage / 'app/deps/imgui-src', skip=('examples/', 'docs/'))
     n += copy_tracked(deps / 'rlimgui-src', ['.'], stage / 'app/deps/rlimgui-src', skip=('examples/',))
+    n += copy_source_tree(deps / 'sdl3-src', stage / 'app/deps/sdl3-src', skip=('examples/', 'test/', 'docs/'))
 
     # Tools: recompiler, compiler, CMake, Ninja, FFmpeg.
     tools = stage / 'tools'
@@ -251,6 +266,7 @@ def windows(build, recomp_build, test):
         'GLFW (zlib).txt': deps / 'raylib-src/src/external/glfw/LICENSE.md',
         'Dear ImGui (MIT).txt': deps / 'imgui-src/LICENSE.txt',
         'rlImGui (zlib).txt': deps / 'rlimgui-src/LICENSE',
+        'SDL3 (zlib).txt': deps / 'sdl3-src/LICENSE.txt',
         'llvm-mingw (Apache-2.0 WITH LLVM-exception and others).txt': LLVM_MINGW_HOST / 'LICENSE.TXT',
         'FFmpeg (LGPL-2.1).txt': FFMPEG_MIN_WINDOWS / 'licenses/ffmpeg/COPYING.LGPLv2.1',
     }.items():
@@ -301,11 +317,14 @@ def linux(build, recomp_build, sdk, ffmpeg, appimage_tools, test):
     dep_root = Path(os.environ.get('DW5XL_PACKAGE_DEP_ROOT', REPO / 'app/deps'))
     pgs = dep_root / 'parallel-gs'
     copy_tracked(pgs, ['.'], stage / 'app/deps/parallel-gs')
-    for dep in ('raylib', 'imgui', 'rlimgui'):
+    for dep in ('raylib', 'imgui', 'rlimgui', 'sdl3'):
         source = build / '_deps' / f'{dep}-src'
         if not source.exists():
             source = dep_root / f'{dep}-src'
-        copy_tracked(source, ['.'], stage / 'app/deps' / f'{dep}-src')
+        if dep == 'sdl3':   # a release tarball, not a git checkout
+            copy_source_tree(source, stage / 'app/deps' / f'{dep}-src', skip=('examples/', 'test/', 'docs/'))
+        else:
+            copy_tracked(source, ['.'], stage / 'app/deps' / f'{dep}-src')
     shutil.copy2(launcher, stage / 'usr/bin/dw5xl_setup')
     shutil.copy2(recompiler, stage / 'tools/ps2_recomp')
     shutil.copytree(sdk, stage / 'tools/clang', symlinks=True)

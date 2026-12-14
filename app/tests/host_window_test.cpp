@@ -1,0 +1,202 @@
+// Issue 101 A3.2: the SDL3 window behind runtime/host_window.h.
+//   keys: every raylib keyboard key (desktop) has its own SDL scancode, so key bindings keep their meaning.
+//   present: an SDL window (offscreen video driver) gets a Vulkan swapchain and shows a few pictures (exit 77 = skipped:
+//   no Vulkan surface here).
+#include "host_window_sdl.h"
+#include "sdl_presenter.h"
+#include "runtime/host_window.h"
+#include "raylib.h"
+#include <SDL3/SDL.h>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace
+{
+int keys()
+{
+    struct Key { int key; const char *name; };
+    const Key all[] = {
+        {KEY_APOSTROPHE, "KEY_APOSTROPHE"},
+        {KEY_COMMA, "KEY_COMMA"},
+        {KEY_MINUS, "KEY_MINUS"},
+        {KEY_PERIOD, "KEY_PERIOD"},
+        {KEY_SLASH, "KEY_SLASH"},
+        {KEY_ZERO, "KEY_ZERO"},
+        {KEY_ONE, "KEY_ONE"},
+        {KEY_TWO, "KEY_TWO"},
+        {KEY_THREE, "KEY_THREE"},
+        {KEY_FOUR, "KEY_FOUR"},
+        {KEY_FIVE, "KEY_FIVE"},
+        {KEY_SIX, "KEY_SIX"},
+        {KEY_SEVEN, "KEY_SEVEN"},
+        {KEY_EIGHT, "KEY_EIGHT"},
+        {KEY_NINE, "KEY_NINE"},
+        {KEY_SEMICOLON, "KEY_SEMICOLON"},
+        {KEY_EQUAL, "KEY_EQUAL"},
+        {KEY_A, "KEY_A"},
+        {KEY_B, "KEY_B"},
+        {KEY_C, "KEY_C"},
+        {KEY_D, "KEY_D"},
+        {KEY_E, "KEY_E"},
+        {KEY_F, "KEY_F"},
+        {KEY_G, "KEY_G"},
+        {KEY_H, "KEY_H"},
+        {KEY_I, "KEY_I"},
+        {KEY_J, "KEY_J"},
+        {KEY_K, "KEY_K"},
+        {KEY_L, "KEY_L"},
+        {KEY_M, "KEY_M"},
+        {KEY_N, "KEY_N"},
+        {KEY_O, "KEY_O"},
+        {KEY_P, "KEY_P"},
+        {KEY_Q, "KEY_Q"},
+        {KEY_R, "KEY_R"},
+        {KEY_S, "KEY_S"},
+        {KEY_T, "KEY_T"},
+        {KEY_U, "KEY_U"},
+        {KEY_V, "KEY_V"},
+        {KEY_W, "KEY_W"},
+        {KEY_X, "KEY_X"},
+        {KEY_Y, "KEY_Y"},
+        {KEY_Z, "KEY_Z"},
+        {KEY_LEFT_BRACKET, "KEY_LEFT_BRACKET"},
+        {KEY_BACKSLASH, "KEY_BACKSLASH"},
+        {KEY_RIGHT_BRACKET, "KEY_RIGHT_BRACKET"},
+        {KEY_GRAVE, "KEY_GRAVE"},
+        {KEY_SPACE, "KEY_SPACE"},
+        {KEY_ESCAPE, "KEY_ESCAPE"},
+        {KEY_ENTER, "KEY_ENTER"},
+        {KEY_TAB, "KEY_TAB"},
+        {KEY_BACKSPACE, "KEY_BACKSPACE"},
+        {KEY_INSERT, "KEY_INSERT"},
+        {KEY_DELETE, "KEY_DELETE"},
+        {KEY_RIGHT, "KEY_RIGHT"},
+        {KEY_LEFT, "KEY_LEFT"},
+        {KEY_DOWN, "KEY_DOWN"},
+        {KEY_UP, "KEY_UP"},
+        {KEY_PAGE_UP, "KEY_PAGE_UP"},
+        {KEY_PAGE_DOWN, "KEY_PAGE_DOWN"},
+        {KEY_HOME, "KEY_HOME"},
+        {KEY_END, "KEY_END"},
+        {KEY_CAPS_LOCK, "KEY_CAPS_LOCK"},
+        {KEY_SCROLL_LOCK, "KEY_SCROLL_LOCK"},
+        {KEY_NUM_LOCK, "KEY_NUM_LOCK"},
+        {KEY_PRINT_SCREEN, "KEY_PRINT_SCREEN"},
+        {KEY_PAUSE, "KEY_PAUSE"},
+        {KEY_F1, "KEY_F1"},
+        {KEY_F2, "KEY_F2"},
+        {KEY_F3, "KEY_F3"},
+        {KEY_F4, "KEY_F4"},
+        {KEY_F5, "KEY_F5"},
+        {KEY_F6, "KEY_F6"},
+        {KEY_F7, "KEY_F7"},
+        {KEY_F8, "KEY_F8"},
+        {KEY_F9, "KEY_F9"},
+        {KEY_F10, "KEY_F10"},
+        {KEY_F11, "KEY_F11"},
+        {KEY_F12, "KEY_F12"},
+        {KEY_LEFT_SHIFT, "KEY_LEFT_SHIFT"},
+        {KEY_LEFT_CONTROL, "KEY_LEFT_CONTROL"},
+        {KEY_LEFT_ALT, "KEY_LEFT_ALT"},
+        {KEY_LEFT_SUPER, "KEY_LEFT_SUPER"},
+        {KEY_RIGHT_SHIFT, "KEY_RIGHT_SHIFT"},
+        {KEY_RIGHT_CONTROL, "KEY_RIGHT_CONTROL"},
+        {KEY_RIGHT_ALT, "KEY_RIGHT_ALT"},
+        {KEY_RIGHT_SUPER, "KEY_RIGHT_SUPER"},
+        {KEY_KB_MENU, "KEY_KB_MENU"},
+        {KEY_KP_0, "KEY_KP_0"},
+        {KEY_KP_1, "KEY_KP_1"},
+        {KEY_KP_2, "KEY_KP_2"},
+        {KEY_KP_3, "KEY_KP_3"},
+        {KEY_KP_4, "KEY_KP_4"},
+        {KEY_KP_5, "KEY_KP_5"},
+        {KEY_KP_6, "KEY_KP_6"},
+        {KEY_KP_7, "KEY_KP_7"},
+        {KEY_KP_8, "KEY_KP_8"},
+        {KEY_KP_9, "KEY_KP_9"},
+        {KEY_KP_DECIMAL, "KEY_KP_DECIMAL"},
+        {KEY_KP_DIVIDE, "KEY_KP_DIVIDE"},
+        {KEY_KP_MULTIPLY, "KEY_KP_MULTIPLY"},
+        {KEY_KP_SUBTRACT, "KEY_KP_SUBTRACT"},
+        {KEY_KP_ADD, "KEY_KP_ADD"},
+        {KEY_KP_ENTER, "KEY_KP_ENTER"},
+        {KEY_KP_EQUAL, "KEY_KP_EQUAL"},
+    };
+    int failures = 0;
+    std::map<int, const char *> seen;
+    for (const Key &k : all)
+    {
+        const int s = ps2x::host::sdl::scancodeForKey(k.key);
+        if (s <= 0)
+        {
+            std::printf("FAIL %s has no SDL scancode\n", k.name);
+            ++failures;
+            continue;
+        }
+        if (auto it = seen.find(s); it != seen.end())
+        {
+            std::printf("FAIL %s and %s share scancode %d\n", k.name, it->second, s);
+            ++failures;
+        }
+        seen[s] = k.name;
+    }
+    const struct { int key; int scancode; } spot[] = {
+        {KEY_X, SDL_SCANCODE_X}, {KEY_ENTER, SDL_SCANCODE_RETURN}, {KEY_F2, SDL_SCANCODE_F2}, {KEY_F11, SDL_SCANCODE_F11},
+        {KEY_LEFT_SHIFT, SDL_SCANCODE_LSHIFT}, {KEY_KP_1, SDL_SCANCODE_KP_1}, {KEY_ZERO, SDL_SCANCODE_0}, {KEY_UP, SDL_SCANCODE_UP}};
+    for (const auto &c : spot)
+        if (ps2x::host::sdl::scancodeForKey(c.key) != c.scancode)
+        {
+            std::printf("FAIL key %d -> %d, expected %d\n", c.key, ps2x::host::sdl::scancodeForKey(c.key), c.scancode);
+            ++failures;
+        }
+    std::printf("%s keys: %zu keys checked\n", failures ? "FAIL" : "PASS", sizeof(all) / sizeof(all[0]));
+    return failures ? 1 : 0;
+}
+
+int present()
+{
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
+    if (!ps2x::host::openSdlWindow("host_window_test", 640, 448, false))
+    {
+        std::printf("SKIP present: no SDL window here\n");
+        return 77;
+    }
+    auto presenter = std::make_unique<ps2x::host::SdlPresenter>();   // goes before the window (its surface is the window's)
+    if (!presenter->init(ps2x::host::sdl::window(), true))
+    {
+        presenter.reset();
+        ps2x::host::closeSdlWindow();
+        std::printf("SKIP present: no Vulkan surface here\n");
+        return 77;
+    }
+    std::vector<uint8_t> picture(size_t(640) * 512 * 4);
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        for (size_t i = 0; i < picture.size(); i += 4)
+        {
+            picture[i] = uint8_t(frame * 60);
+            picture[i + 1] = uint8_t(i / 4 % 640 / 3);
+            picture[i + 2] = 128;
+            picture[i + 3] = 255;
+        }
+        ps2x::host::pollEvents();
+        const float rect[4] = {0.0f, 0.0f, float(ps2x::host::renderWidth()), float(ps2x::host::renderHeight())};
+        presenter->present(frame == 2 ? nullptr : picture.data(), 640, 512, 640, 448, rect, frame & 1);
+    }
+    const int w = ps2x::host::renderWidth(), h = ps2x::host::renderHeight();
+    presenter.reset();
+    ps2x::host::closeSdlWindow();
+    std::printf("PASS present: 4 frames to a %dx%d swapchain\n", w, h);
+    return 0;
+}
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && std::strcmp(argv[1], "present") == 0) return present();
+    return keys();
+}

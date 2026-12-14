@@ -6,6 +6,19 @@
 
 namespace ps2x::host
 {
+    // Which window the port runs in (A3.2): raylib's OpenGL window (default for now) or the SDL3 window that Vulkan
+    // presents to (PS2X_WINDOW=sdl, until the overlays move to it in A3.4). Chosen once, before the window opens.
+    enum class Backend { Raylib, Sdl };
+    Backend backend();
+    bool sdlAvailable();   // this build has the SDL3 window
+    void selectBackend(Backend backend);
+
+    // SDL window only (raylib opens its window itself): open it, read its events once per window frame, close it.
+    bool openSdlWindow(const char *title, int width, int height, bool hidden);
+    void pollEvents();      // raylib: nothing (EndDrawing reads them)
+    bool closeRequested();  // the window's close button / Alt+F4
+    void closeSdlWindow();
+
     // the window
     bool ready();      // the window exists
     bool hidden();

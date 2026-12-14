@@ -31,7 +31,7 @@ param(
     # clang-cl matches the Linux clang build; msvc (cl.exe) is untested.
     [ValidateSet("clang-cl", "msvc")]
     [string]$Compiler = "clang-cl",
-    # Folder holding imgui-src, raylib-src, rlimgui-src and parallel-gs.
+    # Folder holding imgui-src, raylib-src, rlimgui-src, sdl3-src and parallel-gs.
     [string]$DepsDir = "app\deps",
     # Optional local copy of the FFmpeg archive CMake would otherwise download.
     [string]$FfmpegArchive = "",
@@ -167,7 +167,7 @@ if ($Compiler -eq "clang-cl") {
 }
 if ($Tests) { $cmakeArgs += "-DDW5XL_BUILD_TESTS=ON" } else { $cmakeArgs += "-DDW5XL_BUILD_TESTS=OFF" }
 
-$localSources = [ordered]@{ "IMGUI" = "imgui-src"; "RAYLIB" = "raylib-src"; "RLIMGUI" = "rlimgui-src" }
+$localSources = [ordered]@{ "IMGUI" = "imgui-src"; "RAYLIB" = "raylib-src"; "RLIMGUI" = "rlimgui-src"; "SDL3" = "sdl3-src" }
 $haveAllSources = $true
 foreach ($name in $localSources.Keys) {
     $dir = Join-Path $deps.Path $localSources[$name]

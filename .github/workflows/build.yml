@@ -73,7 +73,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: >
           tar -cJf /tmp/linux-builder-inputs.tar.xz app/deps/parallel-gs
-          app/build-ci/_deps/raylib-src app/build-ci/_deps/imgui-src app/build-ci/_deps/rlimgui-src
+          app/build-ci/_deps/raylib-src app/build-ci/_deps/imgui-src app/build-ci/_deps/rlimgui-src app/build-ci/_deps/sdl3-src
           build-recomp/_deps/elfio-src build-recomp/_deps/toml11-src build-recomp/_deps/fmt-src
           build-recomp/_deps/libdwarf-src build-recomp/_deps/rabbitizer-src
       - uses: actions/upload-artifact@v7
@@ -100,7 +100,7 @@ jobs:
       - name: Restore dependency sources
         run: |
           tar -xf /tmp/linux-builder-inputs.tar.xz
-          for dep in raylib imgui rlimgui; do
+          for dep in raylib imgui rlimgui sdl3; do
             mv "app/build-ci/_deps/$dep-src" "app/deps/$dep-src"
           done
       # Issue 027 M11: the image also holds the FFmpeg source and the AppImage tools in /inputs, checked against

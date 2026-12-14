@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pack the ignored build inputs a Windows checkout needs: the dependency
-# sources in app/deps (imgui, raylib, rlImGui and the pinned paraLLEl-GS with
+# sources in app/deps (imgui, raylib, rlImGui, SDL3 and the pinned paraLLEl-GS with
 # its Granite submodules) and the C++ generated locally from your disc
 # (recomp/dw5xl/output and the OVL00-OVL02 outputs). Run it on Linux after
 # tools/regen.sh. On Windows, extract it in the checkout root:
@@ -24,7 +24,7 @@ case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 cd "$root"
 
 inputs=(
-    app/deps/imgui-src app/deps/raylib-src app/deps/rlimgui-src app/deps/parallel-gs
+    app/deps/imgui-src app/deps/raylib-src app/deps/rlimgui-src app/deps/sdl3-src app/deps/parallel-gs
     recomp/dw5xl/output
     recomp/dw5xl/overlays/ovl00/output recomp/dw5xl/overlays/ovl01/output recomp/dw5xl/overlays/ovl02/output
 )

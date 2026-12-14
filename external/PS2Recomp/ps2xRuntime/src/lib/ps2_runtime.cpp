@@ -50,6 +50,10 @@
 #include "nis_present.h"
 #include "runtime/ps2_present_feedback.h"
 #include "runtime/host_window.h"
+#ifdef PS2X_HAS_SDL_WINDOW
+#include "host/host_window_sdl.h"
+#include "host/sdl_presenter.h"
+#endif
 
 namespace ps2_stubs
 {
@@ -63,6 +67,10 @@ namespace ps2_stubs
 
 static constexpr int FB_WIDTH = 640;
 static constexpr int FB_HEIGHT = 512;
+#ifdef PS2X_HAS_SDL_WINDOW
+// Issue 101 A3.2: Vulkan presents to the SDL window (PS2X_WINDOW=sdl)
+static std::unique_ptr<ps2x::host::SdlPresenter> g_sdlPresenter;
+#endif
 static constexpr int DEFAULT_DISPLAY_HEIGHT = 448;
 static constexpr uint32_t DEFAULT_FB_SIZE = FB_WIDTH * FB_HEIGHT * 4;
 static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x10000u);
@@ -1132,7 +1140,58 @@ static bool s_windowFrameNewPicture = false;
 // The texture grows to the largest presented image (4x output); smaller frames
 // occupy its top-left corner. Display dimensions keep the logical aspect ratio.
 // paced (field pacing, issue 023 fix 2): the field the scheduler announced for this frame; nullptr = 60 FPS loop.
-static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight,
+// Issue 101 A3.2: where UploadFrame puts the picture: raylib's texture, or the SDL window's next frame.
+struct FrameSink
+{
+    virtual ~FrameSink() = default;
+    virtual uint32_t width() const = 0;
+    virtual uint32_t height() const = 0;
+    virtual void resize(uint32_t width, uint32_t height) = 0;
+    virtual void update(const uint8_t *rgba) = 0;   // width() x height() pixels
+    virtual void blank() = 0;                       // no picture: magenta
+};
+
+struct RaylibFrameSink final : FrameSink
+{
+    Texture2D &tex;
+    explicit RaylibFrameSink(Texture2D &t) : tex(t) {}
+    uint32_t width() const override { return static_cast<uint32_t>(tex.width); }
+    uint32_t height() const override { return static_cast<uint32_t>(tex.height); }
+    void resize(uint32_t w, uint32_t h) override
+    {
+        UnloadTexture(tex);
+        Image blankImage = GenImageColor(static_cast<int>(w), static_cast<int>(h), BLANK);
+        tex = LoadTextureFromImage(blankImage);
+        UnloadImage(blankImage);
+    }
+    void update(const uint8_t *rgba) override { UpdateTexture(tex, rgba); }
+    void blank() override
+    {
+        Image magenta = GenImageColor(tex.width, tex.height, MAGENTA);
+        UpdateTexture(tex, magenta.data);
+        UnloadImage(magenta);
+    }
+};
+
+// The SDL window's picture: the pixels stay in a buffer the presenter uploads (A3.3 takes them on the GPU instead).
+struct PixelFrameSink final : FrameSink
+{
+    uint32_t w = FB_WIDTH, h = FB_HEIGHT;
+    const uint8_t *pixels = nullptr;   // set when this window frame has a new picture
+    std::vector<uint8_t> magenta;
+    uint32_t width() const override { return w; }
+    uint32_t height() const override { return h; }
+    void resize(uint32_t width, uint32_t height) override { w = width; h = height; }
+    void update(const uint8_t *rgba) override { pixels = rgba; }
+    void blank() override
+    {
+        magenta.assign(size_t(w) * h * 4u, 0xFFu);
+        for (size_t i = 1; i < magenta.size(); i += 4u) magenta[i] = 0u;   // R 255, G 0, B 255, A 255
+        pixels = magenta.data();
+    }
+};
+
+static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight,
                         uint32_t &outDisplayWidth, uint32_t &outDisplayHeight,
                         const EeScheduler::PresentationField *paced = nullptr)
 {
@@ -1257,9 +1316,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &displayWidth,
                                                    &displayHeight))
     {
-        Image blank = GenImageColor(tex.width, tex.height, MAGENTA);
-        UpdateTexture(tex, blank.data);
-        UnloadImage(blank);
+        tex.blank();
         outWidth = FB_WIDTH;
         outHeight = DEFAULT_DISPLAY_HEIGHT;
         outDisplayWidth = outWidth;
@@ -1296,22 +1353,18 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastPreferred = usedPreferredDisplaySource;
     s_lastUploadedGeneration = generation;
 
-    // 4x output is at most four times the native framebuffer in each direction.
-    const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH * 4u);
-    const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT * 4u);
+    // Issue 101 M1: the new renderer's picture has the window's size (up to 4K and more), not 4x the PS2's.
+    constexpr uint32_t kMaxPicture = 8192u;
+    const uint32_t copyWidth = std::min<uint32_t>(width, kMaxPicture);
+    const uint32_t copyHeight = std::min<uint32_t>(height, kMaxPicture);
     const uint32_t texWidth = std::max<uint32_t>(FB_WIDTH, copyWidth);
     const uint32_t texHeight = std::max<uint32_t>(FB_HEIGHT, copyHeight);
-    if (texWidth != static_cast<uint32_t>(tex.width) || texHeight != static_cast<uint32_t>(tex.height))
-    {
-        UnloadTexture(tex);
-        Image blank = GenImageColor(static_cast<int>(texWidth), static_cast<int>(texHeight), BLANK);
-        tex = LoadTextureFromImage(blank);
-        UnloadImage(blank);
-    }
+    if (texWidth != tex.width() || texHeight != tex.height())
+        tex.resize(texWidth, texHeight);
 
     if (width == texWidth && height == texHeight)
     {
-        UpdateTexture(tex, ps2x_dev::s_lastFrame.data());
+        tex.update(ps2x_dev::s_lastFrame.data());
     }
     else
     {
@@ -1331,8 +1384,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
             std::memcpy(s_paddedUploadBuffer.data() + dstOffset, ps2x_dev::s_lastFrame.data() + srcOffset, copyRowBytes);
         }
-        UpdateTexture(tex, s_paddedUploadBuffer.data());
         ps2x_dev::s_lastFrame.swap(s_paddedUploadBuffer);
+        tex.update(ps2x_dev::s_lastFrame.data());   // the same pixels, kept in s_lastFrame
     }
     s_windowFrameNewPicture = true;
 
@@ -1552,7 +1605,14 @@ PS2Runtime::~PS2Runtime()
             m_debugUiInitialized = false;
         }
 
-        if (ps2x::host::ready())
+        if (ps2x::host::backend() == ps2x::host::Backend::Sdl)
+        {
+#ifdef PS2X_HAS_SDL_WINDOW
+            g_sdlPresenter.reset();
+#endif
+            ps2x::host::closeSdlWindow();
+        }
+        else if (ps2x::host::ready())
         {
             CloseWindow();
         }
@@ -1973,12 +2033,43 @@ bool PS2Runtime::initialize(const char *title)
             // immediately; with field pacing (the default) that is one picture per PS2 field, shown on a refresh.
             const char *vsyncSource = "default";
             const bool vsyncOn = loadVsyncSetting(vsyncSource);
-            SetConfigFlags(FLAG_WINDOW_RESIZABLE |
-                           ((hidden && *hidden && *hidden != '0') ? FLAG_WINDOW_HIDDEN : 0) |
-                           (vsyncOn ? FLAG_VSYNC_HINT : 0));
+            const bool hiddenWindow = hidden && *hidden && *hidden != '0';
             std::fprintf(stderr, "[window] vsync %s (%s)\n", vsyncOn ? "on" : "off", vsyncSource);
+            // Issue 101 A3.2: PS2X_WINDOW=sdl opens the SDL3 window Vulkan presents to (no overlays yet: A3.4)
+            const char *windowKind = std::getenv("PS2X_WINDOW");
+            bool sdlOpen = false;
+#ifdef PS2X_HAS_SDL_WINDOW
+            if (windowKind && std::strcmp(windowKind, "sdl") == 0)
+            {
+                ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
+                sdlOpen = ps2x::host::openSdlWindow(title, HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, hiddenWindow);
+                if (sdlOpen)
+                {
+                    ps2x::host::sdl::setVsync(vsyncOn);
+                    g_sdlPresenter = std::make_unique<ps2x::host::SdlPresenter>();
+                    if (!g_sdlPresenter->init(ps2x::host::sdl::window(), vsyncOn))
+                    {
+                        g_sdlPresenter.reset();
+                        ps2x::host::closeSdlWindow();
+                        sdlOpen = false;
+                    }
+                }
+                if (!sdlOpen)
+                {
+                    std::fprintf(stderr, "[window] the SDL window could not open: raylib's window instead\n");
+                    ps2x::host::selectBackend(ps2x::host::Backend::Raylib);
+                }
+            }
+#else
+            if (windowKind && std::strcmp(windowKind, "sdl") == 0)
+                std::fprintf(stderr, "[window] this build has no SDL window: raylib's window\n");
+#endif
+            if (!sdlOpen)
+            {
+                SetConfigFlags(FLAG_WINDOW_RESIZABLE | (hiddenWindow ? FLAG_WINDOW_HIDDEN : 0) | (vsyncOn ? FLAG_VSYNC_HINT : 0));
+                InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+            }
         }
-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         ps2x::present_feedback::start(ps2x::host::nativeHandle()); // DW5XL-DEBUG issue 023 3S: PS2X_PRESENT_LOG
         if (loadFullscreenSetting() && !ps2x::host::hidden())   // issue 023 3S: display=fullscreen (borderless)
             ps2x::host::toggleBorderless();
@@ -1990,8 +2081,12 @@ bool PS2Runtime::initialize(const char *title)
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
         m_audioBackend.startPcmStream();
 #endif
-        SetTargetFPS(configuredHostTargetFps());
-        if (m_debugUiInitCallback)
+        const bool sdlWindow = ps2x::host::backend() == ps2x::host::Backend::Sdl;
+        if (!sdlWindow)
+            SetTargetFPS(configuredHostTargetFps());
+        if (sdlWindow && m_debugUiInitCallback)   // A3.4: the imgui overlays (PC SETTINGS, F1) move to Vulkan
+            std::fprintf(stderr, "[window:sdl] no overlays yet: PC SETTINGS and the F1 panel need raylib's window (A3.4)\n");
+        else if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
             m_debugUiInitialized = true;
@@ -3864,14 +3959,21 @@ void PS2Runtime::run()
 
     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
 
+    const bool sdlWindow = ps2x::host::backend() == ps2x::host::Backend::Sdl;
     // A blank image to use as a framebuffer
-    Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
-    Texture2D frameTex = LoadTextureFromImage(blank);
-    UnloadImage(blank);
-
-    // Escape belongs to the game's menu controls. Close the native window with
-    // its close button or Alt+F4 instead of Raylib's default Escape shortcut.
-    SetExitKey(KEY_NULL);
+    Texture2D frameTex{};
+    if (!sdlWindow)
+    {
+        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+        frameTex = LoadTextureFromImage(blank);
+        UnloadImage(blank);
+        // Escape belongs to the game's menu controls. Close the native window with
+        // its close button or Alt+F4 instead of Raylib's default Escape shortcut.
+        SetExitKey(KEY_NULL);
+    }
+    RaylibFrameSink raylibSink(frameTex);
+    PixelFrameSink pixelSink;
+    FrameSink &frameSink = sdlWindow ? static_cast<FrameSink &>(pixelSink) : static_cast<FrameSink &>(raylibSink);
     ps2_host_input::poll();
     std::atomic<bool> gameThreadFinished{false};
 
@@ -3970,6 +4072,7 @@ void PS2Runtime::run()
             }
         }
         m_audioBackend.updatePcmStream();
+        ps2x::host::pollEvents();   // A3.2: the SDL window's events (raylib reads them in EndDrawing)
         devHarness.step(m_eeScheduler->currentVSyncTick());
         ps2_host_input::poll(m_eeScheduler->currentVSyncTick());
         PS2_IF_AGRESSIVE_LOGS({
@@ -4008,10 +4111,14 @@ void PS2Runtime::run()
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         uint32_t displayWidth = FB_WIDTH;
         uint32_t displayHeight = DEFAULT_DISPLAY_HEIGHT;
-        UploadFrame(frameTex, this, presentWidth, presentHeight, displayWidth, displayHeight, fieldPaced ? &paced : nullptr);
+        pixelSink.pixels = nullptr;
+        UploadFrame(frameSink, this, presentWidth, presentHeight, displayWidth, displayHeight, fieldPaced ? &paced : nullptr);
 
-        BeginDrawing();
-        ClearBackground(BLACK);
+        if (!sdlWindow)
+        {
+            BeginDrawing();
+            ClearBackground(BLACK);
+        }
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         // Letterbox by the logical display size, not the stored image size.
@@ -4047,53 +4154,60 @@ void PS2Runtime::run()
         // UPSCALER (NIS) needs the smooth filter for its colour taps, at every scale.
         const bool enlarged = dstWidth > srcWidth + 0.5f && dstHeight > srcHeight + 0.5f;
         const bool nis = s_presentUpscaler.load(std::memory_order_relaxed) && enlarged;
-        SetTextureFilter(frameTex, (nis || m_gs.getResolutionScale() > 1u) ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
-        const bool sharpen = !nis && s_presentSharpen.load(std::memory_order_relaxed) && m_gs.getResolutionScale() > 1u;
-        static Shader s_sharpenShader{};
-        static Shader s_nisShader{};
-        if (nis)
+        // A3.2: the SDL window presents at the end of the frame (no NIS or sharpening there yet: A3.5)
+        const bool smoothPicture = nis || m_gs.getResolutionScale() > 1u || enlarged;
+        if (!sdlWindow)
         {
-            if (!s_nisShader.id)
+            SetTextureFilter(frameTex, (nis || m_gs.getResolutionScale() > 1u) ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+            const bool sharpen = !nis && s_presentSharpen.load(std::memory_order_relaxed) && m_gs.getResolutionScale() > 1u;
+            static Shader s_sharpenShader{};
+            static Shader s_nisShader{};
+            if (nis)
             {
-                s_nisShader = LoadShaderFromMemory(nullptr, ps2x::nis::kNisPresentShader);
-                const ps2x::nis::Constants c = ps2x::nis::constants(0.5f);
-                const std::pair<const char *, float> values[] = {
-                    {"kDetectRatio", c.detectRatio}, {"kDetectThres", c.detectThres}, {"kMinContrastRatio", c.minContrastRatio},
-                    {"kRatioNorm", c.ratioNorm}, {"kContrastBoost", c.contrastBoost}, {"kEps", c.eps},
-                    {"kSharpStartY", c.sharpStartY}, {"kSharpScaleY", c.sharpScaleY}, {"kSharpStrengthScale", c.sharpStrengthScale},
-                    {"kSharpStrengthMin", c.sharpStrengthMin}, {"kSharpLimitScale", c.sharpLimitScale}, {"kSharpLimitMin", c.sharpLimitMin}};
-                for (const auto &[name, value] : values)
-                    SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, name), &value, SHADER_UNIFORM_FLOAT);
-                std::fprintf(stderr, "[present] upscaler: NVIDIA Image Scaling (shader %s)\n", s_nisShader.id ? "ready" : "FAILED");
+                if (!s_nisShader.id)
+                {
+                    s_nisShader = LoadShaderFromMemory(nullptr, ps2x::nis::kNisPresentShader);
+                    const ps2x::nis::Constants c = ps2x::nis::constants(0.5f);
+                    const std::pair<const char *, float> values[] = {
+                        {"kDetectRatio", c.detectRatio}, {"kDetectThres", c.detectThres}, {"kMinContrastRatio", c.minContrastRatio},
+                        {"kRatioNorm", c.ratioNorm}, {"kContrastBoost", c.contrastBoost}, {"kEps", c.eps},
+                        {"kSharpStartY", c.sharpStartY}, {"kSharpScaleY", c.sharpScaleY}, {"kSharpStrengthScale", c.sharpStrengthScale},
+                        {"kSharpStrengthMin", c.sharpStrengthMin}, {"kSharpLimitScale", c.sharpLimitScale}, {"kSharpLimitMin", c.sharpLimitMin}};
+                    for (const auto &[name, value] : values)
+                        SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, name), &value, SHADER_UNIFORM_FLOAT);
+                    std::fprintf(stderr, "[present] upscaler: NVIDIA Image Scaling (shader %s)\n", s_nisShader.id ? "ready" : "FAILED");
+                }
+                // The window's pixel (gl_FragCoord, origin bottom left) -> the picture's texel position.
+                const float sx = srcWidth / dstWidth, sy = srcHeight / dstHeight;
+                const float fragToSrc[4] = {sx, -dstRect.x * sx, -sy, (screenHeight - dstRect.y) * sy};
+                const float srcSize[2] = {srcWidth, srcHeight};
+                const float texSize[2] = {static_cast<float>(frameTex.width), static_cast<float>(frameTex.height)};
+                SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "fragToSrc"), fragToSrc, SHADER_UNIFORM_VEC4);
+                SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "srcSize"), srcSize, SHADER_UNIFORM_VEC2);
+                SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "texSize"), texSize, SHADER_UNIFORM_VEC2);
+                BeginShaderMode(s_nisShader);
             }
-            // The window's pixel (gl_FragCoord, origin bottom left) -> the picture's texel position.
-            const float sx = srcWidth / dstWidth, sy = srcHeight / dstHeight;
-            const float fragToSrc[4] = {sx, -dstRect.x * sx, -sy, (screenHeight - dstRect.y) * sy};
-            const float srcSize[2] = {srcWidth, srcHeight};
-            const float texSize[2] = {static_cast<float>(frameTex.width), static_cast<float>(frameTex.height)};
-            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "fragToSrc"), fragToSrc, SHADER_UNIFORM_VEC4);
-            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "srcSize"), srcSize, SHADER_UNIFORM_VEC2);
-            SetShaderValue(s_nisShader, GetShaderLocation(s_nisShader, "texSize"), texSize, SHADER_UNIFORM_VEC2);
-            BeginShaderMode(s_nisShader);
+            else if (sharpen)
+            {
+                if (!s_sharpenShader.id) s_sharpenShader = LoadShaderFromMemory(nullptr, kPresentSharpenShader);
+                const float texel[2] = {1.0f / static_cast<float>(frameTex.width), 1.0f / static_cast<float>(frameTex.height)};
+                SetShaderValue(s_sharpenShader, GetShaderLocation(s_sharpenShader, "texel"), texel, SHADER_UNIFORM_VEC2);
+                BeginShaderMode(s_sharpenShader);
+            }
+            DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            if (nis || sharpen) EndShaderMode();
         }
-        else if (sharpen)
-        {
-            if (!s_sharpenShader.id) s_sharpenShader = LoadShaderFromMemory(nullptr, kPresentSharpenShader);
-            const float texel[2] = {1.0f / static_cast<float>(frameTex.width), 1.0f / static_cast<float>(frameTex.height)};
-            SetShaderValue(s_sharpenShader, GetShaderLocation(s_sharpenShader, "texel"), texel, SHADER_UNIFORM_VEC2);
-            BeginShaderMode(s_sharpenShader);
-        }
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
-        if (nis || sharpen) EndShaderMode();
         m_pictureRect[0] = dstRect.x; m_pictureRect[1] = dstRect.y;   // issue 023 3S: for overlays over the picture
         m_pictureRect[2] = dstRect.width; m_pictureRect[3] = dstRect.height;
         ps2x::native::Scene::setWindowPicture(dstRect.width, dstRect.height);   // issue 101 M1: RESOLUTION NATIVE
-        ps2_host_input::drawMouseCaptureIndicator(dstRect.x, dstRect.y, dstRect.width, dstRect.height);
+        if (!sdlWindow)
+            ps2_host_input::drawMouseCaptureIndicator(dstRect.x, dstRect.y, dstRect.width, dstRect.height);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
-        devHarness.captureHostFrame();
+        if (!sdlWindow)
+            devHarness.captureHostFrame();
 
         // Function keys: one table, runtime/hotkeys.h (owner layout 2026-10-20: F2 FPS, F3 AA, F4 scale, F8 build ID).
         // On-screen FPS & VSync rate overlay: the show_fps setting (PC SETTINGS, issue 023 3S), toggled and saved
@@ -4224,7 +4338,7 @@ void PS2Runtime::run()
             s_maxFrameMs = 0.0f;
         }
 
-        if (s_showFpsOverlay && !ps2x::host::hidden())
+        if (s_showFpsOverlay && !sdlWindow && !ps2x::host::hidden())
         {
             const uint32_t aaNow = m_gs.getAASamples();
             const char *fpsText = TextFormat("FPS: %.0f  |  VSync: %.1f  |  Output: %ux (%ux%u)  |  AA: %ux%s",
@@ -4237,7 +4351,7 @@ void PS2Runtime::run()
                                     (s_gameFps >= 25.0f && s_vsyncRate >= 25.0f) ? YELLOW : RED;
             DrawText(fpsText, 16, 13, kFontSize, statColor);
         }
-        if (s_showBuildOverlay && !ps2x::host::hidden())
+        if (s_showBuildOverlay && !sdlWindow && !ps2x::host::hidden())
         {
             const char *buildText = TextFormat("Build: %s  |  Tick: %llu",
                 m_buildId.empty() ? "unknown" : m_buildId.c_str(), static_cast<unsigned long long>(currentVsync));
@@ -4248,7 +4362,7 @@ void PS2Runtime::run()
         }
         // Issue 027 v3: the result of F5 / F9 for a few seconds, centred at the bottom of the window. While a host screen
         // pauses the game (027 v4: the states menu), that screen shows it in its own help line.
-        if (const std::string message = stateMessage(); !message.empty() && !ps2x::host::hidden() && !eeScheduler().hostPaused())
+        if (const std::string message = stateMessage(); !message.empty() && !sdlWindow && !ps2x::host::hidden() && !eeScheduler().hostPaused())
         {
             constexpr int kFontSize = 22;
             const int textW = MeasureText(message.c_str(), kFontSize);
@@ -4268,7 +4382,7 @@ void PS2Runtime::run()
                 }
             }
             if (!m_windowShotRequest.empty() && s_shotPath.empty()) { s_shotPath = m_windowShotRequest; s_shotTick = 0; m_windowShotRequest.clear(); }
-            if (!s_shotPath.empty() && currentVsync >= s_shotTick) {
+            if (!s_shotPath.empty() && currentVsync >= s_shotTick && !sdlWindow) {
                 rlDrawRenderBatchActive(); // raylib's text and boxes of this frame are still batched until now
                 ::Image shot = LoadImageFromScreen();
                 ExportImage(shot, s_shotPath.c_str());
@@ -4277,10 +4391,20 @@ void PS2Runtime::run()
                 s_shotPath.clear();
             }
         }
-        EndDrawing();
+        if (!sdlWindow)
+            EndDrawing();
+#ifdef PS2X_HAS_SDL_WINDOW
+        else if (g_sdlPresenter)
+        {
+            g_sdlPresenter->setVsync(ps2x::host::vsync());
+            const float rect[4] = {dstRect.x, dstRect.y, dstRect.width, dstRect.height};
+            g_sdlPresenter->present(pixelSink.pixels, pixelSink.width(), pixelSink.height(), presentWidth, presentHeight,
+                                    rect, smoothPicture);
+        }
+#endif
         ps2x::present_feedback::frameSwapped(s_windowFrameField, s_windowFrameNewPicture); // DW5XL-DEBUG issue 023 3S
 
-        if (WindowShouldClose())
+        if (ps2x::host::closeRequested())
         {
             RUNTIME_LOG("[run] window close requested, breaking out of loop");
             requestStop();
@@ -4302,8 +4426,18 @@ void PS2Runtime::run()
         m_debugUiShutdownCallback(*this, m_debugUiUserData);
         m_debugUiInitialized = false;
     }
-    UnloadTexture(frameTex);
-    CloseWindow();
+    if (sdlWindow)
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        g_sdlPresenter.reset();
+#endif
+        ps2x::host::closeSdlWindow();
+    }
+    else
+    {
+        UnloadTexture(frameTex);
+        CloseWindow();
+    }
 
     RUNTIME_LOG("[run] exiting loop");
 }

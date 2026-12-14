@@ -50,4 +50,27 @@ if(PS2X_ENABLE_VULKAN_GS)
         src/lib/gs/gs_texture_mips.cpp src/lib/gs/gs_texture_pack.cpp)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_VULKAN_GS=1)
+
+    # Issue 101 A3.2: the SDL3 window that Vulkan presents to (PS2X_WINDOW=sdl). SDL3 is zlib-licensed.
+    option(PS2X_SDL_WINDOW "Build the SDL3 Vulkan window" ON)
+    if(PS2X_SDL_WINDOW AND NOT PS2X_IS_ANDROID AND NOT PLATFORM_VITA)
+        include(FetchContent)
+        FetchContent_Declare(SDL3
+            URL "https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz"
+            URL_HASH SHA256=9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3)
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+        set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(SDL_AUDIO OFF CACHE BOOL "" FORCE)        # sound stays on raylib's raudio
+        set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+        set(SDL_GPU OFF CACHE BOOL "" FORCE)
+        set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+        set(SDL_X11_XSCRNSAVER OFF CACHE BOOL "" FORCE)   # optional X11 parts: a Linux build without their headers
+        set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(SDL3)
+        target_sources(ps2_runtime PRIVATE src/lib/host/host_window_sdl.cpp src/lib/host/sdl_presenter.cpp)
+        target_link_libraries(ps2_runtime PRIVATE SDL3::SDL3-static)
+        target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_SDL_WINDOW=1)
+    endif()
 endif()

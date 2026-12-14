@@ -124,7 +124,7 @@ cmake --build app/build --target dw5xl_vu1lift dw5xl_ioplift -j "$jobs"
 tools/regen.sh lift
 
 step "7/8 Windows inputs"
-for dep in imgui-src raylib-src rlimgui-src; do
+for dep in imgui-src raylib-src rlimgui-src sdl3-src; do
     if [[ ! -d app/deps/$dep ]]; then
         [[ -d app/build/_deps/$dep ]] || fail "app/build/_deps/$dep missing (the configure step downloads it)"
         cp -a "app/build/_deps/$dep" "app/deps/$dep"
