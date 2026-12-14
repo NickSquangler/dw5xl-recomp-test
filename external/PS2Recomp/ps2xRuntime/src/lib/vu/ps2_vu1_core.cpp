@@ -2122,6 +2122,43 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             (s_capKey || (!m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() &&
                           m_writebackHorizon <= m_cycle)))
         {
+            const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
+            const uint8_t idle = !m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() &&
+                                 m_writebackHorizon <= m_cycle;
+            if (s_capKey)
+            {
+                // Issue 101: an F11 scene capture writes one bundle file (<prefix>.bundle; one file per run was so
+                // slow on Windows that the game drew a fraction of its frames while capturing). Per run: "VUR1", u32
+                // run index, u64 field, u8 idle, u8 code included, u16 0, u32 code size, u32 data size, u32 state
+                // size, then the code (only when it changed since the last run), the data and the VU1State.
+                static FILE *s_bundle = std::fopen((std::string(s_runCapture) + ".bundle").c_str(), "wb");
+                static std::vector<uint8_t> s_lastCode;
+                if (s_bundle)
+                {
+                    const bool withCode = s_lastCode.size() != codeSize ||
+                                          std::memcmp(s_lastCode.data(), vuCode, codeSize) != 0;
+                    if (withCode)
+                        s_lastCode.assign(vuCode, vuCode + codeSize);
+                    const uint32_t index = s_captured++;
+                    const uint8_t flags[4] = {idle, uint8_t(withCode), 0, 0};
+                    const uint32_t sizes[3] = {codeSize, dataSize, uint32_t(sizeof(m_state))};
+                    std::fwrite("VUR1", 1, 4, s_bundle);
+                    std::fwrite(&index, 4, 1, s_bundle);
+                    std::fwrite(&tick, 8, 1, s_bundle);
+                    std::fwrite(flags, 1, 4, s_bundle);
+                    std::fwrite(sizes, 4, 3, s_bundle);
+                    if (withCode)
+                        std::fwrite(vuCode, 1, codeSize, s_bundle);
+                    std::fwrite(vuData, 1, dataSize, s_bundle);
+                    std::fwrite(&m_state, sizeof(m_state), 1, s_bundle);
+                    std::fflush(s_bundle); // the game may be closed any time after the capture
+                    if (s_captured == 1u || (s_captured & 1023u) == 0u || s_captured == s_capCount)
+                        std::fprintf(stderr, "[vu1capture] %u runs captured (field %llu)\n", s_captured,
+                                     static_cast<unsigned long long>(tick));
+                }
+            }
+            else
+            {
             const std::string stem = std::string(s_runCapture) + "." + std::to_string(s_captured++);
             const auto dump = [&](const char *suffix, const void *bytes, size_t size)
             {
@@ -2134,14 +2171,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             dump(".code", vuCode, codeSize);
             dump(".data", vuData, dataSize);
             dump(".state", &m_state, sizeof(m_state));
-            const uint64_t tick = memory->gs().vsyncTick.load(std::memory_order_acquire);
             dump(".tick", &tick, sizeof(tick));
-            const uint8_t idle = !m_xgkick.active && m_nextCommitCycle == std::numeric_limits<uint64_t>::max() &&
-                                 m_writebackHorizon <= m_cycle;
             dump(".idle", &idle, 1);
-            if (s_captured == 1u || (s_captured & 255u) == 0u)
-                std::fprintf(stderr, "[vu1capture] %u runs captured (field %llu)\n", s_captured,
-                             static_cast<unsigned long long>(tick));
+            }
         }
     }
     m_lastRunLifted = false;

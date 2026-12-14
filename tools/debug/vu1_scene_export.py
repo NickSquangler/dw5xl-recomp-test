@@ -75,17 +75,31 @@ def actor_mesh(d, top, vf):
             tris.append((i, i + 1, i + 2))
     return pos, nrm, uv, col, tris, [cam]
 
-def main(prefix, out):
-    meshes = []; cams = []; ticks = {}
+def runs(prefix):
+    """(code, data, state, tick) per run: from <prefix>.bundle (F11 capture) or <prefix>.N.code/.data/.state/.tick."""
+    import os
+    if os.path.exists(prefix + '.bundle'):
+        b = open(prefix + '.bundle', 'rb').read(); o = 0; code = b''
+        while o + 32 <= len(b) and b[o:o + 4] == b'VUR1':
+            tick, = struct.unpack_from('<Q', b, o + 8); withCode = b[o + 17]
+            cs, ds, ss = struct.unpack_from('<3I', b, o + 20); o += 32
+            if withCode: code = b[o:o + cs]; o += cs
+            data = b[o:o + ds]; o += ds; state = b[o:o + ss]; o += ss
+            if len(state) < ss: break  # a run cut short when the game closed
+            yield code, data, state, tick
+        return
     for code_file in sorted(glob.glob(prefix + '.*.code'), key=lambda f: int(f.rsplit('.', 2)[1])):
         stem = code_file[:-5]
-        code = open(code_file, 'rb').read()
+        try: tick = struct.unpack('<Q', open(stem + '.tick', 'rb').read())[0]
+        except OSError: tick = 0
+        yield open(code_file, 'rb').read(), open(stem + '.data', 'rb').read(), open(stem + '.state', 'rb').read(), tick
+
+def main(prefix, out):
+    meshes = []; cams = []; ticks = {}
+    for code, d, st, tick in runs(prefix):
         isDa28 = fnv(code[DA28[0]:DA28[1]]) == DA28[2]
         isActor = fnv(code[ACTOR[0]:ACTOR[1]]) == ACTOR[2]
         if not (isDa28 or isActor): continue
-        st = open(stem + '.state', 'rb').read(); d = open(stem + '.data', 'rb').read()
-        try: tick = struct.unpack('<Q', open(stem + '.tick', 'rb').read())[0]
-        except OSError: tick = 0
         vf = np.array(struct.unpack_from('<128f', st, 0)).reshape(32, 4)
         off = (512 + 64 + 16 + 16 + 16 + 8 + 6 + 3) // 4 * 4; top, = struct.unpack_from('<I', st, off)
         pc, = struct.unpack_from('<I', st, 512 + 64 + 16 + 16)
