@@ -122,7 +122,10 @@ void GifArbiter::submitCall(std::function<void()> call)
     GifArbiterPacket pkt;
     pkt.call = std::move(call);
     m_outbox.push_back(std::move(pkt));
-    flushOutbox();
+    // Inside a batch the call waits in the outbox with the packets (issue 101: one natively drawn VU1 run each),
+    // in order, as drain() handles packets.
+    if (m_batchDepth == 0 || std::this_thread::get_id() != m_batchThread || m_outbox.size() >= kOutboxBatch)
+        flushOutbox();
 }
 
 void GifArbiter::flushOutbox()

@@ -5,7 +5,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
+
+namespace ps2x::native { struct Batch; }
 
 class GS;
 class PS2Memory;
@@ -301,6 +304,8 @@ private:
     // submitting (see runLiftedChecked).
     std::vector<uint8_t> *m_gifCapture = nullptr;
     bool m_verifyShadow = false;
+    // Issue 101 (PS2X_NATIVE_SCENE=2): the mesh of the running character batch; its XGKICK packet is drawn natively.
+    std::shared_ptr<const ps2x::native::Batch> m_nativeBatch;
     bool m_liftCanceled = false;
     bool m_lastRunLifted = false; // the last run() executed translated code (census, issue 025)
 

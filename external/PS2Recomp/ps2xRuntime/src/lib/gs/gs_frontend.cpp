@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -1930,6 +1931,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::vertexKick(bool drawing)
 {
+    if (m_nativeCapture)
+        m_nativeIdx[m_vtxCount % kMaxVerts] = m_nativeKick++;
     ++m_vtxCount;
     ++m_vtxIndex;
 
@@ -2007,7 +2010,13 @@ void GS::vertexKick(bool drawing)
             GSTrace::setTick(traceTick);
             GSTrace::drawPrimitive(batch, traceTick);
         }
-        m_backend->Submit(batch);
+        if (m_nativeCapture && needed == 3)
+        {
+            m_nativeCapture->triangles.push_back(batch);
+            m_nativeCapture->meshIndex.push_back({m_nativeIdx[0], m_nativeIdx[1], m_nativeIdx[2]});
+        }
+        else
+            m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);
     }
 
@@ -2021,21 +2030,50 @@ void GS::vertexKick(bool drawing)
         break;
     case GS_PRIM_LINESTRIP:
         m_vtxQueue[0] = m_vtxQueue[1];
+        m_nativeIdx[0] = m_nativeIdx[1];
         m_vtxCount = 1;
         break;
     case GS_PRIM_TRISTRIP:
         m_vtxQueue[0] = m_vtxQueue[1];
+        m_nativeIdx[0] = m_nativeIdx[1];
         m_vtxQueue[1] = m_vtxQueue[2];
+        m_nativeIdx[1] = m_nativeIdx[2];
         m_vtxCount = 2;
         break;
     case GS_PRIM_TRIFAN:
         m_vtxQueue[1] = m_vtxQueue[2];
+        m_nativeIdx[1] = m_nativeIdx[2];
         m_vtxCount = 2;
         break;
     default:
         m_vtxCount = 0;
         break;
     }
+}
+
+void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
+                                std::shared_ptr<const ps2x::native::Batch> mesh)
+{
+    GSNativeDraw draw;
+    draw.mesh = std::move(mesh);
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        m_nativeCapture = &draw;
+        m_nativeKick = 0;
+    }
+    const int path = g_gifArbiterCurrentPath;   // a PATH1 packet (XGKICK), with PATH1's GIF tag state
+    g_gifArbiterCurrentPath = 1;
+    processGIFPacket(data, sizeBytes);
+    g_gifArbiterCurrentPath = path;
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_nativeCapture = nullptr;
+    if (!m_backend || draw.triangles.empty())
+        return;
+    // The packet's vertices must be the mesh's, one kick each; anything else stays on the PS2 path.
+    const bool matches = draw.mesh && m_nativeKick == draw.mesh->vertices.size();
+    if (!matches || !m_backend->SubmitNative(draw))
+        for (const GSPrimitiveBatch &batch : draw.triangles)
+            m_backend->Submit(batch);
 }
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)

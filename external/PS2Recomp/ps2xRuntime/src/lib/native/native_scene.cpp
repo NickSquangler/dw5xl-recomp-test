@@ -169,7 +169,17 @@ namespace ps2x::native
         static const bool on = []
         {
             const char *v = std::getenv("PS2X_NATIVE_SCENE");
-            return v && v[0] == '1';
+            return v && (v[0] == '1' || v[0] == '2');
+        }();
+        return on;
+    }
+
+    bool Scene::drawNative()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_NATIVE_SCENE");
+            return v && v[0] == '2';
         }();
         return on;
     }

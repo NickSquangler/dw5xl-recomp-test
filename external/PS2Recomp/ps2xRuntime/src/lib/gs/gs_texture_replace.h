@@ -101,6 +101,8 @@ public:
     static uint32_t blockAddress(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y);
     bool known(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t w, uint32_t h) const;
     const uint8_t *data() const { return m_mem.data(); }
+    // Changes whenever memory or its known/unknown state may have changed (issue 101: cache keys).
+    uint64_t generation() const { return m_generation; }
 
 private:
     void markRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool dirty);
@@ -109,6 +111,7 @@ private:
     GSTransferCommand m_transfer{};
     std::vector<uint8_t> m_pending;    // image bytes of the current transfer
     uint64_t m_lastTarget = ~0ull, m_lastZ = ~0ull;
+    uint64_t m_generation = 0;
 };
 
 class GSTextureReplacer

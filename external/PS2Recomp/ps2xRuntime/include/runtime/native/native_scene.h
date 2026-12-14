@@ -50,7 +50,8 @@ namespace ps2x::native
     {
     public:
         static Scene &instance();
-        static bool enabled(); // PS2X_NATIVE_SCENE=1 (default off until the renderer uses it)
+        static bool enabled();    // PS2X_NATIVE_SCENE=1 (record meshes) or 2 (draw them natively); default off
+        static bool drawNative(); // PS2X_NATIVE_SCENE=2
         void add(Batch &&batch);
         // The batches of the latest field that has ended (moved out); false when there is none new.
         bool takeCompletedField(std::vector<Batch> &out, uint64_t &field);

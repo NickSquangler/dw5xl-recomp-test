@@ -1811,6 +1811,8 @@ bool PS2Runtime::syncCoreSubsystems()
                                     { m_gs.processGIFPacket(data, size); });
     m_gifArbiter.setWorkerEnabled(GifArbiter::workerRequestedByEnv());
     m_memory.setGifArbiter(&m_gifArbiter);
+    m_memory.setNativePacketFn([this](const uint8_t *data, uint32_t size, std::shared_ptr<const ps2x::native::Batch> mesh)
+                               { m_gs.processNativeGIFPacket(data, size, std::move(mesh)); });
     // VIF1 MSCAL/MSCNT. On the async device worker the VU1 D/T enables come from
     // the kick-time FBRST snapshot and the D/T stop bits go to the command's
     // completion record (VPU-STAT is device state; the EE applies it after the

@@ -116,6 +116,9 @@ public:
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+    // Issue 101: a PATH1 packet of a natively drawn VU1 run; its triangles go to the backend as one native draw.
+    void processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
+                                std::shared_ptr<const ps2x::native::Batch> mesh);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
                            uint64_t trxpos,
@@ -256,6 +259,11 @@ private:
     GSVertex m_vtxQueue[kMaxVerts];
     int m_vtxCount = 0;
     int m_vtxIndex = 0;
+    // Issue 101: while a native packet is processed, its triangles collect here; m_nativeIdx mirrors
+    // m_vtxQueue with each queued vertex's kick number in the packet (= its vertex in the mesh).
+    GSNativeDraw *m_nativeCapture = nullptr;
+    uint16_t m_nativeIdx[kMaxVerts] = {};
+    uint16_t m_nativeKick = 0;
 
     std::vector<uint8_t> m_displaySnapshot;
     std::mutex m_snapshotMutex;

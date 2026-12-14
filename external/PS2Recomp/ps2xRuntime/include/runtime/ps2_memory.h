@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <atomic>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <exception>
 
@@ -273,6 +274,8 @@ struct JumpTable
 
 namespace ps2x { class StateArchive; }
 
+namespace ps2x::native { struct Batch; }
+
 class PS2Memory
 {
 public:
@@ -344,6 +347,10 @@ public:
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    // Issue 101: a PATH1 packet drawn natively (GS::processNativeGIFPacket), in GIF order with the other paths.
+    using NativePacketFn = std::function<void(const uint8_t *, uint32_t, std::shared_ptr<const ps2x::native::Batch>)>;
+    void setNativePacketFn(NativePacketFn fn) { m_nativePacketFn = std::move(fn); }
+    void submitNativeGifPacket(const uint8_t *data, uint32_t sizeBytes, std::shared_ptr<const ps2x::native::Batch> mesh);
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -443,6 +450,7 @@ public:
 
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;
+    NativePacketFn m_nativePacketFn;
     Vu1MscalCallback m_vu1MscalCallback;
     Vu1MscntCallback m_vu1MscntCallback;
 

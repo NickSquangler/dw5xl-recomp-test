@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+// DW5XL fork, issue 101 (modern renderer), phase 1 step 2: draws natively drawn VU1 batches (GSNativeDraw) with a
+// Vulkan graphics pipeline into paraLLEl-GS's frame buffer, in order with the GS stream, every super sample included.
+// Step 2 keeps the PS2's look: the game's own per-vertex colour, texture coordinates and fog, the GS texture
+// function, alpha test, fog and blending; positions come from the 3D mesh. Draws are queued while consecutive and
+// drawn together (one load, one render pass, one store) when anything else comes.
+#include "runtime/gs/gs_backend.h"
+
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace Vulkan { class Device; class Image; class Buffer; template <typename T> class IntrusivePtr; }
+namespace ParallelGS { class GSInterface; }
+
+namespace ps2x::gs
+{
+class GSTextureReplacer;
+
+class NativeRenderer
+{
+public:
+    explicit NativeRenderer(Vulkan::Device &device);
+    ~NativeRenderer();
+
+    // Queues the draw. false: its state is not supported natively; the caller draws its triangles as before
+    // (after calling flush()). Texture data is read now, so later uploads cannot change what it draws.
+    bool add(const GSNativeDraw &draw, GSTextureReplacer *textures);
+    bool pending() const { return !m_draws.empty(); }
+    // Draws everything queued (inside the GS stream, through GSInterface::native_draw).
+    void flush(ParallelGS::GSInterface &gs);
+
+    // PS2X_NATIVE_POSITIONS=ps2: positions from the PS2 output instead of the 3D mesh (A/B checks).
+    static bool usePs2Positions();
+
+    struct Stats
+    {
+        uint64_t draws = 0, refused = 0, groups = 0, triangles = 0;
+    };
+    const Stats &stats() const { return m_stats; }
+
+    // Exposed for tests: where sample s sits in the pixel (in pixels, 0 <= x, y < 1), as paraLLEl-GS's ubershader
+    // lays out its super samples.
+    static void samplePosition(uint32_t s, uint32_t xLog2, uint32_t yLog2, float &x, float &y);
+
+    struct Vertex
+    {
+        float pos[4];      // GS pixel x, y (absolute), depth Z / 2^32, unused
+        uint8_t color[4];
+        float stqf[4];     // S, T, Q (U, V, 1 with FST), fog / 255
+        float normal[4];
+    };
+
+private:
+    struct Target
+    {
+        uint32_t fbp, fbw, fpsm, zbp, zpsm;
+        bool operator==(const Target &o) const
+        {
+            return fbp == o.fbp && fbw == o.fbw && fpsm == o.fpsm && zbp == o.zbp && zpsm == o.zpsm;
+        }
+    };
+    struct Draw;
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    std::vector<Draw> m_draws;
+    Target m_target{};
+    int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
+    Stats m_stats;
+};
+} // namespace ps2x::gs

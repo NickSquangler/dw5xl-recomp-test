@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Frame buffer and Z of a rectangle, every sample, into the scratch buffer (colour RGBA8, depth Z / 2^32 as float).
+#include "native_common.h"
+
+void main()
+{
+	uvec2 local = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(local, registers.size)))
+		return;
+	uvec2 p = uvec2(registers.base) + local;
+	uint pixels = registers.size.x * registers.size.y;
+	uint linear = local.y * registers.size.x + local.x;
+
+	uint ci = pixel_word(registers.fbp, registers.fpsm, p);
+	uint col = vram32.data[ci];
+	uint cref = vram32.data[ci + registers.vram_words];
+	uint cmask = is24(registers.fpsm) ? 0xffffffu : ~0u;
+	bool csamples = registers.num_samples > 1u && (cref & cmask) == cmask;
+
+	bool has_z = registers.zbp != ~0u;
+	uint zi = has_z ? pixel_word(registers.zbp, registers.zpsm, p) : 0u;
+	uint zmask = is24(registers.zpsm) ? 0xffffffu : ~0u;
+	uint z = has_z ? (vram32.data[zi] & zmask) : 0u;
+	bool zsamples = has_z && registers.num_samples > 1u &&
+	                (vram32.data[zi + registers.vram_words] & zmask) == zmask;
+
+	for (uint s = 0u; s < registers.num_samples; s++)
+	{
+		uint c = col;
+		if (csamples)
+		{
+			uint sc = vram32.data[ci + (s + 2u) * registers.vram_words];
+			// 24-bit: alpha written by uploads stays in the single-rate copy (as the ubershader keeps it)
+			c = (is24(registers.fpsm) && cref != ~0u) ? bitfieldInsert(col, sc, 0, 24) : sc;
+		}
+		uint zs = z;
+		if (zsamples)
+			zs = vram32.data[zi + (s + 2u) * registers.vram_words] & zmask;
+		scratch.data[s * pixels + linear] = c;
+		// D32_SFLOAT holds Z / 2^32: exact for Z24, within one step of 2^-8 relative for Z32
+		scratch.data[registers.num_samples * pixels + s * pixels + linear] = floatBitsToUint(float(zs) * (1.0 / 4294967296.0));
+	}
+}

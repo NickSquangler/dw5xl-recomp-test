@@ -1,0 +1,305 @@
+// DW5XL fork, issue 101 (modern renderer), phase 1 step 2: natively drawn VU1 batches.
+// 1. GS frontend (no GPU): a native PATH1 packet reaches the backend as one GSNativeDraw whose triangles are the ones
+//    the PS2 path draws, each vertex tied to its mesh vertex; a backend that refuses gets them drawn as before.
+// 2. Vulkan (skipped without a Vulkan device): the same triangles drawn natively into one frame buffer and by
+//    paraLLEl-GS into another, over the same background, every super sample included; the frame buffers and Z
+//    buffers must match.
+#include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/native/native_scene.h"
+#include "ps2_runtime.h"
+#include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+
+namespace
+{
+struct Recorder final : GSRasterBackend
+{
+    std::vector<GSPrimitiveBatch> submitted;
+    std::vector<GSNativeDraw> natives;
+    bool accept = true;
+    void Initialize(uint8_t *, uint32_t) override {}
+    void Reset() override {}
+    void Submit(const GSPrimitiveBatch &b) override { submitted.push_back(b); }
+    bool SubmitNative(const GSNativeDraw &d) override { natives.push_back(d); return accept; }
+    void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+    void BeginTransfer(const GSTransferCommand &) override {}
+    void UploadImage(const uint8_t *, uint32_t) override {}
+    void Flush() override {}
+    void TextureFlush() override {}
+    void Sync(GSSyncReason) override {}
+    PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+    bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
+    uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0; }
+    uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0; }
+    void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+    void SnapshotVram(std::vector<uint8_t> &) const override {}
+    GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+};
+
+void put64(std::vector<uint8_t> &p, uint64_t v) { const auto *b = reinterpret_cast<const uint8_t *>(&v); p.insert(p.end(), b, b + 8); }
+
+// A+D register writes, then a PACKED strip: RGBAQ, ST, XYZF2 per vertex (the character program's packet shape).
+struct StripVertex { float px, py; uint32_t z; uint8_t r, g, b, a; float s, t, q; uint8_t fog; bool adc; };
+std::vector<uint8_t> packet(const std::vector<std::pair<uint8_t, uint64_t>> &regs, uint64_t prim, const std::vector<StripVertex> &v)
+{
+    std::vector<uint8_t> p;
+    put64(p, regs.size() | (1ull << 60));       // NLOOP, NREG 1, A+D
+    put64(p, 0xEull);
+    for (auto &r : regs) { put64(p, r.second); put64(p, r.first); }
+    put64(p, v.size() | (1ull << 15) | (1ull << 46) | (prim << 47) | (3ull << 60));   // EOP, PRE, PRIM, NREG 3
+    put64(p, 0x1ull | (0x2ull << 4) | (0x4ull << 8));                                // RGBAQ, ST, XYZF2
+    for (const StripVertex &x : v)
+    {
+        uint32_t w[4] = {x.r, x.g, x.b, x.a};
+        p.insert(p.end(), reinterpret_cast<uint8_t *>(w), reinterpret_cast<uint8_t *>(w) + 16);
+        float st[4] = {x.s, x.t, x.q, 0.0f};
+        p.insert(p.end(), reinterpret_cast<uint8_t *>(st), reinterpret_cast<uint8_t *>(st) + 16);
+        uint32_t xyz[4] = {uint32_t(std::lround((x.px + 2048.0f) * 16.0f)), uint32_t(std::lround((x.py + 2048.0f) * 16.0f)),
+                           x.z << 4, (uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u)};
+        p.insert(p.end(), reinterpret_cast<uint8_t *>(xyz), reinterpret_cast<uint8_t *>(xyz) + 16);
+    }
+    return p;
+}
+
+// A mesh whose projection lands exactly on the strip's GS positions (camera fx = fy = 1000, centre 2048, za = 0).
+std::shared_ptr<const ps2x::native::Batch> meshFor(const std::vector<StripVertex> &v)
+{
+    auto b = std::make_shared<ps2x::native::Batch>();
+    b->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+    for (const StripVertex &x : v)
+    {
+        ps2x::native::Vertex m{};
+        const float depth = b->camera.zb / float(x.z);
+        m.pos[0] = x.px * depth / 1000.0f;
+        m.pos[1] = x.py * depth / 1000.0f;
+        m.pos[2] = depth;
+        m.normal[2] = -1.0f;
+        m.noKick = x.adc;
+        b->vertices.push_back(m);
+    }
+    return b;
+}
+
+std::vector<StripVertex> strip()
+{
+    // a lit, fading strip with one ADC vertex, crossing the background's depth
+    return {
+        {40.f, 30.f, 900000u, 250, 20, 20, 128, 0, 0, 1, 255, false},
+        {60.f, 120.f, 600000u, 20, 250, 20, 100, 0, 0, 1, 200, false},
+        {110.f, 25.f, 400000u, 20, 20, 250, 60, 0, 0, 1, 150, false},
+        {130.f, 140.f, 300000u, 200, 200, 20, 128, 0, 0, 1, 255, true},
+        {170.f, 40.f, 800000u, 20, 200, 200, 90, 0, 0, 1, 100, false},
+        {190.f, 150.f, 700000u, 230, 120, 40, 128, 0, 0, 1, 230, false},
+        {230.f, 60.f, 200000u, 90, 90, 230, 128, 0, 0, 1, 40, false},
+    };
+}
+
+void frontendChecks()
+{
+    std::vector<uint8_t> vram(4u << 20);
+    const auto v = strip();
+    const uint64_t prim = 4u | (1u << 3);   // TRISTRIP, Gouraud
+    const auto pk = packet({}, prim, v);
+    GS reference;
+    reference.init(vram.data(), uint32_t(vram.size()));
+    auto *ref = new Recorder;
+    reference.setRasterBackend(std::unique_ptr<GSRasterBackend>(ref));
+    reference.processGIFPacket(pk.data(), uint32_t(pk.size()));
+
+    GS gs;
+    gs.init(vram.data(), uint32_t(vram.size()));
+    auto *rec = new Recorder;
+    gs.setRasterBackend(std::unique_ptr<GSRasterBackend>(rec));
+    gs.processNativeGIFPacket(pk.data(), uint32_t(pk.size()), meshFor(v));
+    CHECK(rec->natives.size() == 1u);
+    CHECK(rec->submitted.empty());
+    CHECK(ref->submitted.size() == 4u);   // 7 kicks, the 4th without drawing: triangles end at kicks 2, 4, 5, 6
+    if (rec->natives.size() == 1u)
+    {
+        const GSNativeDraw &d = rec->natives[0];
+        CHECK(d.triangles.size() == ref->submitted.size());
+        const uint16_t ends[] = {2, 4, 5, 6};
+        for (size_t t = 0; t < d.triangles.size() && t < 4u; ++t)
+        {
+            CHECK(std::memcmp(&d.triangles[t].vertices, &ref->submitted[t].vertices, sizeof(d.triangles[t].vertices)) == 0);
+            CHECK(d.meshIndex[t][0] == ends[t] - 2u && d.meshIndex[t][1] == ends[t] - 1u && d.meshIndex[t][2] == ends[t]);
+        }
+    }
+    // A backend that refuses: the same triangles go through Submit, in order.
+    GS fallback;
+    fallback.init(vram.data(), uint32_t(vram.size()));
+    auto *fb = new Recorder;
+    fb->accept = false;
+    fallback.setRasterBackend(std::unique_ptr<GSRasterBackend>(fb));
+    fallback.processNativeGIFPacket(pk.data(), uint32_t(pk.size()), meshFor(v));
+    CHECK(fb->submitted.size() == ref->submitted.size());
+    // A mesh that does not fit the packet (vertex counts differ): drawn as before, never natively.
+    GS mismatch;
+    mismatch.init(vram.data(), uint32_t(vram.size()));
+    auto *mm = new Recorder;
+    mismatch.setRasterBackend(std::unique_ptr<GSRasterBackend>(mm));
+    auto shortMesh = std::make_shared<ps2x::native::Batch>(*meshFor(v));
+    shortMesh->vertices.pop_back();
+    mismatch.processNativeGIFPacket(pk.data(), uint32_t(pk.size()), shortMesh);
+    CHECK(mm->natives.empty() && mm->submitted.size() == ref->submitted.size());
+}
+
+GSDrawState drawState(uint32_t fbp, uint32_t zbp)
+{
+    GSDrawState s{};
+    s.context.frame = {fbp, 4u, 0u, 0u};            // 256 wide, CT32
+    s.context.zbuf = {zbp, 1u, false};               // Z24
+    s.context.scissor = {0, 255, 0, 191};
+    s.context.xyoffset = {uint16_t(2048u * 16u), uint16_t(2048u * 16u)};
+    s.context.test = (1ull << 16) | (2ull << 17);    // ZTE, GEQUAL
+    s.context.alpha = 0u | (1u << 2) | (0u << 4) | (1u << 6);   // (Cs - Cd) * As + Cd
+    s.prim.type = GS_PRIM_TRISTRIP;
+    s.prim.iip = true;
+    s.colclamp = 1;
+    s.fogR = 30; s.fogG = 60; s.fogB = 90;
+    return s;
+}
+
+GSVertex gsVertex(const StripVertex &x)
+{
+    GSVertex v;
+    v.x = x.px + 2048.0f; v.y = x.py + 2048.0f; v.z = x.z;
+    v.r = x.r; v.g = x.g; v.b = x.b; v.a = x.a; v.s = x.s; v.t = x.t; v.q = x.q; v.fog = x.fog;
+    return v;
+}
+
+bool vulkanChecks(bool blend, bool fog, int texture = 0)   // texture: 0 none, 1 nearest, 2 bilinear
+{
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP Vulkan part: %s\n", e.what()); return false; }
+    const uint32_t fbA = 0, fbB = 50, zA = 100, zB = 150;   // pages
+    const uint32_t tbp = 200u * 32u;                           // texture: 64x64 CT32 at page 200
+    if (texture)
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        std::vector<uint32_t> texels(64 * 64);
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x)
+                texels[y * 64 + x] = (((x / 8 + y / 8) & 1) ? 0x802080F0u : 0x40F0A010u) ^ (x * 3u) ^ (y << 9);   // PS2 alpha: 0x80 = 1
+        b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+    }
+    // background: a slanted quad over both buffers
+    for (uint32_t k = 0; k < 2; ++k)
+    {
+        GSDrawState s = drawState(k ? fbB : fbA, k ? zB : zA);
+        s.context.test = 1ull << 16;   // ZTE, ZTST always
+        s.prim.type = GS_PRIM_TRIANGLE;
+        const StripVertex q[4] = {{0, 0, 500000u, 40, 40, 80, 128}, {256, 0, 700000u, 80, 40, 40, 128},
+                                  {0, 192, 300000u, 40, 80, 40, 128}, {256, 192, 500000u, 80, 80, 80, 128}};
+        const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+        for (auto &t : tris)
+        {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[i]]);
+            b.Submit(p);
+        }
+    }
+    // the strip: paraLLEl-GS into A, natively into B
+    const auto v = strip();
+    const auto mesh = meshFor(v);
+    GSNativeDraw draw;
+    draw.mesh = mesh;
+    const uint16_t ends[] = {2, 4, 5, 6};
+    for (uint16_t e : ends)
+    {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fbA, zA);
+        p.state.prim.abe = blend;
+        p.state.prim.fge = fog;
+        if (texture)
+        {
+            p.state.prim.tme = true;
+            p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.context.tex1 = texture == 2 ? (1ull << 5) | (1ull << 6) : 0;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+        }
+        p.vertexCount = 3;
+        for (int i = 0; i < 3; ++i)
+        {
+            p.vertices[size_t(i)] = gsVertex(v[e - 2 + i]);
+            p.vertices[size_t(i)].s = v[e - 2 + i].px / 160.0f;   // the texture repeats across the strip
+            p.vertices[size_t(i)].t = v[e - 2 + i].py / 96.0f;
+        }
+        b.Submit(p);
+        p.state.context.frame.fbp = fbB;
+        p.state.context.zbuf.zbp = zB;
+        draw.triangles.push_back(p);
+        draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+    }
+    CHECK(b.SubmitNative(draw));
+    b.Flush();
+    CHECK(b.NativeDrawCount() == 1u);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t page, uint32_t psm, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, psm, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    uint32_t pixels = 0, colorOff = 0, zOff = 0, maxDiff = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const uint32_t ca = word(fbA, 0x00, x, y), cb = word(fbB, 0x00, x, y);
+            const uint32_t za = word(zA, 0x31, x, y) & 0xFFFFFFu, zb = word(zB, 0x31, x, y) & 0xFFFFFFu;
+            uint32_t d = 0;
+            for (int c = 0; c < 32; c += 8)
+                d = std::max<uint32_t>(d, uint32_t(std::abs(int((ca >> c) & 0xFF) - int((cb >> c) & 0xFF))));
+            maxDiff = std::max(maxDiff, d);
+            ++pixels;
+            colorOff += d > 2u;
+            zOff += (za > zb ? za - zb : zb - za) > 2u;
+        }
+    std::printf("vulkan (blend %d, fog %d, texture %d): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
+                int(fog), texture, pixels, colorOff, maxDiff, zOff);
+    // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
+    CHECK(colorOff * 100u <= pixels);
+    CHECK(zOff * 100u <= pixels);
+    return true;
+}
+} // namespace
+
+int main()
+{
+#ifdef _WIN32
+    _putenv_s("PS2X_NATIVE_SCENE", "2");
+#else
+    setenv("PS2X_NATIVE_SCENE", "2", 1);
+#endif
+    frontendChecks();
+    PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
+    paths.elfPath = "native_draw_test.elf";
+    PS2Runtime::setIoPaths(paths);
+    if (vulkanChecks(false, false))
+    {
+        vulkanChecks(true, false);
+        vulkanChecks(true, true);
+        vulkanChecks(false, false, 1);
+        vulkanChecks(true, true, 2);
+    }
+    std::printf("%s\n", failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}

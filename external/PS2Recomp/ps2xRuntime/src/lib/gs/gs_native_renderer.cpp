@@ -1,0 +1,535 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// DW5XL fork, issue 101: see gs_native_renderer.h.
+#include "gs_native_renderer.h"
+#include "gs_texture_replace.h"
+#include "runtime/native/native_scene.h"
+
+#include "gs_interface.hpp"
+#include "device.hpp"
+#include "command_buffer.hpp"
+
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace
+{
+#include "../native/native_shaders.inc"
+
+using namespace Vulkan;
+
+constexpr uint32_t kCT32 = 0x00, kCT24 = 0x01;
+constexpr uint32_t kZ32 = 0x30, kZ24 = 0x31;
+constexpr uint32_t kMaxTall = 16384; // the samples stack vertically in one image
+
+// The draw shaders' push constants (native_draw.vert/.frag Registers).
+struct DrawPush
+{
+    float offset[2];
+    float scale[2];
+    uint32_t flags;
+    uint32_t alphaRef;
+    float fix;
+    uint32_t fogColor;
+    float texelScale[2];
+    uint32_t pass;
+};
+static_assert(sizeof(DrawPush) == 44, "DrawPush must match native_draw.vert/.frag");
+
+// The load/store shaders' push constants (native_common.h Registers).
+struct VramPush
+{
+    int32_t base[2];
+    uint32_t size[2];
+    uint32_t fbp, fbw, fpsm, zbp, zpsm, numSamples, vramWords, writeColor, writeZ;
+};
+static_assert(sizeof(VramPush) == 52, "VramPush must match native_common.h");
+
+ResourceLayout computeLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 3u;
+    l.sets[0].meta[0].array_size = 1;
+    l.sets[0].meta[1].array_size = 1;
+    l.push_constant_size = sizeof(VramPush);
+    return l;
+}
+ResourceLayout vertexLayout()
+{
+    ResourceLayout l{};
+    l.input_mask = 0xFu;
+    l.push_constant_size = sizeof(DrawPush);
+    return l;
+}
+ResourceLayout fragmentLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].sampled_image_mask = 1u;
+    l.sets[0].fp_mask = 1u;
+    l.sets[0].meta[0].array_size = 1;
+    l.output_mask = 1u;
+    l.push_constant_size = sizeof(DrawPush);
+    return l;
+}
+
+// PS2 ALPHA (A-B)*C + D as Vulkan blending of the first pass (colour; its alpha output carries C).
+struct BlendSetup
+{
+    bool ok = false, blend = false, writeColor = true;
+    VkBlendFactor src = VK_BLEND_FACTOR_ONE, dst = VK_BLEND_FACTOR_ZERO;
+    VkBlendOp op = VK_BLEND_OP_ADD;
+};
+BlendSetup blendSetup(uint64_t alpha)
+{
+    const uint32_t a = alpha & 3u, b = (alpha >> 2) & 3u, c = (alpha >> 4) & 3u, d = (alpha >> 6) & 3u;
+    BlendSetup r;
+    if (c == 1u || c == 3u) return r; // destination alpha as the factor: not supported yet
+    r.ok = true;
+    // 0 = Cs, 1 = Cd, 2 = 0
+    if (a == b) // (X - X) * C + D = D
+    {
+        if (d == 0u) return r;                    // Cs: no blending
+        if (d == 1u) { r.writeColor = false; return r; }  // Cd: colour unchanged
+        r.blend = true; r.src = VK_BLEND_FACTOR_ZERO; r.dst = VK_BLEND_FACTOR_ZERO; return r;   // 0
+    }
+    r.blend = true;
+    const auto set = [&](VkBlendFactor s, VkBlendFactor t, VkBlendOp o) { r.src = s; r.dst = t; r.op = o; };
+    if (a == 0u && b == 1u && d == 1u) set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+    else if (a == 0u && b == 2u && d == 1u) set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+    else if (a == 2u && b == 0u && d == 1u) set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT);
+    else if (a == 0u && b == 2u && d == 2u) set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+    else if (a == 0u && b == 1u && d == 2u) set(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_OP_SUBTRACT);
+    else if (a == 1u && b == 0u && d == 0u) set(VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_OP_ADD);
+    else if (a == 1u && b == 2u && d == 0u) set(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_OP_ADD);
+    else if (a == 1u && b == 2u && d == 2u) set(VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_OP_ADD);
+    else r.ok = false;
+    return r;
+}
+
+uint64_t tex0Bits(const GSTex0Reg &t)
+{
+    return t.tbp0 | (uint64_t(t.tbw) << 14) | (uint64_t(t.psm) << 20) | (uint64_t(t.tw) << 26) | (uint64_t(t.th) << 30) |
+           (uint64_t(t.tcc) << 34) | (uint64_t(t.tfx) << 35) | (uint64_t(t.cbp) << 37) | (uint64_t(t.cpsm) << 51) |
+           (uint64_t(t.csm) << 55) | (uint64_t(t.csa) << 56);
+}
+uint64_t texaBits(const GSTexaReg &t) { return t.ta0 | (uint64_t(t.aem) << 15) | (uint64_t(t.ta1) << 32); }
+} // namespace
+
+namespace ps2x::gs
+{
+struct NativeRenderer::Draw
+{
+    std::vector<Vertex> vertices;
+    Vulkan::ImageHandle texture;  // null without TME
+    bool linear = false;
+    BlendSetup blend;
+    bool alphaPass = false;       // blended into a 32-bit frame buffer: alpha written by a second pass
+    bool depthTest = false, depthWrite = false;
+    VkCompareOp depthCompare = VK_COMPARE_OP_ALWAYS;
+    int32_t scissor[4];           // x0, y0, x1, y1 inclusive
+    DrawPush push{};
+};
+
+struct NativeRenderer::Impl
+{
+    Device &device;
+    Program *load = nullptr, *store = nullptr, *draw = nullptr;
+    BufferHandle scratch;
+    ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
+    uint32_t imageWidth = 0, imageHeight = 0;
+
+    // Textures: (TEX0, TEXA, memory generation) -> name -> image.
+    struct KeyHash
+    {
+        size_t operator()(const std::array<uint64_t, 3> &k) const { return size_t(k[0] * 31u ^ k[1] * 131u ^ k[2]); }
+    };
+    std::unordered_map<std::array<uint64_t, 3>, TextureName, KeyHash> names;
+    std::unordered_map<TextureName, ImageHandle, TextureNameHash> images;
+
+    explicit Impl(Device &d) : device(d)
+    {
+        const ResourceLayout cl = computeLayout(), vl = vertexLayout(), fl = fragmentLayout();
+        load = device.request_program(device.request_shader(k_native_load_comp, sizeof(k_native_load_comp), &cl));
+        store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
+        draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
+                                      device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
+        const uint32_t white = ~0u;
+        ImageInitialData init{&white, 0, 0};
+        blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
+    }
+
+    ImageHandle texture(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa)
+    {
+        if (!textures) return {};
+        const std::array<uint64_t, 3> key{tex0, texa, textures->memory().generation()};
+        auto it = names.find(key);
+        TextureName name;
+        std::vector<uint32_t> rgba;
+        bool decoded = false;
+        if (it != names.end())
+            name = it->second;
+        else
+        {
+            if (!textures->name(tex0, texa, name, &rgba, 0)) return {};
+            if (names.size() > 4096) names.clear();
+            names.emplace(key, name);
+            decoded = true;
+        }
+        const uint32_t w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+        bool pending = false;
+        // An HD replacement when one is there (the same lookup paraLLEl-GS's textures use).
+        if (ImageHandle hd = textures->lookup(device, tex0, texa, 0, 0, 0, w, h, pending)) return hd;
+        auto found = images.find(name);
+        if (found != images.end()) return found->second;
+        if (!decoded && !textures->name(tex0, texa, name, &rgba, 0)) return {};
+        if (rgba.size() != size_t(w) * h) return {};
+        ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        ImageInitialData init{rgba.data(), 0, 0};
+        ImageHandle image = device.create_image(info, &init);
+        if (images.size() > 1024) images.clear();
+        images.emplace(name, image);
+        return image;
+    }
+
+    void ensureTargets(uint32_t w, uint32_t h, VkDeviceSize scratchBytes)
+    {
+        if (!scratch || scratch->get_create_info().size < scratchBytes)
+        {
+            BufferCreateInfo info{};
+            info.size = std::max<VkDeviceSize>(scratchBytes, 4u << 20);
+            info.domain = BufferDomain::Device;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            scratch = device.create_buffer(info);
+        }
+        if (!color || imageWidth < w || imageHeight < h)
+        {
+            imageWidth = std::max(imageWidth, w);
+            imageHeight = std::max(imageHeight, h);
+            ImageCreateInfo info{};
+            info.width = imageWidth;
+            info.height = imageHeight;
+            info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            color = device.create_image(info);
+            info.format = VK_FORMAT_D32_SFLOAT;
+            info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            depth = device.create_image(info);
+        }
+    }
+};
+
+NativeRenderer::NativeRenderer(Vulkan::Device &device) : m_impl(std::make_unique<Impl>(device)) {}
+NativeRenderer::~NativeRenderer() = default;
+
+bool NativeRenderer::usePs2Positions()
+{
+    static const bool on = [] {
+        const char *v = std::getenv("PS2X_NATIVE_POSITIONS");
+        return v && std::strcmp(v, "ps2") == 0;
+    }();
+    return on;
+}
+
+void NativeRenderer::samplePosition(uint32_t s, uint32_t xLog2, uint32_t yLog2, float &x, float &y)
+{
+    // ubershader get_tile_info: the sample index is the low bits of the lane, which place it in the high-res grid
+    // (dimension 2^yLog2 per pixel): dense y = b0 + 2 b2, x = b1 + 2 b3; checkerboard (yLog2 - xLog2 == 1) doubles
+    // x and adds y & 1; the sparse 4-pattern (== 2) puts sample s in row s with x from 0x78.
+    const uint32_t dim = 1u << yLog2;
+    uint32_t sx = 0, sy = 0;
+    const uint32_t sparse = yLog2 - xLog2;
+    if (sparse == 2u)
+    {
+        sy = s & 7u;
+        sx = (s >> 3) << 2;
+        sx += (0x78u >> ((sy & 3u) * 2u)) & 3u;
+    }
+    else
+    {
+        sy = (s & 1u) + ((s >> 2) & 1u) * 2u;
+        sx = ((s >> 1) & 1u) + ((s >> 3) & 1u) * 2u;
+        if (sparse == 1u)
+            sx = (sx << 1) + (sy & 1u);
+    }
+    x = float(sx) / float(dim);
+    y = float(sy) / float(dim);
+}
+
+bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
+{
+    const auto refuse = [&] { ++m_stats.refused; return false; };
+    if (!draw.mesh || draw.triangles.empty()) return refuse();
+    const GSDrawState &s = draw.triangles.front().state;
+    const GSContext &c = s.context;
+    for (const GSPrimitiveBatch &t : draw.triangles)   // one state for the whole batch
+        if (std::memcmp(&t.state.context, &c, sizeof(c)) != 0 || t.state.prim.tme != s.prim.tme ||
+            t.state.prim.abe != s.prim.abe || t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip)
+            return refuse();
+    const uint32_t fpsm = c.frame.psm, zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
+    if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse();
+    if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse();
+    const uint64_t test = c.test;
+    const bool ate = test & 1u;
+    const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
+    const bool date = (test >> 14) & 1u, zte = (test >> 16) & 1u;
+    const uint32_t ztst = (test >> 17) & 3u;
+    if (date || (ate && atst != 1u && afail != 0u)) return refuse();
+    const bool zUsed = zte && ztst != 1u;
+    const bool zWrite = !c.zbuf.zmask;
+    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24) return refuse();
+    if (zte && ztst == 0u) return true; // never passes: nothing to draw
+
+    Draw d;
+    d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
+    if (!d.blend.ok) return refuse();
+    d.alphaPass = s.prim.abe && fpsm == kCT32;
+    d.depthTest = zUsed;
+    d.depthWrite = zWrite;
+    d.depthCompare = !zUsed ? VK_COMPARE_OP_ALWAYS : ztst == 2u ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
+    d.scissor[0] = c.scissor.x0; d.scissor[1] = c.scissor.y0;
+    d.scissor[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
+    d.scissor[3] = c.scissor.y1;
+
+    // Texture
+    uint32_t flags = 0;
+    if (s.prim.tme)
+    {
+        const uint32_t wms = c.clamp & 3u, wmt = (c.clamp >> 2) & 3u;
+        if (wms > 1u || wmt > 1u) return refuse();   // region clamp/repeat: not yet
+        d.texture = m_impl->texture(textures, tex0Bits(c.tex0), texaBits(s.texa));
+        if (!d.texture) return refuse();
+        const uint32_t mmag = (c.tex1 >> 5) & 1u, mmin = (c.tex1 >> 6) & 7u;
+        d.linear = mmag != 0u || mmin == 1u || (mmin & 4u) != 0u;
+        flags |= 1u | (uint32_t(c.tex0.tfx & 3u) << 1) | (uint32_t(c.tex0.tcc & 1u) << 3);
+        if (s.prim.fst) flags |= 1u << 5;
+        if (wms == 1u) flags |= 1u << 11;
+        if (wmt == 1u) flags |= 1u << 12;
+        d.push.texelScale[0] = 1.0f / float(1u << std::min<uint32_t>(c.tex0.tw, 10u)) / 16.0f;
+        d.push.texelScale[1] = 1.0f / float(1u << std::min<uint32_t>(c.tex0.th, 10u)) / 16.0f;
+    }
+    if (s.prim.fge) flags |= 1u << 4;
+    if (ate) flags |= (1u << 6) | (atst << 7);
+    if (c.fba & 1u) flags |= 1u << 10;
+    const uint32_t csel = (c.alpha >> 4) & 3u;
+    flags |= csel << 13;
+    d.push.flags = flags;
+    d.push.alphaRef = aref;
+    d.push.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
+    d.push.fogColor = uint32_t(s.fogR) | (uint32_t(s.fogG) << 8) | (uint32_t(s.fogB) << 16);
+
+    // Vertices: positions from the 3D mesh (the projection the program uses), everything else from its output.
+    const native::Batch &mesh = *draw.mesh;
+    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+    const double zmax = zpsm == kZ24 ? 16777215.0 : 4294967295.0;
+    const bool ps2 = usePs2Positions();
+    d.vertices.reserve(draw.triangles.size() * 3u);
+    int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
+    for (size_t t = 0; t < draw.triangles.size(); ++t)
+    {
+        const GSPrimitiveBatch &tri = draw.triangles[t];
+        const GSVertex &flat = tri.vertices[2];
+        for (int k = 0; k < 3; ++k)
+        {
+            const GSVertex &pv = tri.vertices[size_t(k)];
+            const uint16_t mi = draw.meshIndex[t][size_t(k)];
+            if (mi >= mesh.vertices.size()) return refuse();
+            const native::Vertex &mv = mesh.vertices[mi];
+            Vertex v{};
+            double x, y, z;
+            if (ps2)
+            {
+                x = pv.x - ofx;
+                y = pv.y - ofy;
+                z = pv.z;
+            }
+            else
+            {
+                if (!(mv.pos[2] > 1e-3f)) return refuse();
+                x = double(mesh.camera.fx) * mv.pos[0] / mv.pos[2] + mesh.camera.cx - ofx;
+                y = double(mesh.camera.fy) * mv.pos[1] / mv.pos[2] + mesh.camera.cy - ofy;
+                z = double(mesh.camera.za) + double(mesh.camera.zb) / mv.pos[2];
+            }
+            z = std::clamp(z, 0.0, zmax);
+            v.pos[0] = float(x);
+            v.pos[1] = float(y);
+            v.pos[2] = float(z / 4294967296.0);
+            const GSVertex &col = s.prim.iip ? pv : flat;
+            v.color[0] = col.r; v.color[1] = col.g; v.color[2] = col.b; v.color[3] = col.a;
+            if (s.prim.fst) { v.stqf[0] = pv.u; v.stqf[1] = pv.v; v.stqf[2] = 1.0f; }
+            else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
+            v.stqf[3] = pv.fog / 255.0f;
+            std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
+            lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
+            hi[0] = std::max(hi[0], int32_t(std::ceil(x))); hi[1] = std::max(hi[1], int32_t(std::ceil(y)));
+            d.vertices.push_back(v);
+        }
+    }
+    const int32_t rect[4] = {std::max(lo[0], d.scissor[0]), std::max(lo[1], d.scissor[1]),
+                             std::min(hi[0], d.scissor[2]), std::min(hi[1], d.scissor[3])};
+    if (rect[0] > rect[2] || rect[1] > rect[3]) return true;   // off screen: nothing to draw
+
+    const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
+    if (!m_draws.empty() && !(target == m_target)) return refuse();   // the caller flushes and asks again
+    if (m_draws.empty())
+    {
+        m_target = target;
+        std::memcpy(m_rect, rect, sizeof(m_rect));
+    }
+    else
+    {
+        m_rect[0] = std::min(m_rect[0], rect[0]); m_rect[1] = std::min(m_rect[1], rect[1]);
+        m_rect[2] = std::max(m_rect[2], rect[2]); m_rect[3] = std::max(m_rect[3], rect[3]);
+    }
+    m_stats.triangles += draw.triangles.size();
+    ++m_stats.draws;
+    m_draws.push_back(std::move(d));
+    return true;
+}
+
+void NativeRenderer::flush(ParallelGS::GSInterface &gs)
+{
+    if (m_draws.empty()) return;
+    ++m_stats.groups;
+    const Target t = m_target;
+    const uint32_t x0 = uint32_t(m_rect[0]), y0 = uint32_t(m_rect[1]);
+    const uint32_t w = uint32_t(m_rect[2] - m_rect[0] + 1), h = uint32_t(m_rect[3] - m_rect[1] + 1);
+    Impl &impl = *m_impl;
+    gs.native_draw(t.fbp, t.fbw, t.fpsm, t.zbp, t.zpsm, x0, y0, uint32_t(m_rect[2]), uint32_t(m_rect[3]),
+                   [&](const ParallelGS::GSInterface::NativePass &pass) {
+        CommandBuffer &cmd = *pass.cmd;
+        const uint32_t samples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);
+        const uint32_t tall = h * samples;
+        if (tall > kMaxTall) return;   // (a frame buffer this tall never happens in DW5)
+        const VkDeviceSize planeBytes = VkDeviceSize(w) * tall * 4u;
+        impl.ensureTargets(w, tall, planeBytes * 2u);
+
+        VramPush vp{};
+        vp.base[0] = int32_t(x0); vp.base[1] = int32_t(y0);
+        vp.size[0] = w; vp.size[1] = h;
+        vp.fbp = t.fbp; vp.fbw = t.fbw; vp.fpsm = t.fpsm; vp.zbp = t.zbp; vp.zpsm = t.zpsm;
+        vp.numSamples = samples;
+        vp.vramWords = pass.vram_size / 4u;
+        const auto fullBarrier = [&] {
+            cmd.barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        };
+
+        // paraLLEl-GS leaves its own pipeline state (subgroup size control, specialization constants) set
+        const auto computeState = [&](Program *program) {
+            cmd.set_program(program);
+            cmd.enable_subgroup_size_control(false);
+            cmd.set_subgroup_size_log2(false, 0, 0);
+            cmd.set_specialization_constant_mask(0);
+        };
+        // 1. VRAM -> scratch (colour words, then depth floats; samples stacked) -> images
+        computeState(impl.load);
+        cmd.set_storage_buffer(0, 0, *pass.vram);
+        cmd.set_storage_buffer(0, 1, *impl.scratch);
+        cmd.push_constants(&vp, 0, sizeof(vp));
+        cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+        fullBarrier();
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {w, tall, 1};
+        cmd.copy_buffer_to_image(*impl.color, *impl.scratch, 1, &copy);
+        copy.bufferOffset = planeBytes;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        cmd.copy_buffer_to_image(*impl.depth, *impl.scratch, 1, &copy);
+        fullBarrier();
+
+        // 2. the draws, once per sample (one viewport per stacked sample)
+        RenderPassInfo rp;
+        rp.num_color_attachments = 1;
+        rp.color_attachments[0] = &impl.color->get_view();
+        rp.depth_stencil = &impl.depth->get_view();
+        rp.load_attachments = 1u;
+        rp.store_attachments = 1u;
+        rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+        rp.render_area = {{0, 0}, {w, tall}};
+        cmd.begin_render_pass(rp);
+        cmd.set_opaque_state();
+        cmd.set_specialization_constant_mask(0);
+        cmd.set_program(impl.draw);
+        cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, pos));
+        cmd.set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+        cmd.set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, stqf));
+        cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
+        cmd.set_cull_mode(VK_CULL_MODE_NONE);
+        for (const Draw &d : m_draws)
+        {
+            const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
+            std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+            cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
+                            d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+            const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];
+            const int32_t sx1 = std::min(d.scissor[2], m_rect[2]) - m_rect[0], sy1 = std::min(d.scissor[3], m_rect[3]) - m_rect[1];
+            if (sx0 > sx1 || sy0 > sy1) continue;
+            for (uint32_t s = 0; s < samples; ++s)
+            {
+                float ox, oy;
+                samplePosition(s, pass.sampling_rate_x_log2, pass.sampling_rate_y_log2, ox, oy);
+                DrawPush push = d.push;
+                push.offset[0] = 0.5f - ox - float(m_rect[0]);
+                push.offset[1] = 0.5f - oy - float(m_rect[1]);
+                push.scale[0] = 2.0f / float(w);
+                push.scale[1] = 2.0f / float(h);
+                cmd.set_viewport({0.0f, float(s * h), float(w), float(h), 0.0f, 1.0f});
+                cmd.set_scissor({{sx0, int32_t(s * h) + sy0}, {uint32_t(sx1 - sx0 + 1), uint32_t(sy1 - sy0 + 1)}});
+                for (uint32_t passIndex = 1; passIndex <= (d.alphaPass ? 2u : 1u); ++passIndex)
+                {
+                    const bool second = passIndex == 2u;
+                    push.pass = (d.blend.blend && !second) ? 1u : 0u;
+                    cmd.push_constants(&push, 0, sizeof(push));
+                    cmd.set_depth_test(d.depthTest || d.depthWrite, d.depthWrite && !second);
+                    cmd.set_depth_compare(second && d.depthWrite ? VK_COMPARE_OP_GREATER_OR_EQUAL : d.depthCompare);
+                    if (second)
+                    {
+                        cmd.set_blend_enable(false);
+                        cmd.set_color_write_mask(VK_COLOR_COMPONENT_A_BIT);
+                    }
+                    else
+                    {
+                        cmd.set_blend_enable(d.blend.blend);
+                        if (d.blend.blend)
+                        {
+                            cmd.set_blend_factors(d.blend.src, VK_BLEND_FACTOR_ZERO, d.blend.dst, VK_BLEND_FACTOR_ONE);
+                            cmd.set_blend_op(d.blend.op, VK_BLEND_OP_ADD);
+                        }
+                        uint32_t mask = d.blend.writeColor ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) : 0u;
+                        if (!d.blend.blend && t.fpsm == kCT32) mask |= VK_COLOR_COMPONENT_A_BIT;   // unblended: alpha with colour
+                        cmd.set_color_write_mask(mask);
+                    }
+                    cmd.draw(uint32_t(d.vertices.size()));
+                }
+            }
+        }
+        cmd.end_render_pass();
+        fullBarrier();
+
+        // 3. images -> scratch -> VRAM
+        copy.bufferOffset = 0;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        cmd.copy_image_to_buffer(*impl.scratch, *impl.color, 1, &copy);
+        copy.bufferOffset = planeBytes;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        cmd.copy_image_to_buffer(*impl.scratch, *impl.depth, 1, &copy);
+        fullBarrier();
+        vp.writeColor = 1u;
+        vp.writeZ = t.zbp != ~0u ? 1u : 0u;
+        computeState(impl.store);
+        cmd.set_storage_buffer(0, 0, *pass.vram);
+        cmd.set_storage_buffer(0, 1, *impl.scratch);
+        cmd.push_constants(&vp, 0, sizeof(vp));
+        cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    });
+    m_draws.clear();
+}
+} // namespace ps2x::gs

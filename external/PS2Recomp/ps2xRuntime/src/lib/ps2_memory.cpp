@@ -2559,6 +2559,24 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         m_gifArbiter->drain();
 }
 
+void PS2Memory::submitNativeGifPacket(const uint8_t *data, uint32_t sizeBytes,
+                                      std::shared_ptr<const ps2x::native::Batch> mesh)
+{
+    if (!m_nativePacketFn || !data || sizeBytes < 16)
+    {
+        submitGifPacket(GifPathId::Path1, data, sizeBytes);
+        return;
+    }
+    if (!m_gifArbiter)
+    {
+        m_nativePacketFn(data, sizeBytes, std::move(mesh));
+        return;
+    }
+    std::vector<uint8_t> packet(data, data + sizeBytes);
+    m_gifArbiter->submitCall([fn = m_nativePacketFn, packet = std::move(packet), mesh = std::move(mesh)]() mutable
+                             { fn(packet.data(), uint32_t(packet.size()), std::move(mesh)); });
+}
+
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
 {
     if (!ps2x::device::executingCommand())

@@ -108,6 +108,7 @@ GSMemoryShadow::GSMemoryShadow() : m_mem(kBytes, 0), m_unknown(kBlocks, 1) {}
 
 void GSMemoryShadow::reset(const uint8_t *vram)
 {
+    ++m_generation;
     if (vram) std::memcpy(m_mem.data(), vram, kBytes);
     std::fill(m_unknown.begin(), m_unknown.end(), vram ? 0 : 1);
     m_pending.clear();
@@ -152,6 +153,7 @@ uint32_t GSMemoryShadow::read(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x
 
 void GSMemoryShadow::write(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
 {
+    ++m_generation;
     uint8_t *m = m_mem.data();
     auto wr = [&](uint32_t a, const void *src, size_t n) { std::memcpy(m + (a & kMask), src, n); };
     switch (psm)
@@ -177,6 +179,7 @@ void GSMemoryShadow::write(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, u
 
 void GSMemoryShadow::markRect(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool dirty)
 {
+    ++m_generation;
     // Page granular: covers every format's own block arrangement inside a page.
     const Format f = format(psm);
     const uint32_t pagesPerRow = std::max(1u, (bw * 64u) / f.pw);
@@ -197,6 +200,7 @@ void GSMemoryShadow::beginTransfer(const GSTransferCommand &c)
 
 void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
 {
+    ++m_generation;
     if (m_transfer.direction != 0 || !data) return;
     const auto &b = m_transfer.bitbltbuf;
     const Format f = format(b.dpsm);
@@ -236,6 +240,7 @@ void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
 
 void GSMemoryShadow::localCopy(const GSTransferCommand &c)
 {
+    ++m_generation;
     const auto &b = c.bitbltbuf;
     const uint32_t w = c.trxreg.rrw, h = c.trxreg.rrh;
     if (!w || !h) return;

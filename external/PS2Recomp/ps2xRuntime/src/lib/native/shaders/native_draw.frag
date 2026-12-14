@@ -1,0 +1,95 @@
+#version 450
+// The GS's texture function, fog, alpha test and output for one natively drawn batch (see native_draw.vert).
+layout(location = 0) noperspective in vec4 vColor;
+layout(location = 1) noperspective in vec4 vSTQF;
+layout(location = 2) in vec3 vNormal;
+
+layout(set = 0, binding = 0) uniform sampler2D uTexture;
+
+layout(push_constant) uniform Registers
+{
+	vec2 offset;
+	vec2 scale;
+	uint flags;         // bit 0 TME, 1-2 TFX, 3 TCC, 4 FGE, 5 FST, 6 ATE, 7-9 ATST, 10 FBA, 11 clamp S, 12 clamp T,
+	                    // 13-14 blend factor (0 As, 2 FIX), 15 alpha only (second pass)
+	uint alpha_ref;
+	float fix;          // FIX / 128
+	uint fog_color;
+	vec2 texel_scale;
+	uint pass;
+} registers;
+
+layout(location = 0) out vec4 FragColor;
+
+bool flag(uint bit) { return (registers.flags & (1u << bit)) != 0u; }
+
+void main()
+{
+	vec4 cv = vColor * 255.0;
+	vec4 c = cv;
+	if (flag(0))
+	{
+		// As paraLLEl-GS's ubershader (sample_texture): coordinates in the PS2 texture's texels, clamped to the
+		// texel centres, snapped to 1/16 texel; an HD replacement is sampled at the same place.
+		vec2 size = 1.0 / (registers.texel_scale * 16.0);
+		vec2 t = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * size;
+		if (flag(11)) t.x = clamp(t.x, 0.5, size.x - 0.5);
+		if (flag(12)) t.y = clamp(t.y, 0.5, size.y - 0.5);
+		t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
+		vec4 ct = roundEven(textureLod(uTexture, t / size, 0.0) * 255.0);
+		uint tfx = (registers.flags >> 1u) & 3u;
+		bool tcc = flag(3);
+		if (tfx == 0u)
+		{
+			c.rgb = min(cv.rgb * ct.rgb / 128.0, 255.0);
+			c.a = tcc ? min(cv.a * ct.a / 128.0, 255.0) : cv.a;
+		}
+		else if (tfx == 1u)
+		{
+			c.rgb = ct.rgb;
+			c.a = tcc ? ct.a : cv.a;
+		}
+		else
+		{
+			c.rgb = min(cv.rgb * ct.rgb / 128.0 + cv.a, 255.0);
+			c.a = tcc ? (tfx == 2u ? min(ct.a + cv.a, 255.0) : ct.a) : cv.a;
+		}
+	}
+	c = floor(c);   // the GS works in whole 8-bit steps
+
+	if (flag(4))
+	{
+		float f = floor(vSTQF.w * 255.0 + 0.5);
+		vec3 fog = vec3(unpackUnorm4x8(registers.fog_color).rgb) * 255.0;
+		c.rgb = floor(fog + (c.rgb - fog) * f * (1.0 / 256.0) + 0.5);
+	}
+
+	if (flag(6))
+	{
+		uint a = uint(c.a), ref = registers.alpha_ref;
+		bool pass;
+		switch ((registers.flags >> 7u) & 7u)
+		{
+		case 0u: pass = false; break;
+		case 1u: pass = true; break;
+		case 2u: pass = a < ref; break;
+		case 3u: pass = a <= ref; break;
+		case 4u: pass = a == ref; break;
+		case 5u: pass = a >= ref; break;
+		case 6u: pass = a > ref; break;
+		default: pass = a != ref; break;
+		}
+		if (!pass)
+			discard;
+	}
+
+	float stored_alpha = flag(10) ? float(uint(c.a) | 0x80u) : c.a;
+	if (registers.pass == 1u)
+	{
+		// blending pass: the colour, and the blend factor in alpha (alpha written by the second pass)
+		float factor = ((registers.flags >> 13u) & 3u) == 2u ? registers.fix : c.a / 128.0;
+		FragColor = vec4(c.rgb / 255.0, min(factor, 1.0));
+	}
+	else
+		FragColor = vec4(c.rgb, stored_alpha) / 255.0;
+}

@@ -1061,7 +1061,9 @@ void VU1Interpreter::finishXgkick()
         }
     }
 
-    if (m_activeMemory)
+    if (m_activeMemory && m_nativeBatch)
+        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_nativeBatch));
+    else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
@@ -2178,14 +2180,23 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
     }
     // DW5XL fork, issue 101: the character batches as 3D meshes for the modern renderer.
+    // PS2X_NATIVE_SCENE=2: the run still executes (VU state stays exact), its packet is drawn natively.
     if (m_unit == Unit::VU1 && memory && !m_verifyShadow && ps2x::native::Scene::enabled() &&
         ps2x::native::isCharacterProgram(vuCode, m_state.pc, memory->getVU1CodeGeneration()))
     {
         ps2x::native::Batch batch;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
+        m_nativeBatch.reset();
         if (ps2x::native::decodeCharacterBatch(vuData, m_state, batch))
-            ps2x::native::Scene::instance().add(std::move(batch));
+        {
+            if (ps2x::native::Scene::drawNative())
+                m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
+            else
+                ps2x::native::Scene::instance().add(std::move(batch));
+        }
     }
+    else if (m_unit == Unit::VU1 && m_state.pc != 0x0010u)
+        m_nativeBatch.reset(); // another program, or not a character run: its packets stay on the PS2 path
     m_lastRunLifted = false;
     if (!m_verifyShadow && runLiftedChecked(vuCode, codeSize, vuData, dataSize, gs, memory))
     {

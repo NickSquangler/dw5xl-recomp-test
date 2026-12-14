@@ -14,6 +14,7 @@ public:
     void Reset() override;
     void SerializeState(ps2x::StateArchive &archive) override; // DW5XL (issue 027)
     void Submit(const GSPrimitiveBatch &) override;
+    bool SubmitNative(const GSNativeDraw &) override;
     void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override;
     void BeginTransfer(const GSTransferCommand &) override;
     void UploadImage(const uint8_t *, uint32_t) override;
@@ -34,6 +35,8 @@ public:
     uint32_t GetResolutionScale() const override;
     void SetAASamples(uint32_t samples) override;
     uint32_t GetAASamples() const override;
+    // Issue 101: batches drawn natively so far (tests, stats).
+    uint64_t NativeDrawCount() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

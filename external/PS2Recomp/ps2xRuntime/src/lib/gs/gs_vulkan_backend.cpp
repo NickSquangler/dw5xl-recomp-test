@@ -5,6 +5,8 @@
 #include "ps2_runtime.h"
 #include "gs_vulkan_scanout.h"
 #include "gs_texture_replace.h"
+#include "gs_native_renderer.h"
+#include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/state_archive.h"
@@ -65,6 +67,8 @@ struct GSVulkanBackend::Impl
         if (texturesChecked || PS2Runtime::getIoPaths().elfPath.empty()) return;
         texturesChecked = true;
         textures = ps2x::gs::GSTextureReplacer::createFromEnvironment();
+        // Issue 101: native drawing decodes textures from the replacer's memory copy, wanted or not.
+        if (!textures && ps2x::native::Scene::drawNative()) textures = ps2x::gs::GSTextureReplacer::createForTest();
         static_assert(ParallelGS::GSInterface::kReplacementImageMisc == ps2x::gs::kReplacementImageMisc,
                       "patch 0007 and the texture replacer must mark replacement images the same way");
         if (textures)
@@ -146,10 +150,14 @@ struct GSVulkanBackend::Impl
         if (!Vulkan::Context::init_loader(nullptr))
             throw std::runtime_error("Vulkan loader is unavailable");
         context.set_num_thread_indices(1);
+        // DW5XL-DEBUG: on a CPU Vulkan driver (tools and tests, PS2X_ALLOW_SOFTWARE_VULKAN=1) descriptor buffers and
+        // heaps stay off: Mesa's lavapipe 25.2 crashes graphics pipelines that use them (issue 101 work log).
+        const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
+        const bool plainDescriptors = software && software[0] == '1';
         if (!context.init_instance_and_device(nullptr, 0, nullptr, 0,
             Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
-            Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
-            Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT))
+            (plainDescriptors ? 0 : Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
+                                    Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT)))
             throw std::runtime_error("Vulkan device creation failed");
         device.set_context(context);
         // Keep enough Granite PerFrame contexts that a multi-flush field + 3-slot
@@ -180,7 +188,9 @@ struct GSVulkanBackend::Impl
         gs.set_smooth_sprites(outputScale > 1u);   // DW5XL issue 047: 1x stays on the native grid
         scanout.Initialize(snapshot.data(), vramBytes);
         const auto &gpu = device.get_gpu_properties();
-        if (gpu.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+        // DW5XL-DEBUG: PS2X_ALLOW_SOFTWARE_VULKAN=1 lets tools (gsrender, renderer tests) run on a CPU Vulkan driver.
+        const char *allowSoftware = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
+        if (gpu.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU && !(allowSoftware && allowSoftware[0] == '1'))
             throw std::runtime_error("software Vulkan devices are not a GPU renderer");
         std::fprintf(stderr, "[gs:vulkan] device=%s vendor=0x%04x device=0x%04x; GPU compute rasterization (AA=%u samples)\n",
             gpu.deviceName, gpu.vendorID, gpu.deviceID, static_cast<unsigned>(opts.super_sampling));
@@ -202,7 +212,42 @@ struct GSVulkanBackend::Impl
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
+        flushNative();   // issue 101: queued native draws come before anything else
         return lock;
+    }
+    // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
+    std::unique_ptr<ps2x::gs::NativeRenderer> native;
+    void flushNative()
+    {
+        if (native && native->pending())
+        {
+            native->flush(gs);
+            dirty = true;
+        }
+    }
+    bool submitNative(const GSNativeDraw &draw)
+    {
+        ensureTextures();
+        if (!native)
+        {
+            if (!ps2x::native::Scene::drawNative()) return false;
+            native = std::make_unique<ps2x::gs::NativeRenderer>(device);
+        }
+        if (!native->add(draw, textures.get()))
+        {
+            // another frame buffer: draw what is queued, then try once more
+            if (!native->pending()) return false;
+            flushNative();
+            if (!native->add(draw, textures.get())) return false;
+        }
+        if (textures) textures->memory().noteDraw(draw.triangles.front().state);
+        static const bool s_stats = [] { const char *v = std::getenv("PS2X_STATS"); return v && *v && *v != '0'; }();
+        const auto &st = native->stats();
+        if (s_stats && st.draws % 20000u == 1u)
+            std::fprintf(stderr, "[native] draws=%llu groups=%llu triangles=%llu refused=%llu\n",
+                         static_cast<unsigned long long>(st.draws), static_cast<unsigned long long>(st.groups),
+                         static_cast<unsigned long long>(st.triangles), static_cast<unsigned long long>(st.refused));
+        return true;
     }
 
     void reg(Reg id, uint64_t bits, bool force = false)
@@ -320,6 +365,17 @@ void GSVulkanBackend::Reset()
     m_impl->fifo.clear(); m_impl->fifoRead = 0; m_impl->uploadTail.clear();
 }
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &b) { auto lock = m_impl->access(); m_impl->submit(b); }
+uint64_t GSVulkanBackend::NativeDrawCount() const
+{
+    std::unique_lock lock(m_impl->mutex);
+    return m_impl->native ? m_impl->native->stats().draws : 0u;
+}
+bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
+{
+    std::unique_lock lock(m_impl->mutex);   // not access(): that would draw the queue on every batch
+    Util::register_thread_index(0);
+    return m_impl->submitNative(draw);
+}
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
 {
     auto lock = m_impl->access();

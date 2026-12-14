@@ -2,10 +2,24 @@
 
 #include "runtime/gs/gs_types.h"
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace ps2x { class StateArchive; }
+namespace ps2x::native { struct Batch; }
+
+// DW5XL fork, issue 101 phase 1: one run of a natively drawn VU1 program. `triangles` are the PS2 triangles its
+// GIF packet would have drawn (with their full draw state and per-vertex ST/Q/RGBA/fog), in order; `meshIndex`
+// gives, for each triangle vertex, its vertex in `mesh` (the run's 3D mesh). A backend that cannot draw it
+// natively returns false from SubmitNative and the triangles are drawn as before.
+struct GSNativeDraw
+{
+    std::shared_ptr<const ps2x::native::Batch> mesh;
+    std::vector<GSPrimitiveBatch> triangles;
+    std::vector<std::array<uint16_t, 3>> meshIndex;
+};
 
 class GSRasterBackend
 {
@@ -16,6 +30,11 @@ public:
     virtual void Reset() = 0;
 
     virtual void Submit(const GSPrimitiveBatch &batch) = 0;
+    virtual bool SubmitNative(const GSNativeDraw &draw)
+    {
+        (void)draw;
+        return false;
+    }
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

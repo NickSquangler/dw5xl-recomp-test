@@ -1,0 +1,148 @@
+Native renderer hook (DW5XL fork, issue 101)
+
+Lets an application draw into the GS frame buffer with its own Vulkan work, in order with the GS stream:
+GSInterface::native_draw flushes everything recorded so far, hands over the renderer's command buffer, the VRAM
+buffer (single-rate copy, reference copy and the sample planes) and the super-sampling rate, then marks the drawn
+rectangle of the frame buffer and Z buffer written (super samples kept valid, cached textures over it invalidated).
+DW5XL draws its character meshes this way (gs_native_renderer.cpp).
+
+Applies on top of 0001 to 0011.
+
+diff --git a/gs/gs_interface.cpp b/gs/gs_interface.cpp
+index 7610cbb..286d2b1 100644
+--- a/gs/gs_interface.cpp
++++ b/gs/gs_interface.cpp
+@@ -133,6 +133,27 @@ static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
+ 	return false;
+ }
+ 
++void GSInterface::native_draw(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t zbp, uint32_t zpsm,
++                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
++                              const std::function<void (const NativePass &)> &fn)
++{
++	// Everything recorded so far (copies, texture uploads, the render pass) happens first.
++	tracker.flush_render_pass(FlushReason::TextureHazard);
++	NativePass pass = {};
++	pass.device = &renderer.get_device();
++	pass.cmd = &renderer.begin_native_pass();
++	pass.vram = &renderer.get_vram_buffer();
++	pass.vram_size = renderer.get_vram_size();
++	pass.sampling_rate_x_log2 = sampling_rate_x_log2;
++	pass.sampling_rate_y_log2 = sampling_rate_y_log2;
++	fn(pass);
++	renderer.end_native_pass();
++	const uint32_t w = x1 - x0 + 1, h = y1 - y0 + 1;
++	tracker.mark_external_super_sampled_write(compute_page_rect(fbp * PGS_BLOCKS_PER_PAGE, x0, y0, w, h, fbw, psm));
++	if (zbp != UINT32_MAX)
++		tracker.mark_external_super_sampled_write(compute_page_rect(zbp * PGS_BLOCKS_PER_PAGE, x0, y0, w, h, fbw, zpsm));
++}
++
+ void GSInterface::flush_render_pass(FlushReason reason)
+ {
+ 	ParallelGS::RenderPass rp = {};
+diff --git a/gs/gs_interface.hpp b/gs/gs_interface.hpp
+index 441f1f0..249ef9d 100644
+--- a/gs/gs_interface.hpp
++++ b/gs/gs_interface.hpp
+@@ -293,6 +293,22 @@ public:
+ 	using TextureReplacementFn = std::function<Vulkan::ImageHandle (const TextureDescriptor &desc, uint64_t tex0, uint64_t texa, uint64_t clamp, bool &pending)>;
+ 	void set_texture_replacement(TextureReplacementFn fn) { texture_replacement = std::move(fn); }
+ 
++	// DW5XL (issue 101): drawing by a native renderer, in order with the GS stream. Everything before it is
++	// flushed; `fn` records into the renderer's command buffer, reading and writing the frame buffer (and Z) in
++	// VRAM's swizzled layout, all sample planes included. The pixels x0..x1, y0..y1 (inclusive) of both buffers
++	// are marked written. zbp/zpsm UINT32_MAX: no Z buffer.
++	struct NativePass
++	{
++		Vulkan::Device *device;
++		Vulkan::CommandBuffer *cmd;
++		const Vulkan::Buffer *vram;
++		uint32_t vram_size;
++		uint32_t sampling_rate_x_log2, sampling_rate_y_log2;
++	};
++	void native_draw(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t zbp, uint32_t zpsm,
++	                 uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
++	                 const std::function<void (const NativePass &)> &fn);
++
+ 	// GIF payload format.
+ 	void gif_transfer(uint32_t path, const void *data, size_t size);
+ 
+diff --git a/gs/gs_renderer.cpp b/gs/gs_renderer.cpp
+index 06b0f17..060a447 100644
+--- a/gs/gs_renderer.cpp
++++ b/gs/gs_renderer.cpp
+@@ -3934,6 +3934,22 @@ void GSRenderer::flush_cache_upload()
+ 	post_image_barriers.clear();
+ }
+ 
++Vulkan::CommandBuffer &GSRenderer::begin_native_pass()
++{
++	ensure_command_buffer(direct_cmd, Vulkan::CommandBuffer::Type::Generic);
++	direct_cmd->barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++	                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++	direct_cmd->begin_region("dw5xl-native");
++	return *direct_cmd;
++}
++
++void GSRenderer::end_native_pass()
++{
++	direct_cmd->end_region();
++	direct_cmd->barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++	                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++}
++
+ void GSRenderer::mark_shadow_page_sync(uint32_t page_index)
+ {
+ 	sync_vram_shadow_pages[page_index / 32u] |= 1u << (page_index & 31u);
+diff --git a/gs/gs_renderer.hpp b/gs/gs_renderer.hpp
+index 9280663..9deceb4 100644
+--- a/gs/gs_renderer.hpp
++++ b/gs/gs_renderer.hpp
+@@ -324,6 +324,15 @@ public:
+ 
+ 	SuperSampling get_max_supported_super_sampling() const;
+ 
++	// DW5XL (issue 101): a native renderer records into the renderer's command stream, after everything already
++	// recorded; begin/end add full barriers on VRAM. The VRAM buffer holds the single-rate copy, the reference copy
++	// and one copy per sample (each vram_size bytes, see init_vram).
++	Vulkan::CommandBuffer &begin_native_pass();
++	void end_native_pass();
++	const Vulkan::Buffer &get_vram_buffer() const { return *buffers.gpu; }
++	uint32_t get_vram_size() const { return vram_size; }
++	Vulkan::Device &get_device() { return *device; }
++
+ 	void set_field_aware_super_sampling(bool enable);
+ 
+ private:
+diff --git a/gs/page_tracker.cpp b/gs/page_tracker.cpp
+index 4119859..a0fa82d 100644
+--- a/gs/page_tracker.cpp
++++ b/gs/page_tracker.cpp
+@@ -144,6 +144,14 @@ void PageTracker::mark_external_write(const PageRect &rect)
+ 	invalidate_texture_cache(UINT32_MAX);
+ }
+ 
++void PageTracker::mark_external_super_sampled_write(const PageRect &rect)
++{
++	for (unsigned y = 0; y < rect.page_height; y++)
++		for (unsigned x = 0; x < rect.page_width; x++)
++			page_state[(rect.base_page + y * rect.page_stride + x) & page_state_mask].flags |= PAGE_STATE_MAY_SUPER_SAMPLE_BIT;
++	mark_external_write(rect);
++}
++
+ bool PageTracker::texture_may_super_sample(const PageRect &rect) const
+ {
+ 	// Only check the base page since otherwise we may easily get false positives
+diff --git a/gs/page_tracker.hpp b/gs/page_tracker.hpp
+index c06fd1d..b305677 100644
+--- a/gs/page_tracker.hpp
++++ b/gs/page_tracker.hpp
+@@ -144,6 +144,8 @@ public:
+ 	void clear_copy_pages();
+ 
+ 	void mark_external_write(const PageRect &rect);
++	// DW5XL (issue 101): memory written by a native renderer, which keeps the super samples valid.
++	void mark_external_super_sampled_write(const PageRect &rect);
+ 
+ 	void mark_fb_write(const PageRect &rect);
+ 	// For read-only depth.
