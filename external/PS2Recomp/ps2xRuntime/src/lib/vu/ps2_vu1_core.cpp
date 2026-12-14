@@ -174,6 +174,7 @@ void VU1Interpreter::resetScheduler()
     m_efu = {};
     m_storePipeline = {};
     m_xgkick.reset();
+    m_xgkickNativeBatch.reset();
     m_ready = {};
     m_efuResourceReady = 0;
     m_nextCommitCycle = std::numeric_limits<uint64_t>::max();
@@ -1061,8 +1062,8 @@ void VU1Interpreter::finishXgkick()
         }
     }
 
-    if (m_activeMemory && m_xgkick.nativeBatch)
-        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_xgkick.nativeBatch));
+    if (m_activeMemory && m_xgkickNativeBatch)
+        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_xgkickNativeBatch));
     else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -1082,7 +1083,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
-    m_xgkick.nativeBatch = std::move(m_nativeBatch);   // issue 101: the first kick of a decoded run takes its batch
+    m_xgkickNativeBatch = std::move(m_nativeBatch);   // issue 101: the first kick of a decoded run takes its batch
 }
 
 void VU1Interpreter::advanceOneCycle()

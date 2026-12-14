@@ -224,9 +224,6 @@ private:
         uint64_t issueCycle = 0;
         bool active = false;
         bool currentTagEop = false;
-        // Issue 101: the decoded 3D batch of the run that started this kick. A kick can finish during the next run,
-        // after that run has decoded its own batch, so the batch travels with the kick.
-        std::shared_ptr<const ps2x::native::Batch> nativeBatch;
 
         // Only bytes below copiedBytes are ever read, so the 64 KB buffer is not cleared.
         void reset()
@@ -234,7 +231,6 @@ private:
             sourceAddress = totalBytes = copiedBytes = currentTagEnd = cycleCredit = 0u;
             issueCycle = 0u;
             active = currentTagEop = false;
-            nativeBatch.reset();
         }
     };
 
@@ -310,6 +306,10 @@ private:
     bool m_verifyShadow = false;
     // Issue 101 (PS2X_NATIVE_SCENE=2): the mesh of the running character batch; its XGKICK packet is drawn natively.
     std::shared_ptr<const ps2x::native::Batch> m_nativeBatch;
+    // Issue 101: the batch of the run that started the XGKICK in flight. A kick can finish during the next run, after
+    // that run has decoded its own batch, so the batch travels with the kick (kept outside XgkickPipeline, which
+    // save states copy byte for byte).
+    std::shared_ptr<const ps2x::native::Batch> m_xgkickNativeBatch;
     bool m_liftCanceled = false;
     bool m_lastRunLifted = false; // the last run() executed translated code (census, issue 025)
 
