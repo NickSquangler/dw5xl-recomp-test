@@ -5,10 +5,14 @@
 #include "host_window_sdl.h"
 #include "sdl_presenter.h"
 #include "runtime/host_window.h"
+#include "gs_gpu_picture.h"
+#include "context.hpp"
+#include "device.hpp"
 #include "raylib.h"
 #include <SDL3/SDL.h>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <vector>
@@ -193,10 +197,111 @@ int present()
     std::printf("PASS present: 4 frames to a %dx%d swapchain\n", w, h);
     return 0;
 }
+// The renderer's side on a device of its own: a shared picture filled with a pattern, released to the window, which
+// imports it, copies it and must read back the same pixels (twice: the second time the import is reused).
+int gpu()
+{
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
+    if (!ps2x::host::openSdlWindow("host_window_test", 640, 448, false))
+    {
+        std::printf("SKIP gpu: no SDL window here\n");
+        return 77;
+    }
+    auto presenter = std::make_unique<ps2x::host::SdlPresenter>();
+    if (!presenter->init(ps2x::host::sdl::window(), true) || !presenter->canImport())
+    {
+        presenter.reset();
+        ps2x::host::closeSdlWindow();
+        std::printf("SKIP gpu: no Vulkan surface or no importable memory here\n");
+        return 77;
+    }
+    int failures = 0;
+    {
+        Vulkan::Context context;
+        Vulkan::Device device;
+        if (!Vulkan::Context::init_loader(nullptr) || !context.init_instance_and_device(nullptr, 0, nullptr, 0))
+        {
+            std::printf("FAIL gpu: no renderer device\n");
+            return 1;
+        }
+        device.set_context(context);
+        uint8_t dev[16], drv[16];
+        presenter->deviceIds(dev, drv);
+        if (std::memcmp(dev, device.get_device_features().vk11_props.deviceUUID, 16) != 0)
+        {
+            std::printf("FAIL gpu: the two devices are not the same GPU\n");
+            return 1;
+        }
+        const uint32_t w = 300, h = 200;
+        GpuSharedPicture shared;
+        shared.image = device.create_image(GpuSharedPicture::info(w, h));
+        shared.exported = shared.image ? shared.image->export_handle() : Vulkan::ExternalHandle{};
+        shared.width = w;
+        shared.height = h;
+        shared.id = 1;
+        if (!shared.exported)
+        {
+            std::printf("FAIL gpu: memory not exported\n");
+            return 1;
+        }
+        for (int round = 0; round < 2; ++round)
+        {
+            std::vector<uint8_t> pattern(size_t(w) * h * 4);
+            for (size_t i = 0; i < pattern.size(); i += 4)
+            {
+                const uint32_t x = uint32_t(i / 4 % w), y = uint32_t(i / 4 / w);
+                pattern[i] = uint8_t(x + round * 7);
+                pattern[i + 1] = uint8_t(y);
+                pattern[i + 2] = uint8_t(x ^ y);
+                pattern[i + 3] = 255;
+            }
+            auto cmd = device.request_command_buffer();
+            cmd->image_barrier(*shared.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            std::memcpy(cmd->update_image(*shared.image), pattern.data(), pattern.size());
+            cmd->release_image_barrier(*shared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            Vulkan::Fence fence;
+            device.submit(cmd, &fence);
+            fence->wait();
+            if (!presenter->receive(shared))
+            {
+                std::printf("FAIL gpu: round %d not received\n", round);
+                ++failures;
+                continue;
+            }
+            std::vector<uint8_t> got;
+            uint32_t gw = 0, gh = 0;
+            if (!presenter->readPicture(got, gw, gh) || gw != w || gh != h || got != pattern)
+            {
+                size_t diff = 0;
+                for (size_t i = 0; i < std::min(got.size(), pattern.size()); ++i) diff += got[i] != pattern[i];
+                std::printf("FAIL gpu: round %d picture %ux%u, %zu bytes differ\n", round, gw, gh, diff);
+                ++failures;
+            }
+            ps2x::host::pollEvents();
+            const float rect[4] = {0.0f, 0.0f, 640.0f, 448.0f};
+            presenter->present(nullptr, 0, 0, w, h, rect, true);
+        }
+        if (shared.exported)
+        {
+            std::printf("FAIL gpu: the import left the handle\n");
+            ++failures;
+        }
+        device.wait_idle();
+    }
+    presenter.reset();
+    ps2x::host::closeSdlWindow();
+    std::printf("%s gpu: a %s picture reached the window's image on the GPU, twice\n", failures ? "FAIL" : "PASS", "300x200");
+    return failures ? 1 : 0;
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
     if (argc > 1 && std::strcmp(argv[1], "present") == 0) return present();
+    if (argc > 1 && std::strcmp(argv[1], "gpu") == 0) return gpu();
     return keys();
 }

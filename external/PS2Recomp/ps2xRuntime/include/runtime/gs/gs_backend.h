@@ -1,4 +1,6 @@
 #pragma once
+#include <functional>
+struct GpuSharedPicture;   // issue 101 A3.3 (src/lib/gs/gs_gpu_picture.h)
 
 #include "runtime/gs/gs_types.h"
 
@@ -55,6 +57,15 @@ public:
     // finished reads into `out`, first waiting for the read of field `waitForField` if it is not UINT64_MAX; reads of
     // fields after `maxField` stay for a later call (issue 023 fix 2: a frame shows exactly the field it was given).
     // Renderers without it return false and the window reads at host time (Present/PresentInto).
+    // Issue 101 A3.3: pictures go to the window on the GPU: `receiver` copies one into the window's image (window
+    // thread). Only when the window's Vulkan device is the same GPU (device and driver UUIDs); false: it keeps pixels.
+    virtual bool SetGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver,
+                                       const uint8_t deviceUuid[16], const uint8_t driverUuid[16])
+    {
+        (void)receiver; (void)deviceUuid; (void)driverUuid;
+        return false;
+    }
+
     virtual bool SubmitFieldScanout(const GSPresentationRequest &request)
     {
         (void)request;

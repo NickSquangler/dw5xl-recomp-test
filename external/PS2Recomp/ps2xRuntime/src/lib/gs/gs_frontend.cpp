@@ -871,6 +871,7 @@ void GS::latchHostPresentationFrame(uint64_t waitForField, uint64_t maxField)
         m_hostPresentationSourceFbp = sourceFbp;
         m_hostPresentationUsedPreferred = usedPreferred;
         m_hasHostPresentationFrame = hasFrame;
+        m_hostPresentationOnGpu = m_latchedFrame.onGpu;
         ++m_hostPresentationGeneration;
     }
 
@@ -894,9 +895,26 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t *outSourceFbp,
                                           bool *outUsedPreferred,
                                           uint32_t *outDisplayWidth,
-                                          uint32_t *outDisplayHeight) const
+                                          uint32_t *outDisplayHeight,
+                                          bool *outOnGpu) const
 {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
+    if (outOnGpu)
+        *outOnGpu = false;
+    if (m_hasHostPresentationFrame && m_hostPresentationOnGpu)
+    {
+        // Issue 101 A3.3: the window already has the picture on the GPU
+        outPixels.clear();
+        outWidth = m_hostPresentationWidth;
+        outHeight = m_hostPresentationHeight;
+        if (outDisplayWidth) *outDisplayWidth = m_hostDisplayWidth;
+        if (outDisplayHeight) *outDisplayHeight = m_hostDisplayHeight;
+        if (outDisplayFbp) *outDisplayFbp = m_hostPresentationDisplayFbp;
+        if (outSourceFbp) *outSourceFbp = m_hostPresentationSourceFbp;
+        if (outUsedPreferred) *outUsedPreferred = m_hostPresentationUsedPreferred;
+        if (outOnGpu) *outOnGpu = true;
+        return outWidth != 0u && outHeight != 0u;
+    }
     if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty())
     {
         outPixels.clear();
@@ -2142,6 +2160,19 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     m_backend = std::move(backend);
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
+    if (m_gpuPictureReceiver)
+        m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice, m_gpuPictureDevice + 16);
+}
+
+bool GS::setGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver, const uint8_t deviceUuid[16],
+                               const uint8_t driverUuid[16])
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_gpuPictureReceiver = std::move(receiver);
+    std::memcpy(m_gpuPictureDevice, deviceUuid, 16);
+    std::memcpy(m_gpuPictureDevice + 16, driverUuid, 16);
+    return m_backend && m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice, m_gpuPictureDevice + 16);
 }
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const

@@ -5,8 +5,10 @@
 #include "buffer.hpp"
 #include "fence.hpp"
 #include "image.hpp"
+#include "gs_gpu_picture.h"
 
 #include <functional>
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <mutex>
@@ -46,6 +48,7 @@ struct VulkanGsScanoutState
         bool fieldMode = false;
         int8_t fieldTarget = -1; // issue 023 step 2K: the field the picture was drawn for, -1 if not known
         bool pending = false;
+        std::shared_ptr<GpuSharedPicture> shared;   // issue 101 A3.3: the picture copied on the GPU instead of buf
     };
     std::array<RbSlot, 3> slots{};
     uint32_t ringIndex = 0;
@@ -66,8 +69,17 @@ struct VulkanGsScanoutState
         bool frameFields = false;
         bool fieldMode = false;
         int8_t fieldTarget = -1; // issue 023 step 2K: the field the picture was drawn for, -1 if not known
+        std::shared_ptr<GpuSharedPicture> shared;   // issue 101 A3.3: set instead of buf/mapped
     };
     std::vector<StagedRead> staged;
+    // Issue 101 A3.3: the window takes pictures on the GPU (its device is the same GPU): fields that are shown whole
+    // (high-resolution scanout, the native renderer's picture) are copied into shared images, not read back. The
+    // receiver copies one into the window's image (window thread, no device lock) and returns true when it did.
+    bool gpuHandoff = false;
+    std::function<bool(GpuSharedPicture &)> gpuReceiver;
+    std::vector<std::shared_ptr<GpuSharedPicture>> freeShared;
+    uint64_t nextSharedId = 1;
+    uint64_t gpuPictures = 0, gpuPictureFailures = 0;
     // Copied reads keep their buffers until the next presentation releases them under the device lock.
     std::vector<StagedRead> retired;
     // Readback buffers no read refers to any more (issue 023). A slot never reuses the buffer of a read that is
@@ -77,7 +89,10 @@ struct VulkanGsScanoutState
     void recycleRetired()
     {
         for (auto &read : retired)
+        {
             keepFreeBuffer(std::move(read.buf));
+            keepFreeShared(std::move(read.shared));
+        }
         retired.clear();
     }
     // Keeps at most four free buffers, preferring the newest size (a size change, e.g. 4x 2560x1022 -> 2560x2048,
@@ -95,6 +110,21 @@ struct VulkanGsScanoutState
             freeBuffers.erase(other);
         }
         freeBuffers.push_back(std::move(buffer));
+    }
+    // Issue 101 A3.3: at most four free shared pictures, the newest size kept (as keepFreeBuffer).
+    void keepFreeShared(std::shared_ptr<GpuSharedPicture> &&picture)
+    {
+        if (!picture)
+            return;
+        if (freeShared.size() >= 4u)
+        {
+            auto other = std::find_if(freeShared.begin(), freeShared.end(), [&](const auto &free)
+                                      { return free->width != picture->width || free->height != picture->height; });
+            if (other == freeShared.end())
+                return;
+            freeShared.erase(other);
+        }
+        freeShared.push_back(std::move(picture));
     }
     // Guards lastFrame between finishVulkanGsPresent (no device lock) and reset() (device lock held).
     std::mutex frameMutex;
@@ -119,9 +149,11 @@ struct VulkanGsScanoutState
             slot.fence.reset();
             slot.image.reset();
             slot.buf.reset();
+            slot.shared.reset();
             slot.w = 0;
             slot.h = 0;
         }
+        freeShared.clear();
         ringIndex = 0;
         staged.clear();
         retired.clear();

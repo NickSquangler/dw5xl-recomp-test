@@ -25,6 +25,7 @@ public:
     bool PresentInto(const GSPresentationRequest &, PresentationFrame &) override;
     bool SubmitFieldScanout(const GSPresentationRequest &) override;
     bool CollectFieldScanouts(PresentationFrame &, uint64_t, uint64_t) override;
+    bool SetGpuPictureReceiver(std::function<bool(GpuSharedPicture &)>, const uint8_t[16], const uint8_t[16]) override;
     bool ClearFramebuffer(const GSContext &, uint32_t) override;
     uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override;
     uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override;

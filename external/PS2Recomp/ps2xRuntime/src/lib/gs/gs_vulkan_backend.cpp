@@ -583,9 +583,11 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     }
     const char *stats = std::getenv("PS2X_STATS");
     if (stats && *stats && *stats != '0' && (p.gpuPresentations + p.convertedPresentations) % 300u == 0)
-        std::fprintf(stderr, "[gs:vulkan] draws=%llu GPU scanouts=%llu CPU display conversions=%llu\n",
+        std::fprintf(stderr, "[gs:vulkan] draws=%llu GPU scanouts=%llu CPU display conversions=%llu GPU pictures=%llu failed=%llu\n",
             static_cast<unsigned long long>(p.draws), static_cast<unsigned long long>(p.gpuPresentations),
-            static_cast<unsigned long long>(p.convertedPresentations));
+            static_cast<unsigned long long>(p.convertedPresentations),
+            static_cast<unsigned long long>(p.scanoutState.gpuPictures),
+            static_cast<unsigned long long>(p.scanoutState.gpuPictureFailures));
     // Copy the completed readbacks without the device lock: the GS worker can keep drawing meanwhile.
     // Each read's slot buffer is only reused by a later presentation (this thread), after the copy.
     std::vector<VulkanGsScanoutState::StagedRead> reads = std::move(p.scanoutState.staged);
@@ -603,6 +605,22 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     lock.lock();
     p.scanoutState.retired = std::move(reads);
     return updated;
+}
+bool GSVulkanBackend::SetGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver,
+                                            const uint8_t deviceUuid[16], const uint8_t driverUuid[16])
+{
+    // Issue 101 A3.3: only between devices of the same GPU and driver, with exportable memory
+    auto lock = m_impl->access(true, true); auto &p = *m_impl;
+    const auto &features = p.device.get_device_features();
+    const bool same = std::memcmp(features.vk11_props.deviceUUID, deviceUuid, 16) == 0 &&
+                      std::memcmp(features.vk11_props.driverUUID, driverUuid, 16) == 0;
+    const bool usable = receiver && same && features.supports_external;
+    p.scanoutState.gpuReceiver = usable ? std::move(receiver) : std::function<bool(GpuSharedPicture &)>{};
+    p.scanoutState.gpuHandoff = usable;
+    std::fprintf(stderr, "[gs:vulkan] pictures to the window: %s\n",
+                 usable ? "on the GPU" : !same ? "from memory (the window's Vulkan device is another GPU or driver)"
+                                       : "from memory (no exportable memory)");
+    return usable;
 }
 bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {

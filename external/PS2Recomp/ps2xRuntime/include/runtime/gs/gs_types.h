@@ -306,10 +306,12 @@ struct PresentationFrame
     uint32_t displayFbp = 0;
     uint32_t sourceFbp = 0;
     bool usedPreferred = false;
+    // Issue 101 A3.3: the picture went to the window on the GPU (GpuSharedPicture); pixels stay empty.
+    bool onGpu = false;
 
     explicit operator bool() const
     {
-        return !pixels.empty() && width != 0u && height != 0u;
+        return (!pixels.empty() || onGpu) && width != 0u && height != 0u;
     }
 };
 

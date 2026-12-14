@@ -1149,6 +1149,7 @@ struct FrameSink
     virtual void resize(uint32_t width, uint32_t height) = 0;
     virtual void update(const uint8_t *rgba) = 0;   // width() x height() pixels
     virtual void blank() = 0;                       // no picture: magenta
+    virtual void updateGpu() {}                     // A3.3: the window has the picture on the GPU
 };
 
 struct RaylibFrameSink final : FrameSink
@@ -1177,12 +1178,14 @@ struct RaylibFrameSink final : FrameSink
 struct PixelFrameSink final : FrameSink
 {
     uint32_t w = FB_WIDTH, h = FB_HEIGHT;
-    const uint8_t *pixels = nullptr;   // set when this window frame has a new picture
+    bool gpu = false;   // A3.3: this window frame's picture is on the GPU
+    const uint8_t *pixels = nullptr;   // set when this window frame has a new picture from memory
     std::vector<uint8_t> magenta;
     uint32_t width() const override { return w; }
     uint32_t height() const override { return h; }
     void resize(uint32_t width, uint32_t height) override { w = width; h = height; }
-    void update(const uint8_t *rgba) override { pixels = rgba; }
+    void update(const uint8_t *rgba) override { pixels = rgba; gpu = false; }
+    void updateGpu() override { pixels = nullptr; gpu = true; }
     void blank() override
     {
         magenta.assign(size_t(w) * h * 4u, 0xFFu);
@@ -1307,6 +1310,7 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     bool usedPreferredDisplaySource = false;
     uint32_t displayWidth = 0u;
     uint32_t displayHeight = 0u;
+    bool onGpu = false;
     if (!rt->gs().copyLatchedHostPresentationFrame(ps2x_dev::s_lastFrame,
                                                    width,
                                                    height,
@@ -1314,7 +1318,8 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
                                                    &sourceFbp,
                                                    &usedPreferredDisplaySource,
                                                    &displayWidth,
-                                                   &displayHeight))
+                                                   &displayHeight,
+                                                   &onGpu))
     {
         tex.blank();
         outWidth = FB_WIDTH;
@@ -1352,6 +1357,21 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastSourceFbp = sourceFbp;
     s_lastPreferred = usedPreferredDisplaySource;
     s_lastUploadedGeneration = generation;
+
+    if (onGpu)
+    {
+        // Issue 101 A3.3: the window copied the picture on the GPU already (it keeps no pixels in s_lastFrame)
+        if (width != tex.width() || height != tex.height())
+            tex.resize(width, height);
+        tex.updateGpu();
+        s_windowFrameNewPicture = true;
+        s_lastWidth = outWidth = width;
+        s_lastHeight = outHeight = height;
+        s_lastDisplayWidth = outDisplayWidth = displayWidth ? displayWidth : width;
+        s_lastDisplayHeight = outDisplayHeight = displayHeight ? displayHeight : height;
+        s_hasUploadedFrame = true;
+        return;
+    }
 
     // Issue 101 M1: the new renderer's picture has the window's size (up to 4K and more), not 4x the PS2's.
     constexpr uint32_t kMaxPicture = 8192u;
@@ -1608,6 +1628,8 @@ PS2Runtime::~PS2Runtime()
         if (ps2x::host::backend() == ps2x::host::Backend::Sdl)
         {
 #ifdef PS2X_HAS_SDL_WINDOW
+            static const uint8_t kNone[16] = {};
+            m_gs.setGpuPictureReceiver({}, kNone, kNone);   // A3.3: the window stops taking pictures first
             g_sdlPresenter.reset();
 #endif
             ps2x::host::closeSdlWindow();
@@ -2053,6 +2075,19 @@ bool PS2Runtime::initialize(const char *title)
                         ps2x::host::closeSdlWindow();
                         sdlOpen = false;
                     }
+                    // Issue 101 A3.3: pictures reach the window on the GPU (PS2X_GPU_PRESENT=0: from memory, A/B)
+                    const char *gpuPresent = std::getenv("PS2X_GPU_PRESENT");
+                    if (g_sdlPresenter && !(gpuPresent && *gpuPresent == '0') && g_sdlPresenter->canImport())
+                    {
+                        uint8_t deviceUuid[16], driverUuid[16];
+                        g_sdlPresenter->deviceIds(deviceUuid, driverUuid);
+                        ps2x::host::SdlPresenter *presenter = g_sdlPresenter.get();
+                        m_gs.setGpuPictureReceiver([presenter](GpuSharedPicture &picture) { return presenter->receive(picture); },
+                                                   deviceUuid, driverUuid);
+                    }
+                    else if (g_sdlPresenter)
+                        std::fprintf(stderr, "[window:sdl] pictures from memory (%s)\n",
+                                     gpuPresent && *gpuPresent == '0' ? "PS2X_GPU_PRESENT=0" : "the window's device cannot import memory");
                 }
                 if (!sdlOpen)
                 {
@@ -4429,6 +4464,8 @@ void PS2Runtime::run()
     if (sdlWindow)
     {
 #ifdef PS2X_HAS_SDL_WINDOW
+        static const uint8_t kNone[16] = {};
+        m_gs.setGpuPictureReceiver({}, kNone, kNone);   // A3.3: the window stops taking pictures first
         g_sdlPresenter.reset();
 #endif
         ps2x::host::closeSdlWindow();

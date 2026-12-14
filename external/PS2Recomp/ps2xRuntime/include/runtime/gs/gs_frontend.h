@@ -152,6 +152,10 @@ public:
     // maxField (issue 023 fix 2): reads of later fields stay for their own frame (UINT64_MAX = no limit).
     void latchHostPresentationFrame(uint64_t waitForField = UINT64_MAX, uint64_t maxField = UINT64_MAX);
     uint64_t hostPresentationGeneration() const;
+    // Issue 101 A3.3: see GSRasterBackend::SetGpuPictureReceiver; kept for a backend set later.
+    bool setGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, const uint8_t deviceUuid[16],
+                               const uint8_t driverUuid[16]);
+    // outOnGpu (A3.3): the latched picture is on the GPU (outPixels stays empty)
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -159,7 +163,8 @@ public:
                                           uint32_t *outSourceFbp = nullptr,
                                           bool *outUsedPreferred = nullptr,
                                           uint32_t *outDisplayWidth = nullptr,
-                                          uint32_t *outDisplayHeight = nullptr) const;
+                                          uint32_t *outDisplayHeight = nullptr,
+                                          bool *outOnGpu = nullptr) const;
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
@@ -282,7 +287,10 @@ private:
     uint32_t m_hostPresentationSourceFbp = 0;
     bool m_hostPresentationUsedPreferred = false;
     bool m_hasHostPresentationFrame = false;
+    bool m_hostPresentationOnGpu = false;
     uint64_t m_hostPresentationGeneration = 0;
+    std::function<bool(struct GpuSharedPicture &)> m_gpuPictureReceiver;
+    uint8_t m_gpuPictureDevice[32] = {};
     // Issue 023: field scanouts run on the GS side (false: the window reads at host time, e.g. the CPU renderer).
     std::atomic<bool> m_fieldScanouts{false};
     std::mutex m_fieldScanoutMutex;

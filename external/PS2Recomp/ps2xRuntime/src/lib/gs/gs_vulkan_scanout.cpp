@@ -18,6 +18,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 
 namespace
@@ -74,10 +85,26 @@ constexpr size_t kMaxStagedReads = 4u;
 // Maps a completed readback for finishVulkanGsPresent; the copy happens after the device lock is released.
 // The read takes the slot's buffer with it: the slot's next readback gets another buffer (issue 023: reusing it
 // while the read is still staged or being copied would overwrite pixels the window has not copied yet).
+}   // namespace
+
+void closeGpuPictureHandle(Vulkan::ExternalHandle &handle)
+{
+#ifdef _WIN32
+    ::CloseHandle(handle.handle);
+    handle.handle = nullptr;
+#else
+    ::close(handle.handle);
+    handle.handle = -1;
+#endif
+}
+
+namespace
+{
 void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsScanoutState::RbSlot &slot)
 {
-    const auto *mapped = static_cast<const uint8_t *>(device.map_host_buffer(*slot.buf, Vulkan::MEMORY_ACCESS_READ_BIT));
-    if (!mapped)
+    const bool gpu = static_cast<bool>(slot.shared);
+    const auto *mapped = gpu ? nullptr : static_cast<const uint8_t *>(device.map_host_buffer(*slot.buf, Vulkan::MEMORY_ACCESS_READ_BIT));
+    if (!gpu && !mapped)
     {
         slot.pending = false;
         slot.image.reset();
@@ -97,8 +124,10 @@ void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsSc
     if (state.staged.size() >= kMaxStagedReads)
     {
         auto &oldest = state.staged.front();
-        device.unmap_host_buffer(*oldest.buf, Vulkan::MEMORY_ACCESS_READ_BIT);
+        if (oldest.buf && oldest.mapped)
+            device.unmap_host_buffer(*oldest.buf, Vulkan::MEMORY_ACCESS_READ_BIT);
         state.keepFreeBuffer(std::move(oldest.buf));
+        state.keepFreeShared(std::move(oldest.shared));
         state.staged.erase(state.staged.begin());
     }
     VulkanGsScanoutState::StagedRead read;
@@ -115,12 +144,39 @@ void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsSc
     read.frameFields = slot.frameFields;
     read.fieldMode = slot.fieldMode;
     read.fieldTarget = slot.fieldTarget;
+    read.shared = std::move(slot.shared);
     state.staged.push_back(std::move(read));
 
     slot.buf.reset();
+    slot.shared.reset();
     slot.pending = false;
     slot.image.reset();
     slot.fence.reset();
+}
+
+// Issue 101 A3.3: a shared picture of that size: a free one, else a new one with its memory exported.
+std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, VulkanGsScanoutState &state, uint32_t w, uint32_t h)
+{
+    for (size_t i = 0; i < state.freeShared.size(); ++i)
+    {
+        if (state.freeShared[i]->width == w && state.freeShared[i]->height == h)
+        {
+            auto picture = std::move(state.freeShared[i]);
+            state.freeShared.erase(state.freeShared.begin() + static_cast<std::ptrdiff_t>(i));
+            return picture;
+        }
+    }
+    auto picture = std::make_shared<GpuSharedPicture>();
+    picture->image = device.create_image(GpuSharedPicture::info(w, h));
+    if (!picture->image)
+        return {};
+    picture->exported = picture->image->export_handle();
+    if (!picture->exported)
+        return {};
+    picture->width = w;
+    picture->height = h;
+    picture->id = state.nextSharedId++;
+    return picture;
 }
 
 // A readback buffer of `bytes`: a free one of that size, else a new one.
@@ -367,7 +423,25 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
         }
     }
 
-    if (!curSlot.buf || curSlot.w != width || curSlot.h != height)
+    // Issue 101 A3.3: a picture shown whole goes to the window on the GPU when it takes pictures that way
+    const bool gpuPicture = state.gpuHandoff && (picture || output.high_resolution_scanout);
+    if (gpuPicture)
+    {
+        state.keepFreeBuffer(std::move(curSlot.buf));
+        if (!curSlot.shared || curSlot.shared->width != width || curSlot.shared->height != height)
+        {
+            state.keepFreeShared(std::move(curSlot.shared));
+            curSlot.shared = acquireSharedPicture(device, state, width, height);
+            if (!curSlot.shared)
+            {
+                std::fprintf(stderr, "[gs:vulkan] no shared picture (%ux%u): the window reads pictures from memory\n", width, height);
+                state.gpuHandoff = false;
+            }
+        }
+        curSlot.w = width;
+        curSlot.h = height;
+    }
+    if (!curSlot.shared && (!curSlot.buf || curSlot.w != width || curSlot.h != height))
     {
         curSlot.buf = acquireReadbackBuffer(device, state, static_cast<VkDeviceSize>(width) * height * 4u);
         if (!curSlot.buf) throw std::runtime_error("GPU scanout readback allocation failed");
@@ -391,10 +465,25 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     curSlot.fieldTarget = request.fieldTarget;
 
     auto command = device.request_command_buffer();
-    command->copy_image_to_buffer(*curSlot.buf, *shown, 0, {}, {width, height, 1},
-                                 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
-    command->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    if (curSlot.shared)
+    {
+        // The window's device reads it next (its queue: VK_QUEUE_FAMILY_EXTERNAL); old contents are not kept, so the
+        // image needs no transfer back first.
+        const Vulkan::Image &dst = *curSlot.shared->image;
+        command->image_barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        command->copy_image(dst, *shown, {0, 0, 0}, {0, 0, 0}, {width, height, 1},
+                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+        command->release_image_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    else
+    {
+        command->copy_image_to_buffer(*curSlot.buf, *shown, 0, {}, {width, height, 1},
+                                     0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+        command->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    }
     Fence fence;
     device.submit(command, &fence);
 
@@ -484,9 +573,31 @@ bool finishVulkanGsPresentInto(Vulkan::Device &device, VulkanGsScanoutState &sta
         auto &read = reads[r];
         if (skipSupersededHighRes && r + 1u < reads.size())
         {
-            device.unmap_host_buffer(*read.buf, Vulkan::MEMORY_ACCESS_READ_BIT);
+            if (read.mapped)
+                device.unmap_host_buffer(*read.buf, Vulkan::MEMORY_ACCESS_READ_BIT);
             continue;
         }
+        if (read.shared)
+        {
+            // Issue 101 A3.3: the window copies the picture on the GPU; the frame carries no pixels.
+            if (!state.gpuReceiver || !state.gpuReceiver(*read.shared))
+            {
+                ++state.gpuPictureFailures;
+                continue;
+            }
+            ++state.gpuPictures;
+            frame.width = read.w;
+            frame.height = read.h;
+            frame.displayFbp = read.displayFbp;
+            frame.sourceFbp = read.sourceFbp;
+            frame.strideBytes = read.w * 4u;
+            frame.displayWidth = read.displayWidth;
+            frame.displayHeight = read.displayHeight;
+            frame.pixels.clear();
+            frame.onGpu = true;
+            continue;
+        }
+        frame.onGpu = false;
 
         frame.width = read.w;
         frame.height = read.h;
