@@ -78,17 +78,17 @@ ResourceLayout vertexLayout()
     return l;
 }
 // The ground shadow pass's push constants (native_shadow_apply.comp Registers).
+// The effect passes (shadows on the ground, occlusion, bounce light) over a picture (A1: native_apply_common.h).
 struct ApplyPush
 {
-    int32_t base[2];
     uint32_t size[2];
-    uint32_t fbp, fbw, fpsm, zbp, zpsm, numSamples, vramWords, xLog2, yLog2;
+    float kx, ky;
     float ofx, ofy, fx, fy, cx, cy, za, zb;
     float aoRadius, aoStrength;
     float giRadius, giStrength;
     uint32_t giStep;
 };
-static_assert(sizeof(ApplyPush) == 104, "ApplyPush must match native_apply_common.h");
+static_assert(sizeof(ApplyPush) == 68, "ApplyPush must match native_apply_common.h");
 // The shadow uniform block (native_draw.frag, native_shadow_apply.comp): rows, then strength, ground bias, texel,
 // character bias.
 struct ShadowBlock
@@ -98,31 +98,16 @@ struct ShadowBlock
 };
 constexpr uint32_t kShadowSize = 2048;
 
-ResourceLayout shadowApplyLayout()
+// The effect passes: 0 the picture (storage image), 1 its depth, 2 the shadow block, 3 the shadow map, 4 scratch.
+ResourceLayout effectsLayout()
 {
     ResourceLayout l{};
-    l.sets[0].storage_buffer_mask = 1u;
-    l.sets[0].sampled_image_mask = 2u;
+    l.sets[0].storage_image_mask = 1u;
+    l.sets[0].sampled_image_mask = 2u | 8u;
     l.sets[0].uniform_buffer_mask = 4u;
-    l.sets[0].fp_mask = 2u;
-    for (int i = 0; i < 3; ++i) l.sets[0].meta[i].array_size = 1;
-    l.push_constant_size = sizeof(ApplyPush);
-    return l;
-}
-ResourceLayout aoLayout()
-{
-    ResourceLayout l{};
-    l.sets[0].storage_buffer_mask = 1u;
-    l.sets[0].meta[0].array_size = 1;
-    l.push_constant_size = sizeof(ApplyPush);
-    return l;
-}
-ResourceLayout giLayout()
-{
-    ResourceLayout l{};
-    l.sets[0].storage_buffer_mask = 3u;   // VRAM, the scratch buffer
-    l.sets[0].meta[0].array_size = 1;
-    l.sets[0].meta[1].array_size = 1;
+    l.sets[0].storage_buffer_mask = 16u;
+    l.sets[0].fp_mask = 1u | 2u | 8u;
+    for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(ApplyPush);
     return l;
 }
@@ -301,14 +286,14 @@ struct NativeRenderer::Impl
         info.height = s.H;
         info.format = VK_FORMAT_R8G8B8A8_UNORM;
         info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
         info.layout = ImageLayout::General;
         s.color = device.create_image(info);
         s.copy = device.create_image(info);
         info.format = VK_FORMAT_D32_SFLOAT;
         info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;   // (sampled: the effect passes)
         s.depth = device.create_image(info);
     }
     VramPush surfacePush(const Surface &s, const ParallelGS::GSInterface::NativePass &pass) const
@@ -414,11 +399,10 @@ struct NativeRenderer::Impl
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
-        const ResourceLayout sal = shadowApplyLayout(), svl = shadowVertexLayout(), sfl{}, aol = aoLayout();
-        ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &aol));
-        const ResourceLayout gil = giLayout();
-        gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &gil));
-        shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &sal));
+        const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl{};
+        ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
+        gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
+        shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
         ImageCreateInfo sinfo{};
@@ -1202,14 +1186,15 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
         };
+        // 1. the picture holds VRAM's content: loaded only when it does not (first use, an upload into it, ...)
+        if (!s.valid) impl.loadSurface(cmd, pass, s);
+
+        // A1: the effect passes over the picture as it is so far this frame (the ground, walls), at its own resolution
         ApplyPush ap{};
-        ap.base[0] = int32_t(x0); ap.base[1] = int32_t(y0);
-        ap.size[0] = w; ap.size[1] = h;
-        ap.fbp = t.fbp; ap.fbw = t.fbw; ap.fpsm = t.fpsm; ap.zbp = t.zbp; ap.zpsm = t.zpsm;
-        ap.numSamples = samples;
-        ap.vramWords = pass.vram_size / 4u;
-        ap.xLog2 = pass.sampling_rate_x_log2; ap.yLog2 = pass.sampling_rate_y_log2;
-        ap.ofx = m_shadow.ofx; ap.ofy = m_shadow.ofy;
+        ap.size[0] = s.W; ap.size[1] = s.H;
+        ap.kx = s.kx; ap.ky = s.ky;
+        ap.ofx = m_shadow.ofx;
+        ap.ofy = s.ky > 1.0f ? std::floor(m_shadow.ofy) : m_shadow.ofy;   // as the draws placed it
         ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
         ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
         // ambient occlusion: a radius of about a sixth of a soldier's height, at most 60 % darker
@@ -1218,33 +1203,32 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // one bounce of light from what is up to about half a soldier's height away
         ap.giRadius = 80.0f;
         ap.giStrength = 0.6f;
-        // the ground passes work on VRAM: the picture goes there first, and is read again after them
-        if (ground && s.dirty) impl.storeSurface(cmd, pass, s);
-        if (ground) impl.ensureScratch(VkDeviceSize(w) * h * 4u);
-        if (ground && m_shadow.gi && VkDeviceSize(w) * h * 4u <= impl.scratch->get_create_info().size)
+        const uint32_t gx = (s.W + 7u) / 8u, gy = (s.H + 7u) / 8u;
+        const auto effect = [&](Program *program) {
+            computeState(program);
+            cmd.set_storage_texture(0, 0, s.color->get_view());
+            cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
+            std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+            cmd.set_texture(0, 3, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
+            cmd.set_storage_buffer(0, 4, *impl.scratch);
+            cmd.push_constants(&ap, 0, sizeof(ap));
+            cmd.dispatch(gx, gy, 1u);
+            fullBarrier();
+        };
+        if (ground) impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
+        if (ground && m_shadow.gi)
         {
-            // 0. bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
-            computeState(impl.gi);
-            cmd.set_storage_buffer(0, 0, *pass.vram);
-            cmd.set_storage_buffer(0, 1, *impl.scratch);
+            // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
             ap.giStep = 0;
-            cmd.push_constants(&ap, 0, sizeof(ap));
-            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-            fullBarrier();
+            effect(impl.gi);
             ap.giStep = 1;
-            cmd.push_constants(&ap, 0, sizeof(ap));
-            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-            fullBarrier();
+            effect(impl.gi);
             ++m_stats.giFrames;
         }
         if (ground && m_shadow.ao)
         {
-            // 0. ambient occlusion of the ground, from its Z (before the shadows: they darken it further)
-            computeState(impl.ao);
-            cmd.set_storage_buffer(0, 0, *pass.vram);
-            cmd.push_constants(&ap, 0, sizeof(ap));
-            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-            fullBarrier();
+            // ambient occlusion, from the depth (before the shadows: they darken it further)
+            effect(impl.ao);
             ++m_stats.aoFrames;
         }
         if (ground && m_shadow.valid)
@@ -1276,13 +1260,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.draw(uint32_t(m_shadowDraw.size() / 4u));
             cmd.end_render_pass();
             fullBarrier();
-            // 0b. the ground: every pixel drawn so far, through its Z, against the shadow map
-            computeState(impl.shadowApply);
-            cmd.set_storage_buffer(0, 0, *pass.vram);
-            bindShadow();
-            cmd.push_constants(&ap, 0, sizeof(ap));
-            cmd.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
-            fullBarrier();
+            // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map
+            effect(impl.shadowApply);
             ++m_stats.shadowFrames;
             {
                 auto &n = native::counters();
@@ -1293,10 +1272,6 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
-        // 1. the picture holds VRAM's content: loaded only when it does not (first use, after the ground passes or
-        // an upload into it)
-        if (ground) s.valid = false;
-        if (!s.valid) impl.loadSurface(cmd, pass, s);
         if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
         {
             cmd.copy_image(*s.copy, *s.color);

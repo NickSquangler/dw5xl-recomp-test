@@ -1,13 +1,11 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// DW5XL fork, issue 101 phase 2: the characters' shadows on what the GS has drawn so far this frame (the ground):
-// each pixel's 3D position comes from its Z and the game camera, the shadow map says whether a character is between
-// it and the light; shadowed pixels are darkened, every super sample, and the single-rate resolve is rewritten.
+// DW5XL fork, issue 101 phase 2 (A1: on the high-resolution picture): the casters' shadows on what has been drawn so
+// far this frame (the ground): each picture pixel's 3D position comes from its depth and the game camera, the shadow
+// map says whether a caster is between it and the light; shadowed pixels are darkened.
 #include "native_apply_common.h"
-layout(set = 0, binding = 1) uniform sampler2D uShadow;
-layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // params: strength, ground bias, texel, character bias
 
-float lit(vec2 pixel, uint z)   // 1 = in the light, down to the shadow strength
+float lit(vec2 pixel, float z)   // 1 = in the light, down to the shadow strength
 {
 	float depth = view_depth(z);
 	if (depth <= 0.0)
@@ -20,8 +18,8 @@ float lit(vec2 pixel, uint z)   // 1 = in the light, down to the shadow strength
 	float covered = 0.0;
 	for (int dy = -1; dy <= 1; dy++)
 		for (int dx = -1; dx <= 1; dx++)
-			{
-			float m = textureLod(uShadow, uv + vec2(dx, dy) * shadow.params.z, 0.0).r;   // 1: no character there
+		{
+			float m = textureLod(uShadow, uv + vec2(dx, dy) * shadow.params.z, 0.0).r;   // 1: no caster there
 			covered += m < 0.99999 && m < l.z - shadow.params.y ? 1.0 : 0.0;
 		}
 	return mix(1.0, shadow.params.x, covered / 9.0);
@@ -29,49 +27,12 @@ float lit(vec2 pixel, uint z)   // 1 = in the light, down to the shadow strength
 
 void main()
 {
-	uvec2 local = gl_GlobalInvocationID.xy;
-	if (any(greaterThanEqual(local, registers.size)))
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
 		return;
-	uvec2 p = uvec2(registers.base) + local;
-	uint n = registers.num_samples;
-	uint ci = pixel_word(registers.fbp, registers.fpsm, p), zi = pixel_word(registers.zbp, registers.zpsm, p);
-	uint cmask = is24(registers.fpsm) ? 0xffffffu : ~0u;
-	uint col = vram32.data[ci], z = z_read(zi, 0u);
-	bool csamples = n > 1u && (vram32.data[ci + registers.vram_words] & cmask) == cmask;
-	bool zsamples = n > 1u && z_read(zi, 1u) == z_full(registers.zpsm);
-	if (n == 1u)
-	{
-		float f = lit(vec2(p), z);
-		if (f < 1.0)
-		{
-			vec4 c = unpackUnorm4x8(col);
-			vram32.data[ci] = (packUnorm4x8(vec4(c.rgb * f, c.a)) & 0xffffffu) | (col & 0xff000000u);
-		}
+	float f = lit(gs_position(X), gs_z(X));
+	if (f >= 1.0)
 		return;
-	}
-	vec4 sum = vec4(0.0);
-	bool any_shadow = false;
-	uint cols[16];
-	for (uint s = 0u; s < n; s++)
-	{
-		uint c = csamples ? vram32.data[ci + (s + 2u) * registers.vram_words] : col;
-		if (is24(registers.fpsm) && !csamples) c = col;
-		uint zs = zsamples ? z_read(zi, s + 2u) : z;
-		float f = lit(vec2(p) + sample_position(s), zs);
-		if (f < 1.0)
-		{
-			vec4 cf = unpackUnorm4x8(c);
-			c = (packUnorm4x8(vec4(cf.rgb * f, cf.a)) & 0xffffffu) | (c & 0xff000000u);
-			any_shadow = true;
-		}
-		cols[s] = c;
-		sum += unpackUnorm4x8(c);
-	}
-	if (!any_shadow)
-		return;   // untouched pixels keep their state
-	for (uint s = 0u; s < n; s++)
-		vram32.data[ci + (s + 2u) * registers.vram_words] = cols[s];
-	uint resolved = packUnorm4x8(sum / float(n));
-	vram32.data[ci] = (resolved & 0xffffffu) | (col & 0xff000000u);
-	vram32.data[ci + registers.vram_words] = ~0u;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(c.rgb * f, c.a));
 }

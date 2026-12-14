@@ -1,35 +1,29 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// DW5XL fork, issue 101 phase 2: ambient occlusion over what the GS has drawn so far this frame (the ground, walls):
-// from each pixel's 3D position (its Z and the game camera) and the surface's direction (from the neighbours' Z),
-// points around it in the open half-space are checked against the depth there; the more of them lie behind what is
-// drawn, the more the pixel is enclosed and darkened. One value per pixel, applied to every super sample.
+// DW5XL fork, issue 101 phase 2 (A1: on the high-resolution picture): ambient occlusion over what has been drawn so far
+// this frame (the ground, walls): from each pixel's 3D position (its depth and the game camera) and the surface's
+// direction (from the neighbours' depth), points around it in the open half-space are checked against the depth there;
+// the more of them lie behind what is drawn, the more the pixel is enclosed and darkened.
 #include "native_apply_common.h"
 
-uint zword(ivec2 p)
+vec3 position_at(ivec2 X, out bool ok)
 {
-	p = clamp(p, registers.base, registers.base + ivec2(registers.size) - 1);
-	return z_read(pixel_word(registers.zbp, registers.zpsm, uvec2(p)), 0u);
-}
-vec3 position_at(ivec2 p, out bool ok)
-{
-	float d = view_depth(zword(p));
+	float d = view_depth(gs_z(X));
 	ok = d > 0.0;
-	return view_position(vec2(p), d);
+	return view_position(gs_position(clamp_pixel(X)), d);
 }
 
 void main()
 {
-	uvec2 local = gl_GlobalInvocationID.xy;
-	if (any(greaterThanEqual(local, registers.size)))
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
 		return;
-	ivec2 p = registers.base + ivec2(local);
 	bool ok, okx0, okx1, oky0, oky1;
-	vec3 P = position_at(p, ok);
+	vec3 P = position_at(X, ok);
 	if (!ok)
 		return;
-	vec3 X0 = position_at(p - ivec2(1, 0), okx0), X1 = position_at(p + ivec2(1, 0), okx1);
-	vec3 Y0 = position_at(p - ivec2(0, 1), oky0), Y1 = position_at(p + ivec2(0, 1), oky1);
+	vec3 X0 = position_at(X - ivec2(1, 0), okx0), X1 = position_at(X + ivec2(1, 0), okx1);
+	vec3 Y0 = position_at(X - ivec2(0, 1), oky0), Y1 = position_at(X + ivec2(0, 1), oky1);
 	// the nearer neighbour on each axis (edges of objects would otherwise tilt the normal)
 	vec3 dx = (okx1 && (!okx0 || abs(X1.z - P.z) < abs(P.z - X0.z))) ? X1 - P : P - X0;
 	vec3 dy = (oky1 && (!oky0 || abs(Y1.z - P.z) < abs(P.z - Y0.z))) ? Y1 - P : P - Y0;
@@ -41,7 +35,7 @@ void main()
 		n = -n;   // towards the camera
 	vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
 	vec3 b = cross(n, t);
-	float noise = fract(52.9829189 * fract(0.06711056 * float(p.x) + 0.00583715 * float(p.y)));
+	float noise = fract(52.9829189 * fract(0.06711056 * float(X.x) + 0.00583715 * float(X.y)));
 	const int kCount = 12;
 	float occluded = 0.0;
 	for (int i = 0; i < kCount; i++)
@@ -53,7 +47,7 @@ void main()
 		if (q.z <= 1.0)
 			continue;
 		vec2 qp = vec2(registers.fx * q.x / q.z + registers.cx - registers.ofx, registers.fy * q.y / q.z + registers.cy - registers.ofy);
-		float d = view_depth(zword(ivec2(floor(qp + 0.5))));
+		float d = view_depth(gs_z(picture_pixel(qp)));
 		if (d <= 0.0)
 			continue;
 		// behind what is drawn there, and that surface near (not a far-away object in front)
@@ -63,23 +57,6 @@ void main()
 	float ao = 1.0 - registers.ao_strength * occluded / float(kCount);
 	if (ao >= 0.999)
 		return;
-
-	uint n_samples = registers.num_samples;
-	uint ci = pixel_word(registers.fbp, registers.fpsm, uvec2(p));
-	uint col = vram32.data[ci];
-	uint cmask = is24(registers.fpsm) ? 0xffffffu : ~0u;
-	bool csamples = n_samples > 1u && (vram32.data[ci + registers.vram_words] & cmask) == cmask;
-	vec4 sum = vec4(0.0);
-	for (uint s = 0u; s < n_samples; s++)
-	{
-		uint c = (n_samples > 1u && csamples) ? vram32.data[ci + (s + 2u) * registers.vram_words] : col;
-		vec4 cf = unpackUnorm4x8(c);
-		c = (packUnorm4x8(vec4(cf.rgb * ao, cf.a)) & 0xffffffu) | (c & 0xff000000u);
-		if (n_samples > 1u)
-			vram32.data[ci + (s + 2u) * registers.vram_words] = c;
-		sum += unpackUnorm4x8(c);
-	}
-	vram32.data[ci] = (packUnorm4x8(sum / float(n_samples)) & 0xffffffu) | (col & 0xff000000u);
-	if (n_samples > 1u)
-		vram32.data[ci + registers.vram_words] = ~0u;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(c.rgb * ao, c.a));
 }
