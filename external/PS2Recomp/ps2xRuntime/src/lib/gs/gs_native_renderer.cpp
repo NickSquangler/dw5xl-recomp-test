@@ -399,8 +399,13 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
 
 bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
 {
-    const auto refuse = [&] { ++m_stats.refused; return false; };
-    if (!draw.mesh || draw.triangles.empty()) return refuse();
+    const auto refuse = [&](int line) {
+        ++m_stats.refused;
+        ++native::counters().refused;   // DW5XL-DEBUG issue 101: which check refused (source line)
+        native::counters().refuseLine = uint32_t(line);
+        return false;
+    };
+    if (!draw.mesh || draw.triangles.empty()) return refuse(__LINE__);
     const GSDrawState &s = draw.triangles.front().state;
     const GSContext &c = s.context;
     const auto sameContext = [](const GSContext &a, const GSContext &b) {   // field by field: padding may differ
@@ -414,19 +419,19 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     for (const GSPrimitiveBatch &t : draw.triangles)   // one state for the whole batch
         if (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme ||
             t.state.prim.abe != s.prim.abe || t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip)
-            return refuse();
+            return refuse(__LINE__);
     const uint32_t fpsm = c.frame.psm, zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
-    if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse();
-    if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse();
+    if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse(__LINE__);
+    if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse(__LINE__);
     const uint64_t test = c.test;
     const bool ate = test & 1u;
     const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
     const bool date = (test >> 14) & 1u, zte = (test >> 16) & 1u;
     const uint32_t ztst = (test >> 17) & 3u;
-    if (date || (ate && atst != 1u && afail != 0u)) return refuse();
+    if (date || (ate && atst != 1u && afail != 0u)) return refuse(__LINE__);
     const bool zUsed = zte && ztst != 1u;
     const bool zWrite = !c.zbuf.zmask;
-    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24) return refuse();
+    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24) return refuse(__LINE__);
     if (zte && ztst == 0u) return true; // never passes: nothing to draw
 
     // Phase 2 shadows: a new frame (field) makes the last frame's characters this frame's shadow casters.
@@ -454,7 +459,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
 
     Draw d;
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
-    if (!d.blend.ok) return refuse();
+    if (!d.blend.ok) return refuse(__LINE__);
     d.alphaPass = s.prim.abe && fpsm == kCT32;
     d.depthTest = zUsed;
     d.depthWrite = zWrite;
@@ -468,9 +473,9 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (s.prim.tme)
     {
         const uint32_t wms = c.clamp & 3u, wmt = (c.clamp >> 2) & 3u;
-        if (wms > 1u || wmt > 1u) return refuse();   // region clamp/repeat: not yet
+        if (wms > 1u || wmt > 1u) return refuse(__LINE__);   // region clamp/repeat: not yet
         d.texture = m_impl->texture(textures, tex0Bits(c.tex0), texaBits(s.texa));
-        if (!d.texture) return refuse();
+        if (!d.texture) return refuse(__LINE__);
         const uint32_t mmag = (c.tex1 >> 5) & 1u, mmin = (c.tex1 >> 6) & 7u;
         d.linear = mmag != 0u || mmin == 1u || (mmin & 4u) != 0u;
         flags |= 1u | (uint32_t(c.tex0.tfx & 3u) << 1) | (uint32_t(c.tex0.tcc & 1u) << 3);
@@ -523,7 +528,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
         {
             const GSVertex &pv = tri.vertices[size_t(k)];
             const uint16_t mi = draw.meshIndex[t][size_t(k)];
-            if (mi >= mesh.vertices.size()) return refuse();
+            if (mi >= mesh.vertices.size()) return refuse(__LINE__);
             const native::Vertex &mv = mesh.vertices[mi];
             Vertex v{};
             double x, y, z;
@@ -535,7 +540,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
             }
             else
             {
-                if (!(mv.pos[2] > 1e-3f)) return refuse();
+                if (!(mv.pos[2] > 1e-3f)) return refuse(__LINE__);
                 x = double(mesh.camera.fx) * mv.pos[0] / mv.pos[2] + mesh.camera.cx - ofx;
                 y = double(mesh.camera.fy) * mv.pos[1] / mv.pos[2] + mesh.camera.cy - ofy;
                 z = double(mesh.camera.za) + double(mesh.camera.zb) / mv.pos[2];
@@ -563,7 +568,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (rect[0] > rect[2] || rect[1] > rect[3]) return true;   // off screen: nothing to draw
 
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
-    if (!m_draws.empty() && !(target == m_target)) return refuse();   // the caller flushes and asks again
+    if (!m_draws.empty() && !(target == m_target)) return refuse(__LINE__);   // the caller flushes and asks again
     if (m_draws.empty())
     {
         m_target = target;

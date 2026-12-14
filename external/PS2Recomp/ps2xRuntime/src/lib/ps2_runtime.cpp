@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/native/native_scene.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -745,6 +746,21 @@ namespace ps2x_dev
                          static_cast<unsigned long long>(tick),
                          static_cast<double>(tick - statsTick) / secs,
                          static_cast<double>(statsFlips) / secs);
+            {
+                // DW5XL-DEBUG issue 101: how far native drawing gets (totals since start)
+                auto &n = ps2x::native::counters();
+                if (ps2x::native::Scene::enabled())
+                    std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu "
+                                 "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
+                                 "accepted=%llu refused=%llu (last at line %u)\n",
+                                 int(ps2x::native::Scene::drawNative()),
+                                 (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
+                                 (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
+                                 (unsigned long long)n.decodeFailed.load(), (unsigned long long)n.packets.load(),
+                                 (unsigned long long)n.noTriangles.load(), (unsigned long long)n.kickMismatch.load(),
+                                 n.lastKicks.load(), n.lastVertices.load(), (unsigned long long)n.accepted.load(),
+                                 (unsigned long long)n.refused.load(), n.refuseLine.load());
+            }
             statsStart = now;
             statsTick = tick;
             statsFlips = 0u;

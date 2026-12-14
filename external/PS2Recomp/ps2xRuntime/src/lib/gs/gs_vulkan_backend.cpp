@@ -242,6 +242,7 @@ struct GSVulkanBackend::Impl
             flushNative();
             if (!native->add(draw, textures.get())) return false;
         }
+        ++ps2x::native::counters().accepted;   // DW5XL-DEBUG issue 101
         if (textures) textures->memory().noteDraw(draw.triangles.front().state);
         static const bool s_stats = [] { const char *v = std::getenv("PS2X_STATS"); return v && *v && *v != '0'; }();
         const auto &st = native->stats();

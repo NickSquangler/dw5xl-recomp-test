@@ -2067,10 +2067,21 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
     g_gifArbiterCurrentPath = path;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_nativeCapture = nullptr;
+    auto &counters = ps2x::native::counters();   // DW5XL-DEBUG issue 101
+    ++counters.packets;
     if (!m_backend || draw.triangles.empty())
+    {
+        ++counters.noTriangles;
         return;
+    }
     // The packet's vertices must be the mesh's, one kick each; anything else stays on the PS2 path.
     const bool matches = draw.mesh && m_nativeKick == draw.mesh->vertices.size();
+    if (!matches)
+    {
+        ++counters.kickMismatch;
+        counters.lastKicks = m_nativeKick;
+        counters.lastVertices = draw.mesh ? uint32_t(draw.mesh->vertices.size()) : 0u;
+    }
     if (!matches || !m_backend->SubmitNative(draw))
         for (const GSPrimitiveBatch &batch : draw.triangles)
             m_backend->Submit(batch);

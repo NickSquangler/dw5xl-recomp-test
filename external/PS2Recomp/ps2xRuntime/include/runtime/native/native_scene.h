@@ -3,6 +3,7 @@
 // read from the inputs of the VU1 program that draws them (decoded in phase 0, tools/debug/vu1_da28_check.py).
 // Positions and normals are in the camera's view space (x right, y down, z = depth forward); the frame's
 // projection maps them back to the PS2 screen exactly as the program does.
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -69,6 +70,21 @@ namespace ps2x::native
     // in vf5-vf7 (x), its colour in vf8, the ambient light in vf11; props have no normals and no light: colour =
     // floor(vertex colour * vf11)). false: not decodable.
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
+
+    // DW5XL-DEBUG issue 101: where native drawing stops, counted for the [native:path] line of PS2X_STATS
+    struct Counters
+    {
+        std::atomic<uint64_t> decoded[4] = {};    // runs decoded, by Kind
+        std::atomic<uint64_t> decodeFailed{0};    // a recognised program whose inputs did not decode
+        std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
+        std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
+        std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
+        std::atomic<uint64_t> accepted{0};        // ... drawn natively
+        std::atomic<uint64_t> refused{0};         // ... refused by the renderer (then drawn the PS2 way)
+        std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
+        std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch
+    };
+    Counters &counters();
 
     // The batches of recent fields, for the renderer (thread safe; written by the VU1 thread).
     class Scene

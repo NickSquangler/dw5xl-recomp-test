@@ -267,6 +267,12 @@ namespace ps2x::native
         return true;
     }
 
+    Counters &counters()
+    {
+        static Counters c;
+        return c;
+    }
+
     Scene &Scene::instance()
     {
         static Scene scene;

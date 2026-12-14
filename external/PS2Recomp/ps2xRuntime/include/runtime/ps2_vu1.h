@@ -224,6 +224,9 @@ private:
         uint64_t issueCycle = 0;
         bool active = false;
         bool currentTagEop = false;
+        // Issue 101: the decoded 3D batch of the run that started this kick. A kick can finish during the next run,
+        // after that run has decoded its own batch, so the batch travels with the kick.
+        std::shared_ptr<const ps2x::native::Batch> nativeBatch;
 
         // Only bytes below copiedBytes are ever read, so the 64 KB buffer is not cleared.
         void reset()
@@ -231,6 +234,7 @@ private:
             sourceAddress = totalBytes = copiedBytes = currentTagEnd = cycleCredit = 0u;
             issueCycle = 0u;
             active = currentTagEop = false;
+            nativeBatch.reset();
         }
     };
 

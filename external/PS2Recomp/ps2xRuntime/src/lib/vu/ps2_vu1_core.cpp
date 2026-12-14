@@ -1061,8 +1061,8 @@ void VU1Interpreter::finishXgkick()
         }
     }
 
-    if (m_activeMemory && m_nativeBatch)
-        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_nativeBatch));
+    if (m_activeMemory && m_xgkick.nativeBatch)
+        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_xgkick.nativeBatch));
     else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -1082,6 +1082,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
     m_xgkick.issueCycle = m_cycle;
+    m_xgkick.nativeBatch = std::move(m_nativeBatch);   // issue 101: the first kick of a decoded run takes its batch
 }
 
 void VU1Interpreter::advanceOneCycle()
@@ -2187,7 +2188,9 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         ps2x::native::Batch batch;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
         m_nativeBatch.reset();
-        if (ps2x::native::decodeCharacterBatch(vuData, m_state, batch))
+        const bool decoded = ps2x::native::decodeCharacterBatch(vuData, m_state, batch);
+        (decoded ? ps2x::native::counters().decoded[0] : ps2x::native::counters().decodeFailed)++;
+        if (decoded)
         {
             if (ps2x::native::Scene::drawNative())
                 m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
@@ -2206,7 +2209,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                                                                 : ps2x::native::Scene::nativeBuildings();
         ps2x::native::Batch batch;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
-        if (wanted && ps2x::native::decodeWorldBatch(vuData, m_state, kind, batch))
+        const bool decoded = wanted && ps2x::native::decodeWorldBatch(vuData, m_state, kind, batch);
+        if (wanted)
+            (decoded ? ps2x::native::counters().decoded[int(kind) & 3] : ps2x::native::counters().decodeFailed)++;
+        if (decoded)
         {
             if (ps2x::native::Scene::drawNative())
                 m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
