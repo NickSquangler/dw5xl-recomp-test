@@ -122,11 +122,17 @@ ResourceLayout shadowVertexLayout()
 ResourceLayout fragmentLayout()
 {
     ResourceLayout l{};
-    l.sets[0].sampled_image_mask = 3u;   // an HD replacement, the shadow map
+    l.sets[0].sampler_mask = 1u;         // the HD replacements' sampler
+    l.sets[0].sampled_image_mask = 2u;   // the shadow map
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
     l.sets[0].storage_buffer_mask = 0x18u;   // VRAM (texels, CLUTs), the draw states
     l.sets[0].fp_mask = 3u;
     for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
+    // set 1: every HD replacement a group uses, one array (bindless): a texture change does not split the draws
+    l.sets[1].separate_image_mask = 1u;
+    l.sets[1].fp_mask = 1u;
+    l.sets[1].meta[0].array_size = DescriptorSetLayout::UNSIZED_ARRAY;
+    l.bindless_set_mask = 2u;
     l.output_mask = 1u;
     l.push_constant_size = sizeof(DrawPush);
     return l;
@@ -188,7 +194,7 @@ struct NativeRenderer::State
     uint32_t tex0, tex1, texa, regionU, regionV;
     uint32_t mip;         // M2 (texture filtering): MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12)
     uint32_t mipBase[6];  // M2: the game's levels 1-6: TBP (14), TBW (6)
-    uint32_t pad[2];
+    uint32_t pad[2];      // pad[0]: the HD replacement's index in the group's array (native_draw.frag pad2[0])
     float hdRect[4];      // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
     float light[4];       // phase 2: per-pixel lighting
     float lightColor[4];
@@ -201,9 +207,11 @@ static_assert(sizeof(NativeRenderer::Vertex) == 68, "vertex layout");
 struct NativeRenderer::Draw
 {
     std::vector<Vertex> vertices;
-    Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM)
+    Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM); bound in the group's array
     bool linear = false;
     uint8_t anisotropy = 0;       // M2: an HD replacement sampled with its mip levels and up to this many taps (0: level 0)
+    // the HD sampler: 0 nearest, 1 bilinear, else 2 + anisotropic taps (255: no HD replacement, any sampler will do)
+    uint8_t samplerKind() const { return !texture ? 255u : anisotropy ? uint8_t(2u + anisotropy) : uint8_t(linear ? 1u : 0u); }
     BlendSetup blend;
     bool alphaPass = false;       // blended into a 32-bit frame buffer: alpha written by a second pass
     bool depthTest = false, depthWrite = false;
@@ -214,7 +222,8 @@ struct NativeRenderer::Draw
 
     bool sameRun(const Draw &o) const
     {
-        return texture.get() == o.texture.get() && linear == o.linear && anisotropy == o.anisotropy && blend.blend == o.blend.blend &&
+        const uint8_t a = samplerKind(), b = o.samplerKind();
+        return (a == b || a == 255u || b == 255u) && blend.blend == o.blend.blend &&
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
@@ -230,6 +239,19 @@ struct NativeRenderer::Impl
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     SamplerHandle filtered[5];         // M2: trilinear HD-texture samplers with 1, 2, 4, 8, 16 anisotropic taps
+    // The HD replacements of the queued draws: one bindless array per group, a draw's state holds its index
+    std::vector<ImageHandle> hdImages;
+    std::unordered_map<const Image *, uint32_t> hdIndex;
+    BindlessAllocator bindless;
+    uint32_t hdSlot(const ImageHandle &image)
+    {
+        const auto it = hdIndex.find(image.get());
+        if (it != hdIndex.end()) return it->second;
+        const uint32_t index = uint32_t(hdImages.size());
+        hdImages.push_back(image);
+        hdIndex.emplace(image.get(), index);
+        return index;
+    }
 
     const Sampler &filteredSampler(uint32_t taps)
     {
@@ -277,6 +299,8 @@ struct NativeRenderer::Impl
         const uint32_t white = ~0u;
         ImageInitialData init{&white, 0, 0};
         blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
+        bindless.set_bindless_resource_type(BindlessResourceType::Image);
+        bindless.reserve_max_resources_per_pool(64, 4096);
     }
 
     // An HD replacement for this texture when the pack has one (the same lookup paraLLEl-GS's textures use). Naming a
@@ -678,6 +702,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             flags |= 1u << 20;
             for (int k = 0; k < 4; ++k) st.hdRect[k] = float(hdRect[k]);
             d.anisotropy = uint8_t(filterTaps);
+            st.pad[0] = m_impl->hdSlot(d.texture);   // its index in the group's HD array
         }
         else
         {
@@ -888,7 +913,16 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const float stateIndex = float(m_states.size() - 1u);
     for (Vertex &v : d.vertices) v.pos[3] = stateIndex;
     if (!m_draws.empty() && m_draws.back().sameRun(d))
-        m_draws.back().vertices.insert(m_draws.back().vertices.end(), d.vertices.begin(), d.vertices.end());
+    {
+        Draw &run = m_draws.back();
+        if (!run.texture && d.texture)   // the run's sampler: the first HD replacement's
+        {
+            run.texture = d.texture;
+            run.linear = d.linear;
+            run.anisotropy = d.anisotropy;
+        }
+        run.vertices.insert(run.vertices.end(), d.vertices.begin(), d.vertices.end());
+    }
     else
         m_draws.push_back(std::move(d));
     return Add::Ok;
@@ -1084,6 +1118,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         sinfo.domain = BufferDomain::Host;
         sinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         BufferHandle states = impl.device.create_buffer(sinfo, m_states.data());
+        // every HD replacement of the group in one array (an unused blank when there is none)
+        impl.bindless.begin();
+        for (const ImageHandle &image : impl.hdImages) impl.bindless.push(image->get_view());
+        if (impl.hdImages.empty()) impl.bindless.push(impl.blank->get_view());
+        const BindlessDescriptorSet hdSet = impl.bindless.commit(impl.device);
         for (const Draw &d : m_draws)
         {
             const int32_t sx0 = std::max(d.scissor[0], m_rect[0]) - m_rect[0], sy0 = std::max(d.scissor[1], m_rect[1]) - m_rect[1];
@@ -1093,10 +1132,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
             bindShadow();
             if (d.texture && d.anisotropy)
-                cmd.set_texture(0, 0, d.texture->get_view(), impl.filteredSampler(d.anisotropy));
+                cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
             else
-                cmd.set_texture(0, 0, (d.texture ? d.texture : impl.blank)->get_view(),
-                                d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+                cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+            cmd.set_bindless(1, hdSet);
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);
             ++m_stats.runs;
@@ -1179,5 +1218,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_states.clear();
     m_texPages.reset();
     m_writtenPages.reset();
+    m_impl->hdImages.clear();
+    m_impl->hdIndex.clear();
 }
 } // namespace ps2x::gs

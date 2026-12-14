@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_nonuniform_qualifier : require
 #include "data_structures.h"
 #include "swizzle_utils.h"
 // The GS's texture function, fog, alpha test and output for one natively drawn batch (see native_draw.vert).
@@ -12,7 +13,10 @@ layout(location = 3) in float vNormalLength;
 layout(location = 4) in vec3 vView;
 layout(location = 5) flat in uint vState;
 
-layout(set = 0, binding = 0) uniform sampler2D uTexture;   // an HD replacement (flags bit 20); else VRAM texels
+// The HD replacements of the group (flags bit 20; the draw's index in pad2[0]), sampled with the run's sampler
+layout(set = 0, binding = 0) uniform sampler uHdSampler;
+layout(set = 1, binding = 0) uniform texture2D uHd[];
+#define HD_TEXTURE sampler2D(uHd[nonuniformEXT(ST.pad2[0])], uHdSampler)
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // phase 2: the characters' shadow map (flags bit 17)
 layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // strength, ground bias, texel, character bias
 
@@ -239,7 +243,7 @@ void main()
 		{
 			// M2: filtered (mip levels, anisotropic), from the unsnapped coordinates and their screen-space change
 			if (flag(20))
-				ct = roundEven(textureGrad(uTexture, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw) * 255.0);
+				ct = roundEven(textureGrad(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw) * 255.0);
 			else
 				ct = roundEven(sample_filtered(t, tdx, tdy));
 		}
@@ -251,7 +255,7 @@ void main()
 			if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + 0.5, ST.hd_rect.x + ST.hd_rect.z - 0.5);
 			if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + 0.5, ST.hd_rect.y + ST.hd_rect.w - 0.5);
 			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
-			ct = roundEven(textureLod(uTexture, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
+			ct = roundEven(textureLod(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
 		}
 		else
 		{
