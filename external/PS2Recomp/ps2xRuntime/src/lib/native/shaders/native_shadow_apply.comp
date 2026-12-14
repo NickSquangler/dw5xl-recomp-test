@@ -35,11 +35,10 @@ void main()
 	uvec2 p = uvec2(registers.base) + local;
 	uint n = registers.num_samples;
 	uint ci = pixel_word(registers.fbp, registers.fpsm, p), zi = pixel_word(registers.zbp, registers.zpsm, p);
-	uint zmask = is24(registers.zpsm) ? 0xffffffu : ~0u;
 	uint cmask = is24(registers.fpsm) ? 0xffffffu : ~0u;
-	uint col = vram32.data[ci], z = vram32.data[zi] & zmask;
+	uint col = vram32.data[ci], z = z_read(zi, 0u);
 	bool csamples = n > 1u && (vram32.data[ci + registers.vram_words] & cmask) == cmask;
-	bool zsamples = n > 1u && (vram32.data[zi + registers.vram_words] & zmask) == zmask;
+	bool zsamples = n > 1u && z_read(zi, 1u) == z_full(registers.zpsm);
 	if (n == 1u)
 	{
 		float f = lit(vec2(p), z);
@@ -57,7 +56,7 @@ void main()
 	{
 		uint c = csamples ? vram32.data[ci + (s + 2u) * registers.vram_words] : col;
 		if (is24(registers.fpsm) && !csamples) c = col;
-		uint zs = zsamples ? (vram32.data[zi + (s + 2u) * registers.vram_words] & zmask) : z;
+		uint zs = zsamples ? z_read(zi, s + 2u) : z;
 		float f = lit(vec2(p) + sample_position(s), zs);
 		if (f < 1.0)
 		{

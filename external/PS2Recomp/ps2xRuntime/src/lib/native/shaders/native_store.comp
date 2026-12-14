@@ -39,19 +39,34 @@ void main()
 	if (registers.write_z != 0u && registers.zbp != ~0u)
 	{
 		uint zi = pixel_word(registers.zbp, registers.zpsm, p);
-		uint zmask = is24(registers.zpsm) ? 0xffffffu : ~0u;
-		uint old = vram32.data[zi];
+		uint zmask = z_full(registers.zpsm);
+		bool z16 = is16z(registers.zpsm);
+		uint old = z16 ? 0u : vram32.data[zi];
 		uint zmin = ~0u;
 		for (uint s = 0u; s < n; s++)
 		{
 			float d = uintBitsToFloat(scratch.data[n * pixels + s * pixels + linear]);
-			uint z = uint(min(d * 4294967296.0, 4294967040.0)) & zmask;
+			uint z = min(uint(min(d * 4294967296.0, 4294967040.0)), zmask);   // the GS clamps Z to its format
 			if (n > 1u)
-				vram32.data[zi + (s + 2u) * registers.vram_words] = is24(registers.zpsm) ? (z | (old & 0xff000000u)) : z;
+			{
+				if (z16)
+					vram16.data[zi + (s + 2u) * registers.vram_words * 2u] = uint16_t(z);
+				else
+					vram32.data[zi + (s + 2u) * registers.vram_words] = is24(registers.zpsm) ? (z | (old & 0xff000000u)) : z;
+			}
 			zmin = min(zmin, z);
 		}
-		vram32.data[zi] = is24(registers.zpsm) ? (zmin | (old & 0xff000000u)) : zmin;
-		if (n > 1u)
-			vram32.data[zi + registers.vram_words] = zmask;
+		if (z16)
+		{
+			vram16.data[zi] = uint16_t(zmin);
+			if (n > 1u)
+				vram16.data[zi + registers.vram_words * 2u] = uint16_t(0xffffu);
+		}
+		else
+		{
+			vram32.data[zi] = is24(registers.zpsm) ? (zmin | (old & 0xff000000u)) : zmin;
+			if (n > 1u)
+				vram32.data[zi + registers.vram_words] = zmask;
+		}
 	}
 }

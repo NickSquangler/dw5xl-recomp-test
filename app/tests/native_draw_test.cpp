@@ -51,6 +51,9 @@ struct Recorder final : GSRasterBackend
 void put64(std::vector<uint8_t> &p, uint64_t v) { const auto *b = reinterpret_cast<const uint8_t *>(&v); p.insert(p.end(), b, b + 8); }
 
 // A+D register writes, then a PACKED strip: RGBAQ, ST, XYZF2 per vertex (the character program's packet shape).
+// Phase 3: the game draws battles with a 16-bit Z buffer; vulkanChecks runs once with it (Z values / 16)
+uint32_t g_zpsm = 1u, g_zdiv = 1u;   // zbuf.psm: 1 Z24, 2 Z16
+
 struct StripVertex { float px, py; uint32_t z; uint8_t r, g, b, a; float s, t, q; uint8_t fog; bool adc; };
 std::vector<uint8_t> packet(const std::vector<std::pair<uint8_t, uint64_t>> &regs, uint64_t prim, const std::vector<StripVertex> &v)
 {
@@ -81,7 +84,7 @@ std::shared_ptr<const ps2x::native::Batch> meshFor(const std::vector<StripVertex
     for (const StripVertex &x : v)
     {
         ps2x::native::Vertex m{};
-        const float depth = b->camera.zb / float(x.z);
+        const float depth = b->camera.zb / float(x.z / g_zdiv);
         m.pos[0] = x.px * depth / 1000.0f;
         m.pos[1] = x.py * depth / 1000.0f;
         m.pos[2] = depth;
@@ -182,7 +185,7 @@ GSDrawState drawState(uint32_t fbp, uint32_t zbp)
 {
     GSDrawState s{};
     s.context.frame = {fbp, 4u, 0u, 0u};            // 256 wide, CT32
-    s.context.zbuf = {zbp, 1u, false};               // Z24
+    s.context.zbuf = {zbp, uint8_t(g_zpsm), false};  // Z24 (Z16 in the 16-bit check)
     s.context.scissor = {0, 255, 0, 191};
     s.context.xyoffset = {uint16_t(2048u * 16u), uint16_t(2048u * 16u)};
     s.context.test = (1ull << 16) | (2ull << 17);    // ZTE, GEQUAL
@@ -197,7 +200,7 @@ GSDrawState drawState(uint32_t fbp, uint32_t zbp)
 GSVertex gsVertex(const StripVertex &x)
 {
     GSVertex v;
-    v.x = x.px + 2048.0f; v.y = x.py + 2048.0f; v.z = x.z;
+    v.x = x.px + 2048.0f; v.y = x.py + 2048.0f; v.z = x.z / g_zdiv;
     v.r = x.r; v.g = x.g; v.b = x.b; v.a = x.a; v.s = x.s; v.t = x.t; v.q = x.q; v.fog = x.fog;
     return v;
 }
@@ -326,7 +329,13 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
         for (uint32_t x = 0; x < 256; ++x)
         {
             const uint32_t ca = word(fbA, 0x00, x, y), cb = word(fbB, 0x00, x, y);
-            const uint32_t za = word(zA, 0x31, x, y) & 0xFFFFFFu, zb = word(zB, 0x31, x, y) & 0xFFFFFFu;
+            const auto zword = [&](uint32_t page) {
+                if (g_zpsm == 1u) return word(page, 0x31, x, y) & 0xFFFFFFu;
+                uint16_t h;
+                std::memcpy(&h, mem.data() + 2u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x32, uint32_t(mem.size()) - 1u), 2);
+                return uint32_t(h);
+            };
+            const uint32_t za = zword(zA), zb = zword(zB);
             uint32_t d = 0;
             for (int c = 0; c < 32; c += 8)
                 d = std::max<uint32_t>(d, uint32_t(std::abs(int((ca >> c) & 0xFF) - int((cb >> c) & 0xFF))));
@@ -335,8 +344,8 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             colorOff += d > 2u;
             zOff += (za > zb ? za - zb : zb - za) > 2u;
         }
-    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
-                int(fog), texture, int(lit), wrongColors ? (prop ? ", game colours kept (prop)" : ", game colours replaced") : "", world ? ", world" : "", pixels, colorOff, maxDiff, zOff);
+    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
+                int(fog), texture, int(lit), wrongColors ? (prop ? ", game colours kept (prop)" : ", game colours replaced") : "", world ? ", world" : "", g_zpsm == 2u ? ", Z16" : "", pixels, colorOff, maxDiff, zOff);
     // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
     if (wrongColors && !prop)
         CHECK(colorOff * 10u > pixels);   // the strip covers about a quarter of the picture
@@ -569,6 +578,10 @@ int main()
         vulkanChecks(false, true, 1, true, false, true);    // phase 3: terrain lit per pixel
         vulkanChecks(false, false, 0, true, true, true);    // its game colours replaced by the world lighting
         vulkanChecks(false, false, 0, true, true, false, true);   // trees and fences: their colours stay
+        g_zpsm = 2u; g_zdiv = 16u;                                 // the game's 16-bit Z buffer
+        vulkanChecks(false, false);
+        vulkanChecks(true, true, 2);
+        g_zpsm = 1u; g_zdiv = 1u;
         shadowChecks();
         shadowChecks(true);   // phase 3: buildings cast shadows too
         occlusionChecks();

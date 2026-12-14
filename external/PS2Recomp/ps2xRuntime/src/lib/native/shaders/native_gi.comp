@@ -11,8 +11,7 @@ layout(std430, set = 0, binding = 1) buffer Scratch { uint data[]; } scratch;
 uint zword(ivec2 p)
 {
 	p = clamp(p, registers.base, registers.base + ivec2(registers.size) - 1);
-	uint zmask = is24(registers.zpsm) ? 0xffffffu : ~0u;
-	return vram32.data[pixel_word(registers.zbp, registers.zpsm, uvec2(p))] & zmask;
+	return z_read(pixel_word(registers.zbp, registers.zpsm, uvec2(p)), 0u);
 }
 vec3 color_at(ivec2 p)
 {

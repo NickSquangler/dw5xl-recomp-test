@@ -24,7 +24,7 @@ namespace
 using namespace Vulkan;
 
 constexpr uint32_t kCT32 = 0x00, kCT24 = 0x01;
-constexpr uint32_t kZ32 = 0x30, kZ24 = 0x31;
+constexpr uint32_t kZ32 = 0x30, kZ24 = 0x31, kZ16 = 0x32, kZ16S = 0x3A;
 constexpr uint32_t kMaxTall = 16384; // the samples stack vertically in one image
 
 // The draw shaders' push constants (native_draw.vert/.frag Registers).
@@ -431,7 +431,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     if (date || (ate && atst != 1u && afail != 0u)) return refuse(__LINE__);
     const bool zUsed = zte && ztst != 1u;
     const bool zWrite = !c.zbuf.zmask;
-    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24) return refuse(__LINE__);
+    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(__LINE__);
     if (zte && ztst == 0u) return true; // never passes: nothing to draw
 
     // Phase 2 shadows: a new frame (field) makes the last frame's characters this frame's shadow casters.
@@ -516,7 +516,7 @@ bool NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
     // Vertices: positions from the 3D mesh (the projection the program uses), everything else from its output.
     const native::Batch &mesh = *draw.mesh;
     const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
-    const double zmax = zpsm == kZ24 ? 16777215.0 : 4294967295.0;
+    const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
     const bool ps2 = usePs2Positions();
     d.vertices.reserve(draw.triangles.size() * 3u);
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};

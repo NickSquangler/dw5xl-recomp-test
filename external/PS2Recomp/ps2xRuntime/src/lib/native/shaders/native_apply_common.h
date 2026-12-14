@@ -26,6 +26,18 @@ uint pixel_word(uint page, uint psm, uvec2 p)
 	return swizzle_PS2(p.x, p.y, page * PGS_BLOCKS_PER_PAGE, registers.fbw, psm, registers.vram_words * 4u - 1u);
 }
 bool is24(uint psm) { return psm == PSMCT24 || psm == PSMZ24; }
+// Z buffers: Z32/Z24 in 32-bit words, Z16/Z16S in 16-bit halves (pixel_word then indexes halves). plane: 0 the
+// single-rate copy, 1 the reference flags, 2 + s sample s.
+layout(std430, set = 0, binding = 0) buffer VRAM16 { uint16_t data[]; } vram16;
+bool is16z(uint psm) { return psm == PSMZ16 || psm == PSMZ16S; }
+uint z_full(uint psm) { return is16z(psm) ? 0xffffu : psm == PSMZ24 ? 0xffffffu : ~0u; }
+uint z_read(uint zi, uint plane)
+{
+	if (is16z(registers.zpsm))
+		return uint(vram16.data[zi + plane * registers.vram_words * 2u]);
+	return vram32.data[zi + plane * registers.vram_words] & z_full(registers.zpsm);
+}
+
 
 vec2 sample_position(uint s)   // as NativeRenderer::samplePosition (the ubershader's layout)
 {
