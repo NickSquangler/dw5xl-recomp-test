@@ -852,6 +852,31 @@ namespace ps2x_dev
                                          aaNs / 1e6 / double(perFrame), frames ? "game-frame" : "field",
                                          static_cast<unsigned long long>(perFrame), static_cast<unsigned long long>(groups),
                                          static_cast<unsigned long long>(aaPasses));
+                        // issue 106: SHADOW QUALITY, the last frame's maps (view units per texel, caster triangles), casters
+                        // no map drew (in the view / beyond the last cascade, totals), how the cascades snapped (totals),
+                        // and the shadows' GPU time per game frame: the maps, and the ground's pass (part of effects)
+                        static uint64_t s_applyNs = 0;
+                        const uint64_t applyNs = n.gpuShadowApplyNs.load() - s_applyNs;
+                        s_applyNs += applyNs;
+                        if (n.shadowLevel.load())
+                        {
+                            static const char *const kLevels[5] = {"off", "low", "medium", "high", "ultra"};
+                            std::string maps;
+                            for (uint32_t i = 0; i < std::min<uint32_t>(n.shadowCascades.load(), 4u); ++i)
+                            {
+                                char buf[64];
+                                std::snprintf(buf, sizeof(buf), "%s%.2f/%llu", maps.empty() ? "" : ",",
+                                              double(n.shadowTexel[i].load()), (unsigned long long)n.shadowCasters[i].load());
+                                maps += buf;
+                            }
+                            std::fprintf(stderr, "[native:shadow] tick=%llu quality=%s maps(texel/casters)=%s leftOut=%llu beyond=%llu "
+                                         "snap record/motion/view=%llu/%llu/%llu ms/frame map=%.3f ground=%.3f\n",
+                                         static_cast<unsigned long long>(tick), kLevels[std::min<uint32_t>(n.shadowLevel.load(), 4u)],
+                                         maps.c_str(), (unsigned long long)n.shadowLeftOut.load(), (unsigned long long)n.shadowBeyond.load(),
+                                         (unsigned long long)n.shadowSnap[0].load(), (unsigned long long)n.shadowSnap[1].load(),
+                                         (unsigned long long)n.shadowSnap[2].load(), ns[1] / 1e6 / double(perFrame),
+                                         applyNs / 1e6 / double(perFrame));
+                        }
                     }
                     if (const uint64_t passes = n.taaPasses.load())
                     {

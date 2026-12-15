@@ -17,6 +17,7 @@
 #include "gs/gs_texture_png.h"
 #include "gs/gs_texture_replace.h"
 #include "gs/gs_native_renderer.h"   // issue 103 step 3: the texture cache switch
+#include "gs/gs_native_shadows.h"    // issue 106: shadow cascades
 #include "gs/gs_ui_layer.h"          // issue 103 step 4: the 2D layer
 
 #include <array>
@@ -438,9 +439,11 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
 // Phase 2 shadows: frame 1 draws a floating quad natively (it becomes the caster); frame 2 draws a flat ground with
 // the GS, then the quad again: the ground behind the quad, along the light, must darken (only with SHADOWS on).
 // building (phase 3): the quad is a building; a small character in the top right corner starts the ground pass
+// (issue 106: SHADOW QUALITY LOW, the single map these cases were made for; the cascades are fitted to the game's
+// scale, cascadeChecks)
 std::vector<uint32_t> shadowFrame(bool on, bool building = false)
 {
-    ps2x::native::Scene::setShadows(on);
+    ps2x::native::Scene::setShadowQuality(on ? 1 : 0);
     ps2x::native::Scene::setAmbientOcclusion(false);
     ps2x::native::Scene::setGlobalIllumination(false);
     ps2x::native::Scene::setPerPixelLighting(false);
@@ -705,6 +708,194 @@ void shadowChecks(bool building = false)
     CHECK(shadowed * 10u >= region * 9u);
     CHECK(changedFar == 0u);
 }
+// Issue 106 (shadow cascades): a scene at the game's scale (view units about 1 cm; the test camera fx 1000 on a
+// 256 x 192 frame): a GS-drawn ground at view depth 5000, a building quad at depth 3000 in front of it, and one small
+// character at depth 900 in a corner. Today's single map (LOW) reaches only 1.5 x the farthest character (1350), so the
+// building casts no shadow; with cascades (MEDIUM up to 7000) it must. quality: SHADOW QUALITY (0 OFF .. 4 ULTRA).
+void setShadowQuality(int quality) { ps2x::native::Scene::setShadowQuality(quality); }
+std::vector<uint32_t> cascadeFrame(int quality)
+{
+    setShadowQuality(quality);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    ps2x::native::Scene::setPerPixelLighting(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return {}; }
+    const uint32_t fb = 0, zb = 100;
+    const auto quadAt = [](float x0, float y0, float x1, float y1, uint32_t z) {
+        return std::vector<StripVertex>{{x0, y0, z, 200, 60, 60, 128, 0, 0, 1, 255, false}, {x0, y1, z, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                        {x1, y0, z, 200, 60, 60, 128, 0, 0, 1, 255, false}, {x1, y1, z, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    };
+    const auto building = quadAt(100.f, 60.f, 160.f, 120.f, 2667u);   // depth 8e6 / Z: 3000
+    const auto character = quadAt(240.f, 5.f, 247.f, 12.f, 8889u);    // 900
+    for (uint64_t field = 1; field <= 2; ++field)
+    {
+        GSDrawState s = drawState(fb, zb);   // the ground: view depth 5000 everywhere, drawn by paraLLEl-GS
+        s.context.test = (1ull << 16) | (1ull << 17);
+        s.prim.type = GS_PRIM_TRIANGLE;
+        const StripVertex g[4] = {{-128, -96, 1600u, 120, 120, 120, 128}, {256, -96, 1600u, 120, 120, 120, 128},
+                                  {-128, 192, 1600u, 120, 120, 120, 128}, {256, 192, 1600u, 120, 120, 120, 128}};
+        const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+        for (auto &t : tris)
+        {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(g[t[i]]);
+            oldSubmit(b, p);
+        }
+        for (int part = 0; part < 2; ++part)
+        {
+            const std::vector<StripVertex> &shape = part == 0 ? building : character;
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(shape));
+            mesh->field = field;
+            mesh->kind = part == 0 ? ps2x::native::Kind::Building : ps2x::native::Kind::Character;
+            mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;
+            GSNativeDraw draw;
+            draw.mesh = mesh;
+            for (uint16_t e : {uint16_t(2), uint16_t(3)})
+            {
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb, zb);
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(shape[e - 2 + i]);
+                draw.triangles.push_back(p);
+                draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+            }
+            CHECK(b.SubmitNative(draw));
+        }
+        b.Flush();
+    }
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    std::vector<uint32_t> out(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    return out;
+}
+
+// Issue 106, the cascades' fitting (no GPU): the battle camera (fx 413.2 for the 512-pixel field, 224 lines), the rec4
+// light, a soldier at depth 1000 and one far away at 4844 (rec4's farthest). The nearest cascade's texel must be at
+// most 1 view unit (MEDIUM, HIGH) or half that (ULTRA) whatever the far soldier does, every caster in the view must be
+// drawn, and the texels must stay where they are in the world when the camera moves or turns a little.
+void cascadeFitChecks()
+{
+    namespace sh = ps2x::gs::shadows;
+    struct M { double r[3][3]; double t[3]; };
+    const auto turn = [](double yaw, const double t[3]) {
+        M m{};
+        m.r[0][0] = std::cos(yaw); m.r[0][2] = -std::sin(yaw); m.r[1][1] = 1.0; m.r[2][0] = std::sin(yaw); m.r[2][2] = std::cos(yaw);
+        for (int i = 0; i < 3; ++i) m.t[i] = t[i];
+        return m;
+    };
+    const auto toView = [](const M &m, const double w[3], float out[3]) {
+        for (int i = 0; i < 3; ++i) out[i] = float(m.r[i][0] * w[0] + m.r[i][1] * w[1] + m.r[i][2] * w[2] + m.t[i]);
+    };
+    // world: the soldiers stand around (0, 0, 0); the camera's view puts the near one at depth 1000
+    const double lightWorld[3] = {-0.428, 0.498, 0.754};
+    const auto soldier = [&](const M &m, double x, double z, std::vector<float> &out) {   // a 60 x 200 quad (2 triangles)
+        const double c[4][3] = {{x - 30, -200, z}, {x + 30, -200, z}, {x - 30, 0, z}, {x + 30, 0, z}};
+        const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+        for (auto &t : tris)
+            for (int k : t) { float v[3]; toView(m, c[k], v); out.insert(out.end(), {v[0], v[1], v[2], 1.0f}); }
+    };
+    const auto fit = [&](const M &m, int quality, bool far, sh::Result &r) {
+        std::vector<float> casters;
+        soldier(m, 0, 0, casters);
+        if (far) soldier(m, 900, 3844, casters);
+        sh::Input in;
+        in.casters = casters.data();
+        in.floats = casters.size();
+        M rot = m;
+        for (double &x : rot.t) x = 0;
+        toView(rot, lightWorld, in.light);   // the light turns with the view
+        in.view = {413.2f, 206.6f, 256.0f, 112.0f, 0.0f, 0.0f, 0.0f, 0.0f, 512.0f, 224.0f};
+        float a[3][4];
+        for (int i = 0; i < 3; ++i) { for (int j = 0; j < 3; ++j) a[i][j] = float(m.r[i][j]); a[i][3] = float(m.t[i]); }
+        in.anchorToView = a;
+        return sh::build(in, sh::level(quality), r);
+    };
+    const double t0[3] = {0, 100, 1000};
+    const M camera = turn(0.0, t0);
+    for (int quality = 2; quality <= 4; ++quality)
+    {
+        sh::Result nearOnly, both;
+        CHECK(fit(camera, quality, false, nearOnly));
+        CHECK(fit(camera, quality, true, both));
+        const float limit = quality == 4 ? 0.5f : 1.0f;
+        uint64_t drawn = 0;
+        for (int i = 0; i < both.count; ++i) drawn += both.cascade[i].triangles;
+        std::printf("shadow cascades, quality %d: %d maps of %u, near texel %.3f units (%.3f with a far soldier), farthest "
+                    "%.3f; %llu caster triangles drawn %llu times into the maps, left out %llu\n", quality, both.count, both.size,
+                    double(nearOnly.cascade[0].texel), double(both.cascade[0].texel), double(both.cascade[both.count - 1].texel),
+                    (unsigned long long)both.casters, (unsigned long long)drawn, (unsigned long long)both.leftOut);
+        CHECK(both.count == (quality == 2 ? 3 : 4));
+        CHECK(both.cascade[0].texel <= limit);
+        CHECK(nearOnly.cascade[0].texel == both.cascade[0].texel);   // the same in every scene
+        CHECK(both.leftOut == 0u && drawn >= 4u);   // both soldiers are drawn into some map
+        CHECK(both.snapped);
+    }
+    // the texels stay put in the world: a world point's place in the nearest map, in texels, keeps its fraction when
+    // the camera moves by less than a texel and turns by 2 degrees
+    const double t1[3] = {0.37, 100.11, 999.47};
+    const M moved = turn(2.0 * 3.14159265358979 / 180.0, t1);
+    sh::Result a, b;
+    CHECK(fit(camera, 3, true, a) && fit(moved, 3, true, b));
+    double worst = 0;
+    const double points[3][3] = {{10, -50, 20}, {-120, 0, 300}, {200, -150, -100}};
+    for (const auto &w : points)
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            float pa[3], pb[3];
+            toView(camera, w, pa);
+            toView(moved, w, pb);
+            const float *ra = a.cascade[0].rows + 4 * axis, *rb = b.cascade[0].rows + 4 * axis;
+            const double xa = (double(ra[0]) * pa[0] + double(ra[1]) * pa[1] + double(ra[2]) * pa[2] + ra[3]) * 0.5 * a.size;
+            const double xb = (double(rb[0]) * pb[0] + double(rb[1]) * pb[1] + double(rb[2]) * pb[2] + rb[3]) * 0.5 * b.size;
+            const double d = (xa - std::floor(xa)) - (xb - std::floor(xb));
+            worst = std::max(worst, std::fabs(d - std::round(d)));
+        }
+    std::printf("shadow cascades: texel grid in the world after a move and a 2 degree turn: off by %.4f texels at most\n", worst);
+    CHECK(worst < 0.02);
+}
+
+void cascadeChecks()
+{
+    const std::vector<uint32_t> off = cascadeFrame(0);
+    if (off.empty()) return;
+    // the building (x 300..480, y 180..360 units at depth 3000) is 2000 units in front of the ground; the light leans
+    // 0.05 to the right, so its shadow lies 100 units to the left: x 200..380, y 180..360 at depth 5000 = px 40..76, 36..72
+    for (int quality = 1; quality <= 4; ++quality)
+    {
+        const std::vector<uint32_t> on = cascadeFrame(quality);
+        if (on.empty()) return;
+        uint32_t shadowed = 0, region = 0, partial = 0, changedFar = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                const uint32_t a = off[y * 256u + x] & 0xFFu, c = on[y * 256u + x] & 0xFFu;
+                if (y >= 40 && y <= 68 && x >= 44 && x <= 72)
+                {
+                    ++region;
+                    shadowed += c * 10u < a * 8u;   // more than 20 % darker (a full shadow: 40 %)
+                }
+                // soft edges: across the shadow's left edge (px 40) some pixels are only partly darkened
+                if (y >= 40 && y <= 68 && x >= 36 && x <= 44) partial += c * 100u < a * 97u && c * 100u > a * 63u;
+                if ((x >= 200 || y >= 160) && !(x >= 236 && y <= 16))
+                    changedFar += c != a;
+            }
+        std::printf("shadow quality %d: %u/%u ground pixels behind the far building darkened, %u partly darkened at its "
+                    "edge, %u changed far from it\n", quality, shadowed, region, partial, changedFar);
+        CHECK(changedFar == 0u);
+        if (quality == 1) continue;   // LOW is today's map: the building is beyond its reach
+        CHECK(shadowed * 10u >= region * 9u);
+        CHECK(partial > 0u);
+    }
+}
+
 // Issue 101 (perf): lines and points drawn natively (before, each went to paraLLEl-GS and wrote back every picture).
 // The same lines and points through paraLLEl-GS into A and natively into B, over a black buffer. Lines along an axis
 // and points must light the GS's pixels (a line's end may differ by one pixel: the GS leaves its last pixel out).
@@ -2321,6 +2512,7 @@ int main()
     frameQueueDisplayChecks(true);
     frameQueueDisplayChecks(false);
     worldFromRecordChecks();
+    cascadeFitChecks();   // issue 106
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);
@@ -2355,6 +2547,7 @@ int main()
         ps2x::gs::NativeRenderer::setTextureCache(false);
         shadowChecks();
         shadowChecks(true);   // phase 3: buildings cast shadows too
+        cascadeChecks();      // issue 106
         occlusionChecks();
         bounceChecks();
         effectViewChecks();   // issue 105 (A1)
