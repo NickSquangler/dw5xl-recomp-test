@@ -550,11 +550,13 @@ std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view =
     rect(0, 0, 256, 192, floorZ, gi ? 90 : 120);
     if (gi) rect(120, 40, 200, 150, boxZ, 230, 30);   // a bright red box
     else rect(120, 40, 200, 150, boxZ, 160);
-    // the camera of the test meshes is fx 1000, zb 8e6; a small native quad in a corner starts the ground passes
-    const std::vector<StripVertex> quad = {{230.f, 5.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {230.f, 15.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {250.f, 5.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {250.f, 15.f, 9000u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    // the camera of the test meshes is fx 1000, zb 8e6; a small native quad in a corner arms the effects (issue 105
+    // A2: they run after it is drawn, so it lies between the box and the floor, view depth 988: the box stays the
+    // nearest, as effectViewChecks expects)
+    const std::vector<StripVertex> quad = {{230.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {230.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {250.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                           {250.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
     auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
     mesh->field = 1;
     GSNativeDraw draw;
@@ -606,6 +608,127 @@ void bounceChecks()
 // on open floor, red beside the box. With the view off the picture is the passes' as before (the same frame before
 // and after a view, the checks of occlusionChecks and bounceChecks unchanged). Column 0 is left out: its left
 // neighbour is clamped to itself, so the passes find no normal there (red marker in the views; no effect today either).
+// Issue 105 (A2, owner's option 1): occlusion and bounce light run after the whole 3D scene, before the HUD, so they
+// see the characters. A GS-drawn floor (view depth 1000), then a character (a native batch, a box 20 units nearer at
+// x 120..200, grey or red) drawn after it, then the HUD's first draw (a 2D sprite, FST, in a corner). The floor right
+// beside the character darkens (occlusion) or turns redder (bounce light from a red character); open floor stays.
+// Before the change the passes ran at the character's group start, before it was drawn: nothing beside it changed.
+// strength: the effect's strength (Scene::setEffectStrength), < 0: the default
+// red: a red character on a darker floor (the bounce light scene)
+std::vector<uint32_t> characterFrame(bool ao, bool gi, bool red, bool hud = true, float strength = -1.0f)
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(ao);
+    ps2x::native::Scene::setGlobalIllumination(gi);
+    ps2x::native::Scene::setPerPixelLighting(false);
+    const float aoDefault = ps2x::native::Scene::aoStrength(), giDefault = ps2x::native::Scene::giStrength();
+    struct Restore { float a, g; ~Restore() { ps2x::native::Scene::setEffectStrength(a, g); } } restore{aoDefault, giDefault};
+    if (strength >= 0.0f) ps2x::native::Scene::setEffectStrength(ao ? strength : aoDefault, gi ? strength : giDefault);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return {}; }
+    const uint32_t fb = 0, zb = 100, floorZ = 8000u, boxZ = 8163u;   // depth 8e6 / Z: 1000 and 980
+    GSDrawState s = drawState(fb, zb);
+    s.context.test = (1ull << 16) | (2ull << 17);
+    s.prim.type = GS_PRIM_TRIANGLE;
+    const uint8_t floorShade = red ? 90 : 120;
+    const StripVertex q[4] = {{0, 0, floorZ, floorShade, floorShade, floorShade, 128}, {256, 0, floorZ, floorShade, floorShade, floorShade, 128},
+                              {0, 192, floorZ, floorShade, floorShade, floorShade, 128}, {256, 192, floorZ, floorShade, floorShade, floorShade, 128}};
+    for (const auto &t : {std::array<int, 3>{0, 1, 2}, std::array<int, 3>{1, 3, 2}})
+    {
+        GSPrimitiveBatch p{};
+        p.state = s;
+        p.vertexCount = 3;
+        for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[size_t(i)]]);
+        oldSubmit(b, p);
+    }
+    // the character, after the floor
+    const uint8_t r = red ? 230 : 160, g = red ? 30 : 160;
+    const std::vector<StripVertex> box = {{120.f, 40.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false},
+                                          {120.f, 150.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false},
+                                          {200.f, 40.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false},
+                                          {200.f, 150.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false}};
+    auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(box));
+    mesh->field = 1;
+    GSNativeDraw draw;
+    draw.mesh = mesh;
+    for (uint16_t e : {uint16_t(2), uint16_t(3)})
+    {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zb);
+        p.vertexCount = 3;
+        for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(box[e - 2 + i]);
+        draw.triangles.push_back(p);
+        draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+    }
+    CHECK(b.SubmitNative(draw));
+    if (hud)
+    {
+        // the HUD's first draw: a 2D sprite (FST), no Z, in the bottom right corner
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zb);
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.state.prim.fst = true;
+        p.state.prim.iip = false;
+        p.state.context.test = 0;
+        p.state.context.zbuf.zmask = true;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({230.f, 170.f, 0u, 250, 250, 250, 128});
+        p.vertices[1] = gsVertex({250.f, 185.f, 0u, 250, 250, 250, 128});
+        b.Submit(p);
+    }
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    std::vector<uint32_t> out(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    return out;
+}
+
+void effectsAfterSceneChecks()
+{
+    for (bool hud : {true, false})   // without a HUD: when the picture is read
+    {
+        const std::vector<uint32_t> off = characterFrame(false, false, false, hud), ao = characterFrame(true, false, false, hud);
+        const std::vector<uint32_t> redOff = characterFrame(false, false, true, hud), gi = characterFrame(false, true, true, hud);
+        if (off.empty() || ao.empty() || redOff.empty() || gi.empty()) return;
+        uint32_t darkened = 0, reddened = 0, count = 0, aoOpen = 0, giOpen = 0;
+        for (uint32_t y = 70; y <= 120; ++y)
+            for (uint32_t x = 106; x <= 117; ++x)
+            {
+                const uint32_t a = off[y * 256u + x], c = ao[y * 256u + x];
+                const uint32_t ra = redOff[y * 256u + x], rc = gi[y * 256u + x];
+                const int dr = int(rc & 0xFFu) - int(ra & 0xFFu), dg = int((rc >> 8) & 0xFFu) - int((ra >> 8) & 0xFFu);
+                ++count;
+                darkened += (c & 0xFFu) + 2u <= (a & 0xFFu);
+                reddened += dr >= 4 && dr > dg;
+            }
+        for (uint32_t y = 40; y <= 150; ++y)
+            for (uint32_t x = 1; x <= 60; ++x)
+            {
+                aoOpen += ao[y * 256u + x] != off[y * 256u + x];
+                giOpen += x <= 40 && gi[y * 256u + x] != redOff[y * 256u + x];   // (bounce reaches 80 units: as bounceChecks)
+            }
+        std::printf("effects after the scene (%s): occlusion darkened %u/%u floor pixels beside the character (open floor "
+                    "changed %u); bounce light reddened %u/%u (open floor changed %u)\n", hud ? "at the HUD" : "no HUD, at the read",
+                    darkened, count, aoOpen, reddened, count, giOpen);
+        CHECK(darkened * 10u >= count * 9u);
+        CHECK(reddened * 10u >= count * 9u);
+        CHECK(aoOpen == 0u && giOpen == 0u);
+    }
+    // a stronger occlusion darkens more (the strength setting reaches the pass)
+    const std::vector<uint32_t> weak = characterFrame(true, false, false, true, 0.6f), strong = characterFrame(true, false, false, true, 1.5f);
+    if (weak.empty() || strong.empty()) return;
+    uint32_t darker = 0, count = 0;
+    for (uint32_t y = 70; y <= 120; ++y)
+        for (uint32_t x = 106; x <= 117; ++x) { ++count; darker += (strong[y * 256u + x] & 0xFFu) < (weak[y * 256u + x] & 0xFFu); }
+    std::printf("occlusion strength 1.5 vs 0.6: %u/%u pixels beside the character darker\n", darker, count);
+    CHECK(darker * 10u >= count * 9u);
+}
+
 void effectViewChecks()
 {
     const auto rgb = [](uint32_t c, int i) { return int((c >> (8 * i)) & 0xFFu); };
@@ -2551,6 +2674,7 @@ int main()
         occlusionChecks();
         bounceChecks();
         effectViewChecks();   // issue 105 (A1)
+        effectsAfterSceneChecks();   // issue 105 (A2)
         lineChecks();
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2

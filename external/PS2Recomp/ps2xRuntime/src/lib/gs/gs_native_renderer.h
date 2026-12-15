@@ -46,7 +46,7 @@ public:
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
-    bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any(); }
+    bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any() || m_fx.alone; }
     // Issue 103 step 1: a whole game frame follows (the frame queue): its record (camera) and its native batches.
     // The frame starts at its first draw (not at a clear sprite or a field change), and its shadow map is made from
     // ITS casters (in its own view space) instead of the last frame's.
@@ -144,7 +144,6 @@ private:
     std::vector<uint32_t> m_sceneBuffers;
     uint32_t m_sceneDoneFbp = ~0u;
     static bool sceneDonePasses();
-    static bool addsLight(const GSDrawState &s);
     float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
     uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen
     uint32_t m_shownFbp = ~0u;                // the buffer whose picture the window shows
@@ -162,6 +161,10 @@ private:
         Vulkan::QueryPoolHandle t[10];   // start, after load, shadow map start/end, draws start/end, shadows on the ground start/end, SMAA start/end
         float period = 1.0f;            // ns per tick
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
+        // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
+        // its own (no group around it: a picture read, a frame's end, a write-back)
+        Vulkan::QueryPoolHandle fx[4];
+        bool effectsOnly = false;
     };
     std::deque<GpuMarks> m_gpuMarks;
     // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the effect view's counters of each frame, copied to the host and
@@ -193,6 +196,30 @@ private:
     bool m_uiGroup = false, m_uiStart = false;
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;
+
+    // Issue 105 (A2, owner's option 1, 2026-12-15): occlusion and bounce light run over the whole 3D scene of a frame
+    // (the characters and props drawn), before its HUD (gs_scene_phase.h), on the picture's own depth. Armed at the
+    // frame's first character (its camera), run once at the earliest of: the HUD's first draw (at the start of its
+    // group), a draw reading the picture (the present copy), the next frame's start, a write-back of the picture.
+    struct EffectsFrame
+    {
+        bool armed = false;          // to run on this frame's scene picture
+        bool atGroupStart = false;   // run at the start of the next group (the HUD's), into the same picture
+        bool alone = false;          // run on their own at the next flush (nothing queued)
+        uint32_t reason = 0;         // native::Counters::EffectsAt*
+        uint32_t fbp = 0, fbw = 0, fpsm = 0;
+        bool ao = false, gi = false;
+        int view = 0;                // DW5XL-DEBUG issue 105: the effect debug view (native::Scene::EffectView)
+        float ofx = 0, ofy = 0;
+        float camera[6] = {};
+        int32_t frame[4] = {};       // the scene's rectangle (the character's scissor): the picture covers it
+    };
+    EffectsFrame m_fx;
+    // the passes over that picture (a ParallelGS::GSInterface::NativePass, an Impl::Surface); group: the group's
+    // GPU marks when run inside one (else they are timed on their own)
+    void runEffects(const void *nativePass, void *surface, GpuMarks *group);
+    void runEffectsAlone(ParallelGS::GSInterface &gs);
+    bool effectsSurface(const void *surface) const;   // an Impl::Surface: the armed frame's picture?
 
     // Phase 2 shadows: the characters of one frame (field) cast the shadows of the next (their view-space triangles);
     // at the frame's first character group the ground gets them (the whole frame), then the characters receive them.
