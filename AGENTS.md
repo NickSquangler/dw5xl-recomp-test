@@ -70,7 +70,7 @@ Ghidra, PCSX2, record/replay, pitfalls): "Reference" at the end of this file. Hi
    4x from its save state, a timed minute and a short untimed tail; the Opening at 1x). About 5.5 minutes after a
    compile, seconds for the same program again. Run an old game test only for the area you are changing
    (`run.py area <name>`; `run.py area` lists the groups) or when the user asks, and before a release.
-   No CI on this fork (owner 2026-12-15: workflows removed); the owner's `rebuild.cmd` is the Windows build check.
+   CI (owner 2026-12-15): Windows build and tests only (`.github/workflows/build.yml`, pushes to main and `ci/**`, no game data); push a work branch as `ci/<name>` (with the owner's yes) to have it built.
    **No full tier any more (owner 2026-11-03: too long, too many tests).** After fixing at least three specs,
    recommend a standard-tier run and ask the user directly before running it. Never start a tier without the user's
    explicit approval or request. There is no automatic broad-suite
