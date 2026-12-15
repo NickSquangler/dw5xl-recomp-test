@@ -11,6 +11,7 @@
 #include "gs/gs_record_format.h"
 #include "gs/gs_native_renderer.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include <string>
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 #include "gs/gs_texture_png.h"
@@ -21,6 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -509,8 +511,12 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
 // x 120..200; one native draw starts the frame's ground passes. The floor right next to the box darkens; open floor
 // and the box's flat top stay as they are.
 // (also bounce light: gi with a red box)
-std::vector<uint32_t> occlusionFrame(bool on, bool gi = false)
+// Issue 105 (A1): view: the effect debug view (PS2X_EFFECT_VIEW) for this frame only
+using EffectView = ps2x::native::Scene::EffectView;
+std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view = EffectView::Off)
 {
+    struct ViewOff { ~ViewOff() { ps2x::native::Scene::setEffectView(EffectView::Off); } } viewOff;
+    ps2x::native::Scene::setEffectView(view);
     ps2x::native::Scene::setShadows(false);
     ps2x::native::Scene::setAmbientOcclusion(on && !gi);
     ps2x::native::Scene::setGlobalIllumination(on && gi);
@@ -589,6 +595,72 @@ void bounceChecks()
     CHECK(openChanged == 0u && topChanged == 0u);
 }
 
+// Issue 105 (A1): the effect debug view on the floor-and-box scene above (floor at view depth 1000, the box's front
+// at 980, both facing the camera). depth: the frame's range 980..1000 near black to far white: the floor white, the
+// box black; normal: (0, 0, -1) everywhere flat, shown as 0.5 + 0.5 * n = (128, 128, 0); ao: the occlusion factor,
+// white on open floor and on the box top, darker at the box's foot; gi (red box): the gathered bounce times 16, black
+// on open floor, red beside the box. With the view off the picture is the passes' as before (the same frame before
+// and after a view, the checks of occlusionChecks and bounceChecks unchanged). Column 0 is left out: its left
+// neighbour is clamped to itself, so the passes find no normal there (red marker in the views; no effect today either).
+void effectViewChecks()
+{
+    const auto rgb = [](uint32_t c, int i) { return int((c >> (8 * i)) & 0xFFu); };
+    const auto near = [&](uint32_t c, int r, int g, int b) {
+        return std::abs(rgb(c, 0) - r) <= 1 && std::abs(rgb(c, 1) - g) <= 1 && std::abs(rgb(c, 2) - b) <= 1;
+    };
+    const auto region = [](const std::vector<uint32_t> &p, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, auto pred) {
+        uint32_t good = 0, all = 0;
+        for (uint32_t y = y0; y <= y1; ++y)
+            for (uint32_t x = x0; x <= x1; ++x) { ++all; good += pred(p[y * 256u + x]) ? 1u : 0u; }
+        return std::pair<uint32_t, uint32_t>(good, all);
+    };
+    const std::vector<uint32_t> aoBefore = occlusionFrame(true), giBefore = occlusionFrame(true, true);
+    if (aoBefore.empty() || giBefore.empty()) return;
+    for (uint32_t zpsm : {1u, 2u})   // Z24 and the game's 16-bit Z (the same Z values fit both)
+    {
+        g_zpsm = zpsm;
+        const std::vector<uint32_t> depth = occlusionFrame(true, false, EffectView::Depth);
+        const auto floorWhite = region(depth, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 255, 255, 255); });
+        const auto boxBlack = region(depth, 130, 190, 50, 140, [&](uint32_t c) { return near(c, 0, 0, 0); });
+        std::printf("effect view depth (Z%s): floor white %u/%u, box black %u/%u\n", zpsm == 2u ? "16" : "24",
+                    floorWhite.first, floorWhite.second, boxBlack.first, boxBlack.second);
+        CHECK(floorWhite.first == floorWhite.second);
+        CHECK(boxBlack.first == boxBlack.second);
+        const std::vector<uint32_t> normal = occlusionFrame(true, false, EffectView::Normal);
+        const auto flatFloor = region(normal, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 128, 128, 0); });
+        const auto flatBox = region(normal, 130, 190, 50, 140, [&](uint32_t c) { return near(c, 128, 128, 0); });
+        std::printf("effect view normal (Z%s): floor facing the camera %u/%u, box %u/%u\n", zpsm == 2u ? "16" : "24",
+                    flatFloor.first, flatFloor.second, flatBox.first, flatBox.second);
+        CHECK(flatFloor.first == flatFloor.second);
+        CHECK(flatBox.first == flatBox.second);
+    }
+    g_zpsm = 1u;
+    const std::vector<uint32_t> ao = occlusionFrame(true, false, EffectView::Occlusion);
+    const auto open = region(ao, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 255, 255, 255); });
+    const auto top = region(ao, 150, 170, 80, 110, [&](uint32_t c) { return near(c, 255, 255, 255); });
+    const auto foot = region(ao, 106, 117, 70, 120, [&](uint32_t c) {
+        return rgb(c, 0) == rgb(c, 1) && rgb(c, 1) == rgb(c, 2) && rgb(c, 0) < 242; });   // grey, > 5 % occluded
+    std::printf("effect view ao: open floor white %u/%u, box top white %u/%u, box foot grey and darker %u/%u\n",
+                open.first, open.second, top.first, top.second, foot.first, foot.second);
+    CHECK(open.first == open.second && top.first == top.second);
+    CHECK(foot.first * 10u >= foot.second * 9u);
+    const std::vector<uint32_t> gi = occlusionFrame(true, true, EffectView::Bounce);
+    const auto dark = region(gi, 1, 40, 40, 150, [&](uint32_t c) { return near(c, 0, 0, 0); });
+    const auto red = region(gi, 100, 117, 70, 120, [&](uint32_t c) { return rgb(c, 0) >= 8 && rgb(c, 0) > 2 * rgb(c, 1); });
+    std::printf("effect view gi: open floor black %u/%u, beside the red box red %u/%u\n", dark.first, dark.second, red.first, red.second);
+    CHECK(dark.first == dark.second);
+    CHECK(red.first * 10u >= red.second * 9u);
+    // the view off again: the same pictures as before any view
+    CHECK(occlusionFrame(true) == aoBefore);
+    CHECK(occlusionFrame(true, true) == giBefore);
+    CHECK(ps2x::native::Scene::parseEffectView("ao") == EffectView::Occlusion &&
+          ps2x::native::Scene::parseEffectView("gi") == EffectView::Bounce &&
+          ps2x::native::Scene::parseEffectView("depth") == EffectView::Depth &&
+          ps2x::native::Scene::parseEffectView("normal") == EffectView::Normal &&
+          ps2x::native::Scene::parseEffectView(nullptr) == EffectView::Off &&
+          ps2x::native::Scene::parseEffectView("x") == EffectView::Off);
+}
+
 void occlusionChecks()
 {
     const std::vector<uint32_t> off = occlusionFrame(false), on = occlusionFrame(true);
@@ -661,6 +733,11 @@ struct LogBackend final : GSRasterBackend
     void TextureFlush() override { log.push_back("texflush"); }
     void Sync(GSSyncReason) override { log.push_back("sync"); }
     PresentationFrame Present(const GSPresentationRequest &) override { log.push_back("present"); return {}; }
+    bool SubmitFieldScanout(const GSPresentationRequest &r) override
+    {
+        log.push_back("scanout" + std::to_string(r.vsyncTick) + (r.fieldTarget >= 0 ? "f" + std::to_string(r.fieldTarget) : ""));
+        return true;
+    }
     bool ClearFramebuffer(const GSContext &, uint32_t) override { log.push_back("clear"); return true; }
     uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { log.push_back("consume"); return 0; }
     uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { const_cast<LogBackend *>(this)->log.push_back("read"); return 0; }
@@ -680,7 +757,7 @@ void frameQueueChecks()
 {
     auto inner = std::make_unique<LogBackend>();
     LogBackend *log = inner.get();
-    auto queue = makeFrameQueueBackend(std::move(inner));
+    auto queue = makeFrameQueueBackend(std::move(inner), false);   // held frames drawn inline: the log in call order
     const auto batch = [](uint32_t fbp) {
         GSPrimitiveBatch b{};
         b.state.context.frame.fbp = fbp;
@@ -722,18 +799,14 @@ void frameQueueChecks()
     PresentationFrame out;
     queue->PresentInto(show, out);
     CHECK(joined(log->log) == "present");
-    // ... from the buffer the held frame draws into: the frame first (a split)
+    // ... from the buffer the held frame draws into: also at once (issue 103 A1 option 1: the window shows the last
+    // finished picture; the frame stays held until its record), then a read: the held work first
     show.dispfb1 = (uint64_t(8) << 9) | 0x80u;
     queue->PresentInto(show, out);
-    CHECK(joined(log->log) == "present,submit128,present");
-    log->log.clear();
-    // ... only up to the last call that writes it: later work (the next frame's) stays held
-    queue->Submit(batch(0x80));
+    CHECK(joined(log->log) == "present,present");
     queue->Submit(batch(0x40));
-    queue->PresentInto(show, out);
-    CHECK(joined(log->log) == "submit128,present");
     (void)queue->ReadVram(0, 0, 8, 0, 0);
-    CHECK(joined(log->log) == "submit128,present,submit64,read");
+    CHECK(joined(log->log) == "present,present,submit128,submit64,read");
     log->log.clear();
     // a read: the held work first
     queue->Submit(batch(0x40));
@@ -748,6 +821,70 @@ void frameQueueChecks()
     queue->Submit(batch(0x40));
     CHECK(joined(log->log) == "submit64,present,submit64");
     std::printf("frame queue checks done\n");
+}
+
+// Issue 103 Addendum A1 option 1 (RT64-style): pictures pass straight through while a frame is collected (the
+// window keeps the last finished picture); the frame's draws reach the renderer only after its record, on the
+// queue's render thread; a picture waits only for a handed-over frame's writes to the shown buffer; a read releases
+// everything in order. The stream as DW5 sends it: draws into a work buffer, the record, the copy into the shown
+// buffer, the next frame's draws; a field's picture between any of them.
+void frameQueueDisplayChecks(bool renderThread)
+{
+    std::printf("frame queue display checks, %s\n", renderThread ? "render thread" : "inline");
+    auto inner = std::make_unique<LogBackend>();
+    LogBackend *log = inner.get();
+    auto queue = makeFrameQueueBackend(std::move(inner), renderThread);
+    const auto batch = [](uint32_t fbp) {
+        GSPrimitiveBatch b{};
+        b.state.context.frame.fbp = fbp;
+        b.state.context.frame.fbw = 8;
+        b.state.context.scissor = {0, 511, 0, 223};
+        b.vertexCount = 3;
+        return b;
+    };
+    GSPresentationRequest show{};
+    show.pmode = 1;                                        // circuit 1: FBP 0, FBW 8, CT32, 512 x 224
+    show.dispfb1 = (uint64_t(8) << 9);
+    show.display1 = (uint64_t(2559) << 32) | (uint64_t(447) << 44) | (uint64_t(4) << 23);
+    PresentationFrame out;
+    GSGameFrame record;
+    record.id = 1;
+    queue->EndGameFrame(record);                           // the first record: collecting from here
+    queue->Submit(batch(0x80));                            // frame 2's draws (work buffer)
+    show.vsyncTick = 1;
+    queue->SubmitFieldScanout(show);                       // a field ends: its picture at once
+    CHECK(joined(log->log) == "record1,scanout1");
+    queue->Submit(batch(0));                               // the copy of frame 1 into the shown buffer
+    show.vsyncTick = 2;
+    show.fieldTarget = 1;                                  // the front end's stamp: the newest (held) copy's field
+    show.fieldTargetAtRecord = 0;                          // ... and as of the last record
+    queue->SubmitFieldScanout(show);                       // still at once: the held copy is not drawn early
+    show.fieldTargetAtRecord = -1;
+    show.fieldTarget = -1;
+    queue->Submit(batch(0x80));
+    show.vsyncTick = 3;
+    queue->PresentInto(show, out);
+    // every picture forwarded at once and in order, none of the held draws; the field of what the renderer has
+    CHECK(joined(log->log) == "record1,scanout1,scanout2f0,present");
+    std::printf("frame queue (display): before the record: %s\n", joined(log->log).c_str());
+    record.id = 2;
+    queue->EndGameFrame(record);                           // frame 2 handed over whole
+    show.vsyncTick = 4;
+    queue->SubmitFieldScanout(show);                       // must not show the shown buffer before the copy is drawn
+    queue->Submit(batch(0x40));                            // frame 3, held
+    (void)queue->ReadVram(0, 0, 8, 0, 0);                  // a read: everything first, in order
+    std::vector<std::string> rest;
+    size_t scanout = SIZE_MAX, copy = SIZE_MAX;
+    for (size_t i = 0; i < log->log.size(); ++i)
+    {
+        if (log->log[i] == "scanout4") { scanout = i; continue; }
+        if (log->log[i] == "submit0") copy = i;
+        rest.push_back(log->log[i]);
+    }
+    std::printf("frame queue (display): after the record and a read: %s\n", joined(log->log).c_str());
+    CHECK(joined(rest) == "record1,scanout1,scanout2f0,present,record2,begin2/0,submit128,submit0,submit128,end,submit64,read");
+    CHECK(scanout != SIZE_MAX && copy != SIZE_MAX && scanout > copy);
+    std::printf("frame queue display checks done\n");
 }
 
 // Issue 103 step 1: world-to-view from the game's screen matrix and a batch's projection
@@ -1076,6 +1213,120 @@ void smaaChecks()
 }
 } // namespace
 
+// Issue 103 A2: every picture written back to VRAM is counted by who asked for it (one synthetic case each). A
+// picture is drawn natively into buffer A, then one reader comes; only its reason may count, and the reasons together
+// must be pictureStores. Calls that read no VRAM (the window collecting field scanouts, transfer status, the bytes
+// of a read already made) must write nothing back (before the fix the window's collect wrote every picture back).
+void writeBackReasonChecks()
+{
+    using C = ps2x::native::Counters;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fbA = 0, fbB = 50, fbC = 100, zA = 150, zA2 = 200;   // pages
+    const auto sprite = [&](uint32_t fb, uint32_t zbp, uint8_t grey) {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zbp);
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({0, 0, 0, grey, grey, grey, 128});
+        p.vertices[1] = gsVertex({128, 96, 0, grey, grey, grey, 128});
+        return p;
+    };
+    const auto drawA = [&](uint32_t zbp = zA) { b.Submit(sprite(fbA, zbp, 200)); };
+    const auto clean = [&] { std::vector<uint8_t> mem; b.SnapshotVram(mem); };   // every picture written back
+    GSTransferCommand t{};
+    t.bitbltbuf.sbp = fbA * 32u; t.bitbltbuf.sbw = 4; t.bitbltbuf.spsm = 0;
+    t.bitbltbuf.dbp = fbA * 32u; t.bitbltbuf.dbw = 4; t.bitbltbuf.dpsm = 0;
+    t.trxpos.dsax = 4; t.trxpos.dsay = 4;
+    t.trxreg.rrw = 8; t.trxreg.rrh = 8;
+    std::vector<uint8_t> pixels(8u * 8u * 4u, 0x55);
+    struct Case { uint32_t reason; std::function<void()> read; bool none = false; };
+    const std::vector<Case> cases = {
+        // a texture at A's pages, but not A's picture (another buffer width): A reaches VRAM first
+        {C::WbTexture, [&] {
+             GSPrimitiveBatch p = sprite(fbB, zA2, 128);
+             p.state.prim.tme = true;
+             p.state.prim.fst = true;
+             p.state.context.tex0.tbp0 = fbA * 32u; p.state.context.tex0.tbw = 2; p.state.context.tex0.psm = 0;
+             p.state.context.tex0.tw = 7; p.state.context.tex0.th = 7; p.state.context.tex0.tfx = 1;
+             p.vertices[0].u = 0; p.vertices[0].v = 0; p.vertices[1].u = 128 * 16; p.vertices[1].v = 96 * 16;
+             b.Submit(p);
+             b.Flush();
+         }},
+        {C::WbGsDraw, [&] { oldSubmit(b, sprite(fbC, zA2, 50)); }},
+        {C::WbTransferRead, [&] {
+             GSTransferCommand r = t; r.direction = 1;
+             b.BeginTransfer(r);
+         }},
+        // the bytes of a read already made: nothing more (A was drawn again after the read began)
+        {C::WbOther, [&] {
+             std::vector<uint8_t> out(pixels.size());
+             b.ConsumeLocalToHostBytes(out.data(), uint32_t(out.size()));
+         }, true},
+        {C::WbLocalCopy, [&] { GSTransferCommand r = t; r.direction = 2; r.bitbltbuf.dbp = fbC * 32u; b.BeginTransfer(r); }},
+        {C::WbUpload, [&] {
+             GSTransferCommand r = t; r.direction = 0;
+             b.BeginTransfer(r);
+             b.UploadImage(pixels.data(), uint32_t(pixels.size()));
+         }},
+        // A shown as a 16-bit buffer: no picture of it to show, the scanout reads VRAM
+        {C::WbDisplay, [&] {
+             GSPresentationRequest show{};
+             show.pmode = 1;
+             show.dispfb1 = (uint64_t(4) << 9) | (uint64_t(0x02) << 15);   // FBP 0, FBW 4, CT16
+             show.display1 = (uint64_t(2559) << 32) | (uint64_t(191) << 44) | (uint64_t(9) << 23);   // 256 x 192
+             show.vsyncTick = 1;
+             PresentationFrame out;
+             b.PresentInto(show, out);
+         }},
+        {C::WbCpuRead, [&] { (void)b.ReadVram(0, fbA * 32u, 4, 1, 1); }},
+        {C::WbOther, [&] { PresentationFrame out; b.CollectFieldScanouts(out, UINT64_MAX, UINT64_MAX); }, true},
+        {C::WbOther, [&] { (void)b.GetTransferSnapshot(); }, true},
+        // A drawn again with another Z buffer: its picture is made anew (the old one reaches VRAM first)
+        {C::WbResize, [&] { drawA(zA2); b.Flush(); }},
+        // a draw into buffer D at A's base with another width: A's picture reaches VRAM before D's loads from it
+        {C::WbTarget, [&] {
+             GSPrimitiveBatch p = sprite(fbA, zA2, 90);
+             p.state.context.frame.fbw = 2;
+             p.vertices[1] = gsVertex({32, 32, 0, 90, 90, 90, 128});
+             b.Submit(p);
+             b.Flush();
+         }},
+        {C::WbOther, [&] { b.SetResolutionScale(b.GetResolutionScale()); }},   // settings
+    };
+    auto &n = ps2x::native::counters();
+    for (const Case &k : cases)
+    {
+        clean();
+        drawA();
+        b.Flush();   // drawn; the picture stays on the GPU (a flush reads no VRAM)
+        uint64_t before[C::WbCount];
+        for (uint32_t r = 0; r < C::WbCount; ++r) before[r] = n.writeBacks[r].load();
+        const uint64_t storesBefore = n.pictureStores.load();
+        k.read();
+        uint64_t sum = 0, own = 0, others = 0;
+        for (uint32_t r = 0; r < C::WbCount; ++r)
+        {
+            const uint64_t d = n.writeBacks[r].load() - before[r];
+            sum += d;
+            (r == k.reason ? own : others) += d;
+        }
+        std::printf("write-back reason %s%s: %llu pictures written back (others %llu, pictureStores %llu)\n",
+                    ps2x::native::kWriteBackNames[k.reason], k.none ? " (a call that reads no VRAM)" : "",
+                    (unsigned long long)own, (unsigned long long)others,
+                    (unsigned long long)(n.pictureStores.load() - storesBefore));
+        CHECK(k.none ? own == 0u : own >= 1u);
+        CHECK(others == 0u);
+        CHECK(sum == n.pictureStores.load() - storesBefore);
+    }
+}
+
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
 // shine map. The light is placed so that at one pixel the half vector is the normal (N.H = 1): there the highlight
 // must add specularMax * map * N.L * light colour / 128 (within 1); a map of 0, SPECULAR off, or a light behind the
@@ -1254,6 +1505,91 @@ void specularChecks()
     fs::remove_all(root, ec);
 }
 
+// Issue 103 (A4): pipelines built during play are counted where they are built. The first draw of a new state builds
+// the renderer's pipelines on the drawing thread (counted for the renderer, timed); the same draw again builds none.
+// With a pipeline cache file (PS2X_PIPELINE_CACHE_DIR), a second device's same draw is counted again, and every build
+// is sorted into cache hit, miss or unknown.
+static void setEnv(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1); else unsetenv(name);
+#endif
+}
+void pipelineChecks()
+{
+    using namespace ps2x::vkpipe;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    const auto cacheDir = std::filesystem::temp_directory_path() / "dw5xl_native_draw_pipelines";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    setEnv("PS2X_PIPELINE_CACHE_DIR", cacheDir.string().c_str());
+    Counts firstRun[2], secondDraw[2];
+    for (int run = 0; run < 2; ++run)   // run 1: a new device, the cache file run 0 saved
+    {
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr); return; }
+        const auto draw = [&] {
+            GSPrimitiveBatch p{};
+            p.state = drawState(0, 100);
+            p.state.context.test = 0;
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.iip = true;
+            p.vertexCount = 3;
+            p.vertices[0] = gsVertex({20, 20, 0, 200, 40, 40, 128});
+            p.vertices[1] = gsVertex({180, 30, 0, 40, 200, 40, 128});
+            p.vertices[2] = gsVertex({60, 150, 0, 40, 40, 200, 128});
+            b.Submit(p);
+            b.Flush();
+            std::vector<uint8_t> mem;
+            b.SnapshotVram(mem);   // the draw has run
+        };
+        const Report r0 = totals();
+        draw();
+        const Report r1 = totals();
+        draw();
+        const Report r2 = totals();
+        const auto delta = [](const Counts &a, const Counts &b) {
+            Counts d;
+            d.built = b.built - a.built; d.hits = b.hits - a.hits; d.misses = b.misses - a.misses;
+            d.unknown = b.unknown - a.unknown; d.ns = b.ns - a.ns; d.maxNs = b.maxNs;
+            return d;
+        };
+        firstRun[run] = delta(r0.by[Renderer], r1.by[Renderer]);
+        secondDraw[run] = delta(r1.by[Renderer], r2.by[Renderer]);
+        std::printf("pipelines (run %d, cache file %s): first draw built %llu (hit/miss/unknown %llu/%llu/%llu, %.2f ms), "
+                    "same draw again %llu; other threads %llu\n", run, run ? "saved by run 0" : "new",
+                    (unsigned long long)firstRun[run].built, (unsigned long long)firstRun[run].hits,
+                    (unsigned long long)firstRun[run].misses, (unsigned long long)firstRun[run].unknown,
+                    firstRun[run].ns / 1e6, (unsigned long long)secondDraw[run].built,
+                    (unsigned long long)(r2.by[Other].built - r0.by[Other].built));
+        CHECK(firstRun[run].built > 0u);                       // the new state's pipelines, counted for the renderer
+        CHECK(firstRun[run].ns > 0u && r1.by[Renderer].maxNs > 0u);
+        CHECK(firstRun[run].hits + firstRun[run].misses + firstRun[run].unknown == firstRun[run].built);
+        CHECK(secondDraw[run].built == 0u);                    // nothing new: no pipeline built
+        CHECK(r2.by[Other].built == r0.by[Other].built);       // this thread is the renderer's
+    }
+    CHECK(firstRun[1].built == firstRun[0].built);   // a new device builds the same pipelines again (from the cache)
+    CHECK(std::filesystem::exists(cacheDir / "vulkan-pipelines-renderer.bin"));
+    setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr);
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
+// The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
+// Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
+bool vulkanAvailable()
+{
+    try { GSVulkanBackend probe; return true; }
+    catch (const std::exception &e) { std::printf("SKIP Vulkan part: %s\n", e.what()); return false; }
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -1267,11 +1603,13 @@ int main()
     frontendChecks();
     motionChecks();
     frameQueueChecks();
+    frameQueueDisplayChecks(true);
+    frameQueueDisplayChecks(false);
     worldFromRecordChecks();
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);
-    if (vulkanChecks(false, false))
+    if (vulkanAvailable() && vulkanChecks(false, false))
     {
         vulkanChecks(true, false);
         vulkanChecks(true, true);
@@ -1304,10 +1642,13 @@ int main()
         shadowChecks(true);   // phase 3: buildings cast shadows too
         occlusionChecks();
         bounceChecks();
+        effectViewChecks();   // issue 105 (A1)
         lineChecks();
         blobShadowChecks();
-        smaaChecks();
-        specularChecks();  // last: it points the textures folder at a temporary one
+        smaaChecks();   // issue 101 M3
+        writeBackReasonChecks();   // issue 103 A2
+        pipelineChecks();   // issue 103 (A4)
+        specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();
         ps2x::gs::NativeRenderer::setTextureCache(false);

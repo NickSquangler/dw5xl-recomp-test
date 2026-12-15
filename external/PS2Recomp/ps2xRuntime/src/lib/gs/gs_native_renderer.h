@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_backend.h"
 #include "image.hpp"   // Vulkan::ImageHandle (Granite)
 #include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
+#include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
 
 #include <cstdint>
@@ -42,7 +43,7 @@ public:
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
-    bool pending() const { return !m_draws.empty() || m_writeBackPages.any(); }
+    bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any(); }
     // Issue 103 step 1: a whole game frame follows (the frame queue): its record (camera) and its native batches.
     // The frame starts at its first draw (not at a clear sprite or a field change), and its shadow map is made from
     // ITS casters (in its own view space) instead of the last frame's.
@@ -55,9 +56,10 @@ public:
     // between groups; VRAM gets it (resampled to paraLLEl-GS's samples) only when something else reads VRAM.
     // Writes every picture newer than VRAM back (call before paraLLEl-GS draws, reads VRAM or shows it).
     // keepShown: not the picture the window shows (it reaches VRAM only when something reads it there).
-    void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false);
+    // reason: who asks (native::Counters::WriteBack, counted per picture stored; issue 103 A2)
+    void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false, uint32_t reason = native::Counters::WbOther);
     // Only the pictures over these VRAM pages (what a reader needs); flushes the queue first.
-    void writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages);
+    void writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, uint32_t reason);
     // The window reads this display buffer from VRAM (no picture of it): its picture, if newer, goes there first.
     void writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
                           uint32_t height);
@@ -87,6 +89,8 @@ public:
         uint64_t runs = 0, drawCalls = 0;   // runs of draws with one pipeline state; Vulkan draw calls
     };
     const Stats &stats() const { return m_stats; }
+    // DW5XL-DEBUG issue 105 (tests): the last effect view counters printed (native_apply_common.h kDepthMin ...)
+    const std::array<uint32_t, 64> &lastViewStats() const { return m_lastViewStats; }
 
     // Exposed for tests: where sample s sits in the pixel (in pixels, 0 <= x, y < 1), as paraLLEl-GS's ubershader
     // lays out its super samples.
@@ -123,6 +127,12 @@ private:
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
     std::bitset<512> m_writeBackPages;   // a draw reads VRAM under such pictures: those written back at the next flush
+    // issue 103 A2: a draw into another buffer over these pictures' pages (its own picture would load them from
+    // VRAM): written back at the next flush, all but the drawing buffer's own picture
+    std::bitset<512> m_targetWriteBackPages;
+    Target m_targetKeep{};
+    void writeBackAsked(ParallelGS::GSInterface &gs);
+    void writeBackOverlapping(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, const Target *keep, uint32_t reason);
     bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
     // Issue 101 M3: the hook after the 3D scene, before the HUD (SMAA; shareable with other passes over the finished
     // scene). m_sceneBuffers: buffers drawn into in 3D since their scene passes last ran; m_sceneDoneFbp: the buffer
@@ -150,9 +160,24 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
     };
     std::deque<GpuMarks> m_gpuMarks;
+    // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the effect view's counters of each frame, copied to the host and
+    // printed ([effect:view]) when the GPU has them
+    struct ViewReadback
+    {
+        Vulkan::BufferHandle buffer;
+        Vulkan::QueryPoolHandle done;
+        int view = 0;
+        uint32_t width = 0, height = 0;
+        float kx = 1.0f, ky = 1.0f;
+        uint64_t frame = 0;
+    };
+    std::deque<ViewReadback> m_viewReadbacks;
+    uint64_t m_viewFrames = 0;
+    std::array<uint32_t, 64> m_lastViewStats{};
+    void collectViewStats(bool wait);
     static bool gpuTimes();
     void collectGpuTimes();
-    void storeTimed(const void *nativePass, void *surface);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
+    void storeTimed(const void *nativePass, void *surface, uint32_t reason);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
     void noteCopy(uint32_t fbp, uint32_t source, const double span[4]);
     static bool showCopySource();
     static bool keepBlobShadows();   // issue 103: PS2X_KEEP_BLOB_SHADOWS=1
@@ -169,6 +194,7 @@ private:
         bool groundPending = false;  // the ground passes still to do (the first group of the frame)
         bool ao = false;             // ambient occlusion on the ground
         bool gi = false;             // bounce light (screen-space global illumination) on the ground
+        int view = 0;                // DW5XL-DEBUG issue 105: the effect debug view (native::Scene::EffectView)
         float rows[12] = {};         // view -> shadow map x, y (-1..1), depth (0..1)
         float range = 1.0f;          // the casters' depth range (view-space units), for the biases
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)

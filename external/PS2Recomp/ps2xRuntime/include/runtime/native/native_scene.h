@@ -84,6 +84,9 @@ namespace ps2x::native
     inline const char *const kRefusalNames[] = {"empty", "mesh-shape", "vertex-count", "prim-mix", "frame-format",
                                                 "aa1-pabe-dither-clamp", "date", "z-format", "blend", "texture-format",
                                                 "clut-csm2", "texture-size", "mesh-data"};
+    // Issue 103 A2: names of Counters::WriteBack (who asked for a high-resolution picture to be written back to VRAM)
+    inline const char *const kWriteBackNames[] = {"texture", "gs-draw", "transfer-read", "local-copy", "upload",
+                                                  "display", "cpu-read", "resize", "target", "other"};
     // DW5XL-DEBUG issue 101: where native drawing stops, counted for the [native:path] line of PS2X_STATS
     struct Counters
     {
@@ -123,6 +126,10 @@ namespace ps2x::native
         // times collecting stopped for lack of records, and the calls held
         std::atomic<uint64_t> framesCollected{0}, splitByRead{0}, splitByDisplay{0}, splitOther{0}, collectStops{0};
         std::atomic<uint64_t> collectedCalls{0};
+        // Issue 103 A1 (RT64-style queue): pictures shown while held calls wrote their pages (the window kept the
+        // last finished picture), pictures that waited for a handed-over frame's writes to the shown buffer, and
+        // records that waited for the render thread to finish the previous frame
+        std::atomic<uint64_t> picturesAhead{0}, pictureWaits{0}, recordWaits{0};
         // shadow maps made from the drawn frame's own casters (collected frames; the others use the last frame's,
         // moved by shadowMotion); collected frames whose record gave a rigid world-to-view with the batches'
         // projection, or not; and whether a piece of ground was drawn in world coordinates (diagnostic)
@@ -155,6 +162,19 @@ namespace ps2x::native
         std::atomic<uint64_t> transfers[3] = {};        // host to local (uploads), local to host (read-backs), local to local
         std::atomic<uint64_t> transferFormats[6] = {};  // CT32, CT24, CT16/16S, 8-bit, 4-bit, other (destination, or source of read-backs)
         std::atomic<uint64_t> clutLoads{0}, cpuVramReads{0};   // palette loads; whole-VRAM reads (snapshots, ReadVram)
+        // Issue 103 A2: pictures written back to VRAM, by who asked (each picture stored counts once; together they
+        // are pictureStores): a draw's texture under a newer picture that is not read from the picture itself, a draw
+        // left to paraLLEl-GS, a local->host transfer, a local->local copy, an upload into a picture, the scanout of
+        // a display buffer without a picture, a CPU read of VRAM (snapshot, ReadVram, CPU display conversion), a
+        // picture re-made at another size/scale/Z buffer, a draw into another
+        // buffer over a picture's pages, anything else (status reads, settings, save states)
+        enum WriteBack : uint32_t
+        {
+            WbTexture, WbGsDraw, WbTransferRead, WbLocalCopy, WbUpload, WbDisplay, WbCpuRead, WbResize,
+            WbTarget, WbOther, WbCount
+        };
+        std::atomic<uint64_t> writeBacks[WbCount] = {};
+        std::atomic<uint64_t> replayRecord{0};   // DW5XL-DEBUG: the record dw5xl_gsrender is replaying (0 in the game)
         std::atomic<uint64_t> shownPicture{0}, shownScanout{0}, shownCpu{0};   // pictures the window got: native, paraLLEl scanout, CPU conversion
         std::atomic<uint64_t> twoCircuits{0}, displayOffsets{0};               // presentations with both circuits / DBX,DBY
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch
@@ -187,6 +207,14 @@ namespace ps2x::native
         // Phase 2: one bounce of light between what is on screen (screen-space global illumination; default on)
         static bool globalIllumination();
         static void setGlobalIllumination(bool on);
+        // DW5XL-DEBUG issue 105 (A1): the effect passes' debug view, PS2X_EFFECT_VIEW=ao|gi|depth|normal (dw5xl_gsrender
+        // --effect-view): at the frame's first character group the picture gets that pass's own result instead of the
+        // passes being applied (0 off, as without the switch: the passes as set). See EffectView.
+        enum class EffectView : int { Off = 0, Occlusion = 1, Bounce = 2, Depth = 3, Normal = 4 };
+        static EffectView effectView();
+        static void setEffectView(EffectView view);
+        static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal; anything else: Off
+        static const char *effectViewName(EffectView view);
         // Issue 101 M2: texture filtering of the native renderer: 0 as the PS2 (the game's filter, level 0 of HD
         // textures), else the game's and the HD textures' mip levels, trilinear, up to this many anisotropic taps
         // (2, 4, 8, 16; default 8)
