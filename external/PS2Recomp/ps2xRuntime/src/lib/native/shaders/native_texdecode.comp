@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// Issue 103 step 3: the texture cache decodes one level of a PS2 texture from VRAM into an RGBA8 image, once; the
+// draws then fetch (or filter) it instead of decoding VRAM per tap (native_texel.h holds the decode both share).
+#include "data_structures.h"
+#include "swizzle_utils.h"
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer VRAM { uint data[]; } vram;
+layout(rgba8, set = 0, binding = 1) writeonly uniform image2D uOut;
+
+layout(push_constant) uniform Registers
+{
+	uint tbp, tbw, psm, cbp, cpsm;
+	uint texa;          // TA0 (8), TA1 (8), AEM (1)
+	uint width, height; // texels decoded (from 0, 0)
+	uint vram_words;    // words per VRAM copy
+} registers;
+
+#include "native_texel.h"
+
+void main()
+{
+	uvec2 p = gl_GlobalInvocationID.xy;
+	if (p.x >= registers.width || p.y >= registers.height)
+		return;
+	uint ta0 = registers.texa & 255u, ta1 = (registers.texa >> 8u) & 255u;
+	bool aem = ((registers.texa >> 16u) & 1u) != 0u;
+	uint c = tx_decode(p.x, p.y, registers.tbp, registers.tbw, registers.psm, registers.cbp, registers.cpsm, ta0, ta1,
+	                   aem, registers.vram_words * 4u - 1u);
+	// exact: an RGBA8 UNORM store of n / 255 keeps n (the draw reads it back with * 255 and rounding)
+	imageStore(uOut, ivec2(p), vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, c >> 24u) / 255.0);
+}

@@ -392,6 +392,14 @@ int main(int argc, char **argv)
                             std::printf("  gpu: load %.3f ms, shadow map %.3f ms, effects %.3f ms, draws %.3f ms, write-back %.3f ms (%llu groups)\n",
                                         n.gpuNs[0].load() / 1e6, n.gpuNs[1].load() / 1e6, n.gpuNs[2].load() / 1e6,
                                         n.gpuNs[3].load() / 1e6, n.gpuNs[4].load() / 1e6, (unsigned long long)n.gpuGroups.load());
+                        if (const uint64_t looked = n.texHits.load() + n.texMisses.load() + n.texStale.load())
+                            // issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE=1)
+                            std::printf("  texture cache: hits %llu (%.1f %%), new %llu, changed %llu, decodes %llu, "
+                                        "evicted %llu; kept %llu images, %.1f MB\n",
+                                        (unsigned long long)n.texHits.load(), 100.0 * double(n.texHits.load()) / double(looked),
+                                        (unsigned long long)n.texMisses.load(), (unsigned long long)n.texStale.load(),
+                                        (unsigned long long)n.texDecodes.load(), (unsigned long long)n.texEvicted.load(),
+                                        (unsigned long long)n.texEntries.load(), double(n.texBytes.load()) / 1048576.0);
                         if (n.shadowMaps.load())
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),

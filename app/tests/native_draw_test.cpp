@@ -15,6 +15,7 @@
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 #include "gs/gs_texture_png.h"
 #include "gs/gs_texture_replace.h"
+#include "gs/gs_native_renderer.h"   // issue 103 step 3: the texture cache switch
 
 #include <array>
 #include <chrono>
@@ -227,7 +228,10 @@ void oldSubmit(GSVulkanBackend &b, const GSPrimitiveBatch &p)
 // wrongColors: the vertex colours are not the formula's: per-pixel lighting must replace them (the paths differ)
 // world (phase 3): a terrain batch, lit the world programs' way (the vertex's own colour times the light)
 // prop: a trees/fences batch, which its program does not light: per-pixel lighting must keep its colours
-bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false, bool world = false, bool prop = false)
+// change (issue 103 step 3, the texture cache): the texture is drawn natively once first (the cache keeps it), then
+// changed: 1 uploaded again, 2 drawn into by paraLLEl-GS, 3 drawn into natively; the strip must show the new texels
+bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool wrongColors = false, bool world = false, bool prop = false,
+                  int change = 0)
 {
     ps2x::native::Scene::setPerPixelLighting(lit);
     ps2x::native::Scene::setShadows(false);
@@ -250,6 +254,67 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             for (uint32_t x = 0; x < 64; ++x)
                 texels[y * 64 + x] = (((x / 8 + y / 8) & 1) ? 0x802080F0u : 0x40F0A010u) ^ (x * 3u) ^ (y << 9);   // PS2 alpha: 0x80 = 1
         b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+    }
+    const auto textured = [&](GSPrimitiveBatch &p) {
+        p.state.prim.tme = true;
+        p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+        p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+        p.state.context.tex1 = texture == 2 ? (1ull << 5) | (1ull << 6) : 0;
+        p.state.textureWidth = 64; p.state.textureHeight = 64;
+    };
+    if (texture && change)
+    {
+        // the strip with this texture, natively into another buffer: the texture cache now holds it
+        const auto v0 = strip();
+        GSNativeDraw prime;
+        prime.mesh = meshFor(v0);
+        for (uint16_t e : {uint16_t(2), uint16_t(4), uint16_t(5), uint16_t(6)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(60, 170);
+            textured(p);
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i)
+            {
+                p.vertices[size_t(i)] = gsVertex(v0[e - 2 + i]);
+                p.vertices[size_t(i)].s = v0[e - 2 + i].px / 160.0f;
+                p.vertices[size_t(i)].t = v0[e - 2 + i].py / 96.0f;
+            }
+            prime.triangles.push_back(p);
+            prime.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(prime));
+        b.Flush();
+        if (change == 1)   // new texels uploaded over it
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            b.BeginTransfer(c);
+            std::vector<uint32_t> texels(64 * 64);
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                    texels[y * 64 + x] = ((x / 4) & 1) ? 0x8010F010u : 0x80F01010u;
+            b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+        }
+        else   // drawn into: a sprite over the left half of the texture
+        {
+            GSPrimitiveBatch q{};
+            q.state = drawState(tbp / 32u, 230);
+            q.state.context.frame.fbw = 1;
+            q.state.context.scissor = {0, 63, 0, 63};
+            q.state.context.test = 0;
+            q.state.context.zbuf.zmask = true;
+            q.state.prim.type = GS_PRIM_SPRITE;
+            q.state.prim.iip = false;
+            q.vertexCount = 2;
+            q.vertices[0] = gsVertex({0.f, 0.f, 1000u, 20, 200, 60, 128});
+            q.vertices[1] = gsVertex({32.f, 64.f, 1000u, 20, 200, 60, 128});
+            if (change == 2)
+                oldSubmit(b, q);
+            else
+                b.Submit(q);
+        }
     }
     // background: a slanted quad over both buffers
     for (uint32_t k = 0; k < 2; ++k)
@@ -310,14 +375,7 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
         p.state = drawState(fbA, zA);
         p.state.prim.abe = blend;
         p.state.prim.fge = fog;
-        if (texture)
-        {
-            p.state.prim.tme = true;
-            p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
-            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
-            p.state.context.tex1 = texture == 2 ? (1ull << 5) | (1ull << 6) : 0;
-            p.state.textureWidth = 64; p.state.textureHeight = 64;
-        }
+        if (texture) textured(p);
         p.vertexCount = 3;
         for (int i = 0; i < 3; ++i)
         {
@@ -331,9 +389,10 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
         draw.triangles.push_back(p);
         draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
     }
+    const uint64_t drawsBefore = b.NativeDrawCount();   // (a change draws natively first)
     CHECK(b.SubmitNative(draw));
     b.Flush();
-    CHECK(b.NativeDrawCount() == 1u);
+    CHECK(b.NativeDrawCount() == drawsBefore + 1u);
     std::vector<uint8_t> mem;
     b.SnapshotVram(mem);
     const auto word = [&](uint32_t page, uint32_t psm, uint32_t x, uint32_t y) {
@@ -361,8 +420,10 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
             colorOff += d > 2u;
             zOff += (za > zb ? za - zb : zb - za) > 2u;
         }
-    std::printf("vulkan (blend %d, fog %d, texture %d, lit %d%s%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
-                int(fog), texture, int(lit), wrongColors ? (prop ? ", game colours kept (prop)" : ", game colours replaced") : "", world ? ", world" : "", g_zpsm == 2u ? ", Z16" : "", pixels, colorOff, maxDiff, zOff);
+    std::printf("vulkan (blend %d, fog %d, texture %d%s, lit %d%s%s%s): %u pixels, colour off by more than 2: %u (max %u), Z off: %u\n", int(blend),
+                int(fog), texture,
+                change == 1 ? ", then uploaded again" : change == 2 ? ", then drawn into by paraLLEl-GS" : change == 3 ? ", then drawn into natively" : "",
+                int(lit), wrongColors ? (prop ? ", game colours kept (prop)" : ", game colours replaced") : "", world ? ", world" : "", g_zpsm == 2u ? ", Z16" : "", pixels, colorOff, maxDiff, zOff);
     // Edges may round differently (positions in float instead of 12.4); at most 1 % of pixels.
     if (wrongColors && !prop)
         CHECK(colorOff * 10u > pixels);   // the strip covers about a quarter of the picture
@@ -1035,12 +1096,29 @@ int main()
         vulkanChecks(false, false);
         vulkanChecks(true, true, 2);
         g_zpsm = 1u; g_zdiv = 1u;
+        // Issue 103 step 3: the same with the texture cache: textures decoded once must give the same pixels, and a
+        // texture changed after it was cached (an upload, a draw into it) must be decoded again
+        ps2x::gs::NativeRenderer::setTextureCache(true);
+        vulkanChecks(false, false, 1);
+        vulkanChecks(true, true, 2);
+        vulkanChecks(false, true, 1, true, false, true);
+        for (int change = 1; change <= 3; ++change)
+        {
+            vulkanChecks(false, false, 1, false, false, false, false, change);
+            // (bilinear from a texture drawn natively reads its high-resolution picture, not the cache: it differs
+            // from paraLLEl-GS's at the drawn edge with or without the cache, issue 103 work-step3.md)
+            if (change != 3) vulkanChecks(false, false, 2, false, false, false, false, change);
+        }
+        ps2x::gs::NativeRenderer::setTextureCache(false);
         shadowChecks();
         shadowChecks(true);   // phase 3: buildings cast shadows too
         occlusionChecks();
         bounceChecks();
         lineChecks();
         specularChecks();   // last: it points the textures folder at a temporary one
+        ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
+        specularChecks();
+        ps2x::gs::NativeRenderer::setTextureCache(false);
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

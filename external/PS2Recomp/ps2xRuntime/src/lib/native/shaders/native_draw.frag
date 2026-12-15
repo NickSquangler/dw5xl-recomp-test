@@ -49,7 +49,10 @@ struct DrawState
 	                    // colour is the program's input colour), 19 world drawn after the ground pass: shadowed as the
 	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT, 24 texture filtering (M2), 25 the
 	                    // texture is a high-resolution picture of a frame buffer (M1; bound like an HD replacement), 26 a
-	                    // shine map (specular highlights; pad2[1]: its index in uHd (16 bits), strength (16 bits))
+	                    // shine map (specular highlights; pad2[1]: its index in uHd (16 bits), strength (16 bits)), 28
+	                    // texels from the texture cache (issue 103: decoded images in the HD array), 29 the texture
+	                    // cache's image with its mip levels, filtered by the GPU (issue 103 M3); their slot: region_u
+	                    // bits 20-31
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -60,7 +63,7 @@ struct DrawState
 	uint region_u;      // MINU (10), MAXU (10)
 	uint region_v;      // MINV (10), MAXV (10)
 	uint mip;           // M2: MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12, signed 7.4)
-	uint mip_base[6];   // M2: the game's levels 1-6: TBP (14), TBW (6)
+	uint mip_base[6];   // M2: the game's levels 1-6: TBP (14), TBW (6); issue 103: cache slot (12, bits 20-31)
 	uint pad2[2];
 	vec4 hd_rect;       // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
 	vec4 light;         // per-pixel lighting: the view-space light direction
@@ -84,65 +87,29 @@ layout(location = 0) out vec4 FragColor;
 #define ST states.s[vState]
 bool flag(uint bit) { return (ST.flags & (1u << bit)) != 0u; }
 
-uint vram_byte(uint i) { return (vram.data[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu; }
-uint vram_half(uint i) { return (vram.data[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu; }
+#include "native_texel.h"
 
-uint expand16(uint c, uint ta0, uint ta1, bool aem)
+// One texel of mip level `level` (0: TEX0's texture; integer texel coordinates, already wrapped), RGBA 0..255.
+// Issue 103 step 3: from the texture cache's decoded image when the draw has one (flag 28: level 0's slot in
+// region_u bits 20-31; the smaller levels have 0xfff in mip_base bits 20-31: read from VRAM), else decoded here.
+vec4 texel(ivec2 p, uint level)
 {
-	uint r = (c & 31u) << 3u, g = ((c >> 5u) & 31u) << 3u, b = ((c >> 10u) & 31u) << 3u;
-	uint a = (c & 0x8000u) != 0u ? ta1 : ((aem && (c & 0x7fffu) == 0u) ? 0u : ta0);
-	return r | (g << 8u) | (b << 16u) | (a << 24u);
-}
-
-// The CLUT entry straight from VRAM (CSM1 layout at CBP), 32 bits.
-uint clut_color(uint index, bool wide, uint cbp, uint cpsm, uint ta0, uint ta1, bool aem)
-{
-	uint x, y;
-	if (wide)
+	if (flag(28) && (level == 0u || (ST.mip_base[level - 1u] >> 20u) != 0xfffu))   // (0xfff: that level from VRAM)
 	{
-		uint p = (index & ~0x18u) | ((index & 0x08u) << 1u) | ((index & 0x10u) >> 1u);
-		x = p & 15u; y = p >> 4u;
+		uint slot = level == 0u ? (ST.region_u >> 20u) : (ST.mip_base[level - 1u] >> 20u);
+		return roundEven(texelFetch(sampler2D(uHd[nonuniformEXT(slot)], uHdSampler), p, 0) * 255.0);
 	}
-	else
+	uint tbp = ST.tex0 & 0x3fffu, tbw = (ST.tex0 >> 14u) & 63u;
+	if (level > 0u)
 	{
-		x = index & 7u; y = index >> 3u;
+		tbp = ST.mip_base[level - 1u] & 0x3fffu;
+		tbw = max((ST.mip_base[level - 1u] >> 14u) & 63u, 1u);
 	}
-	uint mask = registers.vram_words * 4u - 1u;
-	if (cpsm == PSMCT32 || cpsm == PSMCT24)
-		return vram.data[swizzle_PS2(x, y, cbp, 1u, PSMCT32, mask)];
-	return expand16(vram_half(swizzle_PS2(x, y, cbp, 1u, cpsm, mask)), ta0, ta1, aem);
-}
-
-// One texel of the level at tbp/tbw (integer texel coordinates, already wrapped), RGBA 0..255.
-vec4 texel(ivec2 p, uint tbp, uint tbw)
-{
 	uint psm = (ST.tex0 >> 20u) & 63u;
 	uint cbp = (ST.tex1 >> 4u) & 0x3fffu, cpsm = (ST.tex1 >> 18u) & 15u;
 	bool aem = ((ST.tex1 >> 22u) & 1u) != 0u;
 	uint ta0 = ST.texa & 255u, ta1 = (ST.texa >> 8u) & 255u;
-	uint mask = registers.vram_words * 4u - 1u;
-	uint x = uint(p.x), y = uint(p.y), c;
-	if (psm == PSMT8)
-		c = clut_color(vram_byte(swizzle_PS2(x, y, tbp, tbw, PSMT8, mask)), true, cbp, cpsm, ta0, ta1, aem);
-	else if (psm == PSMT4)
-	{
-		uint n = swizzle_PS2(x, y, tbp, tbw, PSMT4, mask);
-		c = clut_color((vram_byte(n >> 1u) >> ((n & 1u) * 4u)) & 15u, false, cbp, cpsm, ta0, ta1, aem);
-	}
-	else if (psm == PSMT8H)
-		c = clut_color(vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 24u, true, cbp, cpsm, ta0, ta1, aem);
-	else if (psm == PSMT4HL)
-		c = clut_color((vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 24u) & 15u, false, cbp, cpsm, ta0, ta1, aem);
-	else if (psm == PSMT4HH)
-		c = clut_color(vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)] >> 28u, false, cbp, cpsm, ta0, ta1, aem);
-	else if (psm == PSMCT16 || psm == PSMCT16S)
-		c = expand16(vram_half(swizzle_PS2(x, y, tbp, tbw, psm, mask)), ta0, ta1, aem);
-	else
-	{
-		c = vram.data[swizzle_PS2(x, y, tbp, tbw, PSMCT32, mask)];
-		if (psm == PSMCT24)
-			c = (c & 0xffffffu) | (((aem && (c & 0xffffffu) == 0u) ? 0u : ta0) << 24u);
-	}
+	uint c = tx_decode(uint(p.x), uint(p.y), tbp, tbw, psm, cbp, cpsm, ta0, ta1, aem, registers.vram_words * 4u - 1u);
 	return vec4(c & 255u, (c >> 8u) & 255u, (c >> 16u) & 255u, c >> 24u);
 }
 
@@ -160,26 +127,20 @@ int wrap(int v, uint mode, int size, uint region, uint level)
 // One sample of mip level `level` (0: TEX0's texture); t in that level's texels.
 vec4 sample_level(vec2 t, uint level)
 {
-	uint tbp = ST.tex0 & 0x3fffu, tbw = (ST.tex0 >> 14u) & 63u;
-	if (level > 0u)
-	{
-		tbp = ST.mip_base[level - 1u] & 0x3fffu;
-		tbw = max((ST.mip_base[level - 1u] >> 14u) & 63u, 1u);
-	}
 	ivec2 size = max(ivec2(1) << ivec2(int((ST.tex0 >> 26u) & 15u), int(ST.tex1 & 15u)) >> int(level), ivec2(1));
 	uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
 	if (!flag(21))
 	{
 		ivec2 p = ivec2(floor(t));
-		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u, level), wrap(p.y, wmt, size.y, ST.region_v, level)), tbp, tbw);
+		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u, level), wrap(p.y, wmt, size.y, ST.region_v, level)), level);
 	}
 	vec2 f = t - 0.5;
 	ivec2 p = ivec2(floor(f));
 	vec2 w = f - vec2(p);
 	int x0 = wrap(p.x, wms, size.x, ST.region_u, level), x1 = wrap(p.x + 1, wms, size.x, ST.region_u, level);
 	int y0 = wrap(p.y, wmt, size.y, ST.region_v, level), y1 = wrap(p.y + 1, wmt, size.y, ST.region_v, level);
-	return mix(mix(texel(ivec2(x0, y0), tbp, tbw), texel(ivec2(x1, y0), tbp, tbw), w.x),
-	           mix(texel(ivec2(x0, y1), tbp, tbw), texel(ivec2(x1, y1), tbp, tbw), w.x), w.y);
+	return mix(mix(texel(ivec2(x0, y0), level), texel(ivec2(x1, y0), level), w.x),
+	           mix(texel(ivec2(x0, y1), level), texel(ivec2(x1, y1), level), w.x), w.y);
 }
 
 vec4 sample_vram(vec2 t) { return sample_level(t, 0u); }   // t in texels
@@ -212,6 +173,23 @@ vec4 sample_filtered(vec2 t, vec2 dx, vec2 dy)
 	}
 	a /= taps;
 	return (blend > 0.0 && l1 != l0) ? mix(a, b / taps, blend) : a;
+}
+
+// Issue 103 M3 (flag 29): the texture cache's image with its mip levels, filtered by the GPU (trilinear, the run's anisotropic
+// sampler). Repeat wraps by the sampler; clamp keeps the coordinates inside the outer texel centres. LCM (fixed level):
+// the game's K picks the level.
+vec4 sample_hardware(vec2 t, vec2 dx, vec2 dy, vec2 size)
+{
+	uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
+	if (wms == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);
+	if (wmt == 1u) t.y = clamp(t.y, 0.5, size.y - 0.5);
+	vec4 c;
+	if ((ST.mip & 8u) != 0u)
+		c = textureLod(sampler2D(uHd[nonuniformEXT(ST.region_u >> 20u)], uHdSampler), t / size,
+		               clamp(float(int(ST.mip << 13u) >> 20) / 16.0, 0.0, float(ST.mip & 7u)));
+	else
+		c = textureGrad(sampler2D(uHd[nonuniformEXT(ST.region_u >> 20u)], uHdSampler), t / size, dx / size, dy / size);
+	return roundEven(c * 255.0);
 }
 
 void main()
@@ -255,6 +233,8 @@ void main()
 			// M2: filtered (mip levels, anisotropic), from the unsnapped coordinates and their screen-space change
 			if (flag(20))
 				ct = roundEven(textureGrad(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw) * 255.0);
+			else if (flag(29))
+				ct = sample_hardware(t, tdx, tdy, size);
 			else
 				ct = roundEven(sample_filtered(t, tdx, tdy));
 		}

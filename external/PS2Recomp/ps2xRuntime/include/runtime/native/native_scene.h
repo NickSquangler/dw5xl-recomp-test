@@ -134,6 +134,11 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
+        // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
+        // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
+        // bytes); evicted: dropped to stay under the memory budget
+        std::atomic<uint64_t> texHits{0}, texMisses{0}, texStale{0}, texDecodes{0}, texEvicted{0};
+        std::atomic<uint64_t> texEntries{0}, texBytes{0};
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         // Issue 102 step 0 (census, PS2X_STATS line [native:census]): what still needs paraLLEl-GS in normal play

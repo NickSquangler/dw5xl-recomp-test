@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -48,6 +49,39 @@ struct VramPush
     uint32_t hiresW, hiresH;        // the high-resolution image
 };
 static_assert(sizeof(VramPush) == 76, "VramPush must match native_common.h");
+
+// Issue 103 step 3: the texture cache's decode pass (native_texdecode.comp Registers).
+struct DecodePush
+{
+    uint32_t tbp, tbw, psm, cbp, cpsm, texa, width, height, vramWords;
+};
+static_assert(sizeof(DecodePush) == 36, "DecodePush must match native_texdecode.comp");
+ResourceLayout decodeLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 1u;   // VRAM
+    l.sets[0].storage_image_mask = 2u;    // the decoded image (one level)
+    l.sets[0].fp_mask = 2u;
+    l.sets[0].meta[0].array_size = 1;
+    l.sets[0].meta[1].array_size = 1;
+    l.push_constant_size = sizeof(DecodePush);
+    return l;
+}
+// Issue 103 step 3: PS2X_TEXTURE_CACHE=1 decodes each texture once into a GPU image (0: every tap from VRAM, as
+// before). Images kept up to kTextureCacheBytes, least recently used dropped first.
+std::atomic<int> g_textureCache{-1};   // -1: not chosen yet (the environment decides)
+bool textureCacheOn()
+{
+    int on = g_textureCache.load(std::memory_order_relaxed);
+    if (on < 0)
+    {
+        const char *v = std::getenv("PS2X_TEXTURE_CACHE");
+        on = v && *v == '1' ? 1 : 0;
+        g_textureCache.store(on, std::memory_order_relaxed);
+    }
+    return on != 0;
+}
+constexpr VkDeviceSize kTextureCacheBytes = VkDeviceSize(256) << 20;
 
 // Issue 101 M1: high-resolution pixels per PS2 pixel. DW5XL-DEBUG: PS2X_NATIVE_SCALE=<k> overrides it (experiments;
 // the window still shows paraLLEl-GS's scanout until the present step).
@@ -236,6 +270,7 @@ struct NativeRenderer::Impl
 {
     Device &device;
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr;
+    Program *texDecode = nullptr;   // issue 103 step 3
     ImageHandle shadowMap;
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
@@ -262,6 +297,152 @@ struct NativeRenderer::Impl
         std::bitset<512> pages;       // its colour and Z pages
     };
     std::vector<Surface> surfaces;
+
+    // Issue 103 step 3: the texture cache. A texture (one level: its base, buffer width, format, the texels decoded,
+    // and for palette formats the palette's place, format and TEXA) decoded once into an RGBA8 image; valid while
+    // none of the VRAM pages it was decoded from (texels and palette) changed since. Every VRAM writer stamps its
+    // pages (uploads, local copies, paraLLEl-GS's draws, pictures written back, resets): stampPages.
+    struct TexKey
+    {
+        uint32_t tbp, tbw, psm, cbp, cpsm, texa, w, h;
+        uint32_t mips = 1;        // M3: levels in the image (made from level 0 for hardware filtering), 1: level 0 alone
+        uint32_t reserved = 0;
+        bool operator==(const TexKey &o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+    };
+    struct TexKeyHash
+    {
+        size_t operator()(const TexKey &k) const
+        {
+            uint64_t h = 0xcbf29ce484222325ull;
+            const uint32_t *w = &k.tbp;
+            for (int i = 0; i < 10; ++i) h = (h ^ w[i]) * 0x100000001b3ull;
+            return size_t(h);
+        }
+    };
+    struct CachedTexture
+    {
+        ImageHandle image;
+        std::vector<uint16_t> pages;   // the VRAM pages it was decoded from
+        uint64_t stamp = 0;            // the page clock when it was (to be) decoded
+        uint64_t lastUse = 0;          // the group that used it last
+        bool decoded = false, queued = false;
+    };
+    std::unordered_map<TexKey, CachedTexture, TexKeyHash> texCache;
+    std::vector<std::pair<TexKey, CachedTexture *>> texDecodes;   // decoded at this group's start
+    std::array<uint64_t, 512> pageStamp{};
+    uint64_t pageClock = 1, group = 0;
+    VkDeviceSize texBytes = 0;
+    void stampPages(const std::bitset<512> &pages)
+    {
+        if (texCache.empty() || pages.none()) return;
+        ++pageClock;
+        for (size_t i = 0; i < 512; ++i)
+            if (pages.test(i)) pageStamp[i] = pageClock;
+    }
+    // The cached image's slot in the group's image array, or ~0u (not cached: the shader decodes VRAM as before).
+    uint32_t cachedTexture(const TexKey &key, const std::bitset<512> &pages, ImageHandle *image = nullptr)
+    {
+        if (hdImages.size() >= 4095u) return ~0u;   // the slot must fit the state's 12 bits
+        auto &n = native::counters();
+        auto [it, fresh] = texCache.try_emplace(key);
+        CachedTexture &e = it->second;
+        bool valid = !fresh && (e.decoded || e.queued);
+        for (size_t i = 0; valid && i < e.pages.size(); ++i) valid = pageStamp[e.pages[i]] <= e.stamp;
+        if (fresh)
+        {
+            ImageCreateInfo info{};
+            info.width = key.w;
+            info.height = key.h;
+            info.levels = key.mips;
+            info.format = VK_FORMAT_R8G8B8A8_UNORM;
+            info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            e.image = device.create_image(info);
+            if (!e.image) { texCache.erase(it); return ~0u; }
+            for (size_t i = 0; i < 512; ++i)
+                if (pages.test(i)) e.pages.push_back(uint16_t(i));
+            texBytes += imageBytes(key);
+            ++n.texMisses;
+        }
+        else if (!valid)
+            ++n.texStale;
+        else
+            ++n.texHits;
+        if (!valid)
+        {
+            e.stamp = pageClock;
+            e.decoded = false;
+            if (!e.queued)
+            {
+                e.queued = true;
+                texDecodes.emplace_back(key, &e);
+            }
+        }
+        e.lastUse = group;
+        if (image) *image = e.image;
+        return hdSlot(e.image);
+    }
+    static VkDeviceSize imageBytes(const TexKey &k)
+    {
+        VkDeviceSize bytes = 0;
+        for (uint32_t l = 0; l < k.mips; ++l) bytes += VkDeviceSize(std::max(1u, k.w >> l)) * std::max(1u, k.h >> l) * 4u;
+        return bytes;
+    }
+    // At the group's start: the textures queued for it, decoded from VRAM as it is now
+    void decodeTextures(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass)
+    {
+        if (texDecodes.empty()) return;
+        barrierAll(cmd);   // what paraLLEl-GS wrote into VRAM just before (uploads, palettes) is visible to the decode
+        computeProgram(cmd, texDecode);
+        cmd.set_storage_buffer(0, 0, *pass.vram);
+        bool mips = false;
+        for (auto &[key, e] : texDecodes)
+        {
+            DecodePush dp{key.tbp, key.tbw, key.psm, key.cbp, key.cpsm, key.texa, key.w, key.h, pass.vram_size / 4u};
+            cmd.set_storage_texture_level(0, 1, e->image->get_view(), 0);
+            cmd.push_constants(&dp, 0, sizeof(dp));
+            cmd.dispatch((key.w + 7u) / 8u, (key.h + 7u) / 8u, 1u);
+            ++native::counters().texDecodes;
+            mips = mips || key.mips > 1u;
+            e->decoded = true;
+        }
+        barrierAll(cmd);
+        if (!mips) return;
+        // M3: each smaller level averaged from the one above (box filter)
+        for (auto &[key, e] : texDecodes)
+            for (uint32_t l = 1; l < key.mips; ++l)
+            {
+                const VkOffset3D src{int(std::max(1u, key.w >> (l - 1u))), int(std::max(1u, key.h >> (l - 1u))), 1};
+                const VkOffset3D dst{int(std::max(1u, key.w >> l)), int(std::max(1u, key.h >> l)), 1};
+                cmd.blit_image(*e->image, *e->image, {0, 0, 0}, dst, {0, 0, 0}, src, l, l - 1u);
+                barrierAll(cmd);
+            }
+    }
+    // After the group: nothing waits to be decoded any more; images over the budget dropped, least recently used first
+    void endGroup()
+    {
+        for (auto &[key, e] : texDecodes) e->queued = false;
+        texDecodes.clear();
+        ++group;
+        if (texBytes > kTextureCacheBytes)
+        {
+            std::vector<std::pair<uint64_t, TexKey>> old;
+            for (const auto &[key, e] : texCache)
+                if (e.lastUse + 1u < group) old.emplace_back(e.lastUse, key);
+            std::sort(old.begin(), old.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &[use, key] : old)
+            {
+                if (texBytes <= kTextureCacheBytes * 3u / 4u) break;
+                texBytes -= imageBytes(key);
+                texCache.erase(key);
+                ++native::counters().texEvicted;
+            }
+        }
+        native::counters().texEntries = texCache.size();
+        native::counters().texBytes = texBytes;
+    }
 
     static void computeProgram(CommandBuffer &cmd, Program *program)
     {
@@ -363,6 +544,7 @@ struct NativeRenderer::Impl
         cmd.dispatch((s.pw + 7u) / 8u, (s.ph + 7u) / 8u, 1u);
         barrierAll(cmd);
         s.dirty = false;
+        stampPages(s.pages);   // issue 103: VRAM under the picture changed (cached textures there decode again)
         ++native::counters().pictureStores;
     }
     // The HD replacements of the queued draws: one bindless array per group, a draw's state holds its index
@@ -405,6 +587,8 @@ struct NativeRenderer::Impl
         const ResourceLayout cl = computeLayout(), vl = vertexLayout(), fl = fragmentLayout();
         load = device.request_program(device.request_shader(k_native_load_comp, sizeof(k_native_load_comp), &cl));
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
+        const ResourceLayout dl = decodeLayout();
+        texDecode = device.request_program(device.request_shader(k_native_texdecode_comp, sizeof(k_native_texdecode_comp), &dl));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
         const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl{};
@@ -495,6 +679,9 @@ struct NativeRenderer::Impl
 
 NativeRenderer::NativeRenderer(Vulkan::Device &device) : m_impl(std::make_unique<Impl>(device)) {}
 NativeRenderer::~NativeRenderer() = default;
+
+bool NativeRenderer::textureCache() { return textureCacheOn(); }
+void NativeRenderer::setTextureCache(bool on) { g_textureCache.store(on ? 1 : 0, std::memory_order_relaxed); }
 
 bool NativeRenderer::usePs2Positions()
 {
@@ -1239,6 +1426,61 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             for (uint32_t l = 1; l <= (st.mip & 7u); ++l)   // M2: the game's smaller levels are read too
                 markPages(texPages, st.mipBase[l - 1u] & 0x3FFFu, std::max(1u, st.mipBase[l - 1u] >> 14), psm, 0, 0,
                           std::max(1u, tw >> l), std::max(1u, th >> l));
+            // Issue 103 step 3: each level the shader reads, decoded once into an image of the texture cache. The
+            // image covers every texel the wrap modes can reach (region modes: up to MIN|MAX), so the shader's own
+            // wrapping and filtering stay as they are and only its fetch changes.
+            if (textureCacheOn())
+            {
+                const bool clut16 = pal && (c.tex0.cpsm & 0xFu) != 0u;   // CT16/CT16S palettes use TEXA
+                const bool usesTexa = clut16 || psm == 0x01 || psm == 0x02 || psm == 0x0A;
+                const uint32_t texaKey = usesTexa ? (uint32_t(s.texa.ta0) | (uint32_t(s.texa.ta1) << 8) | (uint32_t(s.texa.aem ? 1u : 0u) << 16)) : 0u;
+                const auto extent = [](uint32_t size, uint32_t mode, uint32_t lo, uint32_t hi, uint32_t level) {
+                    uint32_t e = std::max(1u, size >> level);
+                    if (mode >= 2u) e = std::max(e, ((lo | hi) >> level) + 1u);
+                    return std::min(e, 1024u);
+                };
+                // M3: filtered 3D surfaces whose wrap modes a sampler can do (repeat, clamp): one image with mip levels
+                // made from level 0 (box filter), sampled by the GPU's trilinear anisotropic filter. (The game's own
+                // levels are not taken from the cache: decoded there they did not match what the draw reads from VRAM,
+                // an open question in work-step3.md; the shader's taps read them from VRAM.)
+                if (filterTaps && wms <= 1u && wmt <= 1u)
+                {
+                    uint32_t mips = 1;
+                    while ((std::max(tw, th) >> (mips - 1u)) > 1u) ++mips;
+                    std::bitset<512> pages;
+                    markPages(pages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, tw, th);
+                    Impl::TexKey key{c.tex0.tbp0, c.tex0.tbw, psm, pal ? uint32_t(c.tex0.cbp) : 0u,
+                                     pal ? uint32_t(c.tex0.cpsm & 0xFu) : 0u, texaKey, tw, th, mips, 0u};
+                    if (pal) markPages(pages, key.cbp, 1, key.cpsm, 0, 0, 16, 16);
+                    ImageHandle image;
+                    const uint32_t slot = m_impl->cachedTexture(key, pages, &image);
+                    if (slot != ~0u)
+                    {
+                        flags |= 1u << 29;
+                        st.regionU |= slot << 20;
+                        d.texture = image;   // (its sampler: the run's anisotropic one, as an HD replacement's)
+                        d.anisotropy = uint8_t(filterTaps);
+                        d.linear = true;
+                    }
+                }
+                else
+                {
+                    // level 0 from the cache (flag 28); the game's smaller levels (M2's taps) from VRAM: slot 0xFFF
+                    Impl::TexKey key{c.tex0.tbp0, c.tex0.tbw, psm, pal ? uint32_t(c.tex0.cbp) : 0u,
+                                     pal ? uint32_t(c.tex0.cpsm & 0xFu) : 0u, texaKey,
+                                     extent(tw, wms, minu, maxu, 0), extent(th, wmt, minv, maxv, 0)};
+                    std::bitset<512> pages;
+                    markPages(pages, key.tbp, key.tbw, psm, 0, 0, key.w, key.h);
+                    if (pal) markPages(pages, key.cbp, 1, key.cpsm, 0, 0, 16, 16);
+                    const uint32_t slot = m_impl->cachedTexture(key, pages);
+                    if (slot != ~0u)
+                    {
+                        flags |= 1u << 28;
+                        st.regionU |= slot << 20;
+                        for (uint32_t l = 1; l <= (st.mip & 7u); ++l) st.mipBase[l - 1u] |= 0xFFFu << 20;
+                    }
+                }
+            }
         }
     }
     if (s.prim.fge) flags |= 1u << 4;
@@ -1654,10 +1896,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
         };
-        // DW5XL-DEBUG issue 103 (perf): GPU time per pass (PS2X_STATS / PS2X_GPU_TIMES): start, after the load,
+        // DW5XL-DEBUG issue 103 (perf): GPU time per pass (PS2X_STATS / PS2X_GPU_TIMES): start, after the load (with
+        // the texture cache's decodes),
         // around the shadow map, before and after the draws
         GpuMarks marks{};
         if (gpuTimes()) marks.t[0] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        // issue 103 step 3: the group's textures not yet in the cache (or changed), decoded from VRAM as it is now
+        impl.decodeTextures(cmd, pass);
         // 1. the picture holds VRAM's content: loaded only when it does not (first use, an upload into it, ...)
         if (!s.valid) impl.loadSurface(cmd, pass, s);
         if (gpuTimes()) marks.t[1] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
@@ -1914,6 +2159,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_writtenPages.reset();
     m_impl->hdImages.clear();
     m_impl->hdIndex.clear();
+    m_impl->endGroup();   // issue 103 step 3
     m_copyTarget = false;
     if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM (the queue is empty now)
     {
@@ -2034,6 +2280,7 @@ void NativeRenderer::writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp,
 
 void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
 {
+    m_impl->stampPages(pages);   // issue 103: cached textures there decode again
     for (Impl::Surface &s : m_impl->surfaces)
     {
         std::bitset<512> own;
@@ -2054,7 +2301,7 @@ void NativeRenderer::drawnElsewhere(const GSPrimitiveBatch &batch)
                      (unsigned long long)m_traceFrame, m_traceDraws, c.frame.fbp * 32u, c.frame.fbw, unsigned(c.frame.psm),
                      int(batch.state.prim.tme), c.tex0.tbp0, c.tex0.tbw, unsigned(c.tex0.psm));
     }
-    if (m_impl->surfaces.empty()) return;
+    if (m_impl->surfaces.empty() && m_impl->texCache.empty()) return;
     const uint32_t w = uint32_t(std::max(0, int32_t(c.scissor.x1) - int32_t(c.scissor.x0) + 1));
     const uint32_t h = uint32_t(std::max(0, int32_t(c.scissor.y1) - int32_t(c.scissor.y0) + 1));
     std::bitset<512> pages;
@@ -2069,6 +2316,7 @@ void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCom
     std::bitset<512> pages;
     markPages(pages, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
               command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+    m_impl->stampPages(pages);   // issue 103: cached textures there decode again
     bool any = false;
     for (Impl::Surface &s : m_impl->surfaces)
     {
