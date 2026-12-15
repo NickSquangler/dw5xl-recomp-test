@@ -3,6 +3,7 @@
 #include "gs_native_renderer.h"
 #include "gs_native_taa.h"
 #include "gs_texture_replace.h"
+#include "gs_ui_layer.h"
 #include "runtime/native/native_scene.h"
 
 #include "gs_interface.hpp"
@@ -882,6 +883,13 @@ bool worldToViewFromScreen(const float screen[16], const native::Camera &cam, fl
 bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4])
 {
     return worldToViewFromScreen(screen, cam, out);
+}
+
+bool blendSetupForTest(uint64_t alpha, bool &blend, bool &writeColor, VkBlendFactor &src, VkBlendFactor &dst, VkBlendOp &op)
+{
+    const BlendSetup b = blendSetup(alpha);
+    blend = b.blend; writeColor = b.writeColor; src = b.src; dst = b.dst; op = b.op;
+    return b.ok;
 }
 
 void NativeRenderer::beginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
@@ -1839,6 +1847,29 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         return Add::Flush;   // the scene so far is drawn first; the resolve starts the HUD's group
     }
     if (taaResolveHere) taaStartResolve(c.frame.fbp);
+    // Issue 103 step 4 (PS2X_UI_LAYER): the 2D part over a 3D frame is drawn into a layer of its own too; a group is
+    // all layer draws or none, and the layer's start begins a group (the 3D picture is kept as it is there)
+    UiLayerTracker::DrawInfo uiDraw{};
+    if (uiLayerMode())
+    {
+        if (!m_ui) m_ui = std::make_unique<UiLayer>(m_impl->device);
+        bool clears = sprite && !s.prim.tme && !s.prim.abe;
+        for (size_t i = 0; i < count && clears; ++i)
+        {
+            const GSVertex &a = prims[i].vertices[0], &b = prims[i].vertices[1];
+            const float x0 = c.xyoffset.ofx / 16.0f, y0 = c.xyoffset.ofy / 16.0f;
+            clears = std::min(a.x, b.x) - x0 <= float(c.scissor.x0) && std::min(a.y, b.y) - y0 <= float(c.scissor.y0) &&
+                     std::max(a.x, b.x) - x0 > float(c.scissor.x1) && std::max(a.y, b.y) - y0 > float(c.scissor.y1);
+        }
+        uiDraw = {c.frame.fbp, mesh != nullptr, bool(s.prim.fst),
+                  d.blend.writeColor && (d.passPart || d.failMode == 1u || d.failMode == 3u), clears};
+        const UiLayerTracker::Role role = m_ui->tracker.peek(uiDraw);
+        if (!m_draws.empty() && ((role != UiLayerTracker::Role::Scene) != m_uiGroup || role == UiLayerTracker::Role::Start))
+        {
+            native::counters().endReason = 0u;
+            return Add::Flush;
+        }
+    }
     if (m_draws.empty())
     {
         m_target = target;
@@ -1862,6 +1893,30 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     m_texPages |= texPages;
     noteCopy(c.frame.fbp, sprite && readsPicture && !readsOwnPicture && !zWrite ? pictureSource : ~0u, pictureSpan);
     if (readsOwnPicture) m_copyTarget = true;
+    if (m_ui && uiLayerMode())   // issue 103 step 4
+    {
+        const UiLayerTracker::Role role = m_ui->tracker.commit(uiDraw);
+        if (m_draws.empty())
+        {
+            m_uiGroup = role != UiLayerTracker::Role::Scene;
+            m_uiStart = role == UiLayerTracker::Role::Start;
+        }
+        // an opaque sprite copy of another picture that puts each texel on its own pixel (the battle's present copy:
+        // u = x + 0.5): the buffer it fills can show the copied picture's 3D and layer
+        bool identity = sprite && readsPicture && !readsOwnPicture && !zWrite && pictureSource != ~0u && s.prim.fst &&
+                        !d.blend.blend && d.blend.writeColor && d.passPart && !s.prim.fge;
+        for (size_t i = 0; i < count && identity; ++i)
+            for (uint32_t q = 0; q < 2u && identity; ++q)
+            {
+                const GSVertex &pv = prims[i].vertices[q];
+                const double du = pv.u / 16.0 - (pv.x - c.xyoffset.ofx / 16.0), dv = pv.v / 16.0 - (pv.y - c.xyoffset.ofy / 16.0);
+                identity = d.linear ? std::abs(du - 0.5) < 0.01 && std::abs(dv - 0.5) < 0.01
+                                    : du >= -0.001 && du < 0.999 && dv >= -0.001 && dv < 0.999;
+                // the texel's colour unchanged: decal, or modulate by 128 (1.0)
+                identity = identity && (c.tex0.tfx == 1u || (c.tex0.tfx == 0u && pv.r == 128u && pv.g == 128u && pv.b == 128u));
+            }
+        m_ui->tracker.noteDraw(c.frame.fbp, identity ? pictureSource : ~0u, identity, rect);
+    }
     if (readsPicture) ++native::counters().pictureTextures;
     {
         // the pages this draw writes: colour where it changes it, Z where it writes it
@@ -2389,6 +2444,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cs.pending = false;
         }
 
+        // issue 103 step 4 (PS2X_UI_LAYER): a buffer holding a copy of a layered picture gets the composite now (its source
+        // may be drawn into before the window shows it); a group of layer draws starts or continues the layer
+        const bool uiPass = m_ui && uiLayerMode() && m_uiGroup;
+        if (m_ui && uiLayerMode()) m_ui->composeCopy(cmd, t.fbp);
+        if (uiPass) m_ui->beginGroup(cmd, t.fbp, *s.color, *s.depth, s.kx, s.ky, m_uiStart);
+
         if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
         {
             cmd.copy_image(*s.copy, *s.color);
@@ -2511,6 +2572,86 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         }
         cmd.end_render_pass();
         fullBarrier();
+        if (uiPass)
+        {
+            // Issue 103 step 4: the same draws into the 2D layer (the colour they add, and how much of the 3D picture
+            // still shows through: gs_ui_layer.h), against the layer's copy of Z as the group started, so each passes
+            // and fails the Z test as above; alpha is not kept there (the window shows colour only)
+            RenderPassInfo lp;
+            lp.num_color_attachments = 1;
+            lp.color_attachments[0] = &m_ui->layerImage(t.fbp).get_view();
+            lp.depth_stencil = &m_ui->depthImage(t.fbp).get_view();
+            lp.load_attachments = 1u;
+            lp.store_attachments = 1u;
+            lp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+            lp.render_area = {{0, 0}, {s.W, s.H}};
+            cmd.begin_render_pass(lp);
+            cmd.set_opaque_state();
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_program(impl.draw);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, pos));
+            cmd.set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+            cmd.set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, stqf));
+            cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
+            cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            const bool depth = t.zbp != ~0u;
+            for (const Draw &d : m_draws)
+            {
+                const int32_t sx0 = std::max(d.scissor[0], m_rect[0]), sy0 = std::max(d.scissor[1], m_rect[1]);
+                const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
+                const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
+                const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
+                const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
+                if (sx0 > sx1 || sy0 > sy1 || X0 >= X1 || Y0 >= Y1) continue;
+                const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
+                std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+                bindShadow();
+                if (d.texture && d.anisotropy)
+                    cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
+                else
+                    cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+                cmd.set_sampler(0, 5, impl.filteredSampler(1));
+                cmd.set_bindless(1, hdSet);
+                cmd.set_storage_buffer(0, 3, *pass.vram);
+                cmd.set_storage_buffer(0, 4, *states);
+                DrawPush push{};
+                push.offset[0] = 0.5f / kx;
+                push.offset[1] = 0.5f / ky;
+                push.scale[0] = 2.0f / float(pw);
+                push.scale[1] = 2.0f / float(ph);
+                push.vramWords = pass.vram_size / 4u;
+                cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
+                cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
+                const UiLayerBlend lb = uiLayerBlend(d.blend.blend, d.blend.src, d.blend.dst, d.blend.op);
+                // the colour pass of each part (as above, without the alpha pass): what passes the alpha test, then
+                // what fails it
+                const auto part = [&](bool fail, bool writeRgb, bool writeZ) {
+                    const bool colour = writeRgb && d.blend.writeColor;
+                    if (!colour && !writeZ) return;
+                    push.pass = (d.blend.blend ? 1u : 0u) | (fail ? 2u : 0u);
+                    cmd.push_constants(&push, 0, sizeof(push));
+                    cmd.set_depth_test(depth && (d.depthTest || writeZ), depth && writeZ);
+                    cmd.set_depth_compare(d.depthCompare);
+                    cmd.set_blend_enable(colour);
+                    if (colour)
+                    {
+                        cmd.set_blend_factors(lb.srcColor, lb.srcAlpha, lb.dstColor, lb.dstAlpha);
+                        cmd.set_blend_op(lb.op, lb.op);
+                    }
+                    cmd.set_color_write_mask(colour ? 0xFu : 0u);
+                    cmd.draw(uint32_t(d.vertices.size()));
+                    UiLayer::countDrawCall();
+                };
+                if (d.passPart) part(false, true, d.depthWrite);
+                if (d.failMode == 1u) part(true, true, false);
+                else if (d.failMode == 2u) part(true, false, d.depthWrite);
+                else if (d.failMode == 3u) part(true, true, false);
+            }
+            cmd.end_render_pass();
+            fullBarrier();
+        }
         if (gpuTimes())
         {
             marks.t[5] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
@@ -2561,6 +2702,8 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
             m_shownFbp = fbp;
             auto it = m_copies.find(fbp);
             if (it != m_copies.end()) it->second.displayed = true;   // the next draw into it starts a new round
+            if (m_ui && uiLayerMode())   // issue 103 step 4: the 3D picture with the 2D layer over it
+                if (Vulkan::ImageHandle composite = m_ui->shown(fbp, width, height, kx, ky)) return composite;
             // issue 103: shown as the picture it was copied from (the source texels the copies covered fill the
             // displayed area: the menus' 448 lines in 224 displayed rows)
             // Only copies that shrink the picture (the menus: 448 lines into 224): a 1:1 copy (the battle's present

@@ -20,6 +20,7 @@
 
 #include "runtime/native/native_scene.h"
 #include "gs/gs_record_format.h"
+#include "gs/gs_ui_layer_mode.h"   // issue 103 step 4
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
@@ -472,6 +473,16 @@ int main(int argc, char **argv)
                                     (unsigned long long)n.recordWaits.load(),
                                     (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
                                     (unsigned long long)n.worldNotFromRecord.load());
+                        if (ps2x::gs::uiLayerMode())   // issue 103 step 4: the 2D layer (PS2X_UI_LAYER)
+                        {
+                            const ps2x::gs::UiLayerTotals u = ps2x::gs::uiLayerTotals();
+                            std::printf("  ui layer: started %llu, ended %llu (by 3D after it %llu), draws %llu, groups %llu, draw calls %llu, "
+                                        "composites %llu, copies not composited %llu, shown %llu\n",
+                                        (unsigned long long)u.starts, (unsigned long long)u.ends, (unsigned long long)u.endsBy3D,
+                                        (unsigned long long)u.layerDraws, (unsigned long long)u.groups, (unsigned long long)u.drawCalls,
+                                        (unsigned long long)u.composites, (unsigned long long)u.notComposited,
+                                        (unsigned long long)u.shown);
+                        }
                     }
                     if (ticks.empty())
                         return 0;

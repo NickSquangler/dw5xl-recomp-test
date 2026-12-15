@@ -26,6 +26,7 @@ namespace ps2x::gs
 {
 class GSTextureReplacer;
 class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
+class UiLayer;   // issue 103 step 4 (gs_ui_layer.h)
 
 class NativeRenderer
 {
@@ -177,6 +178,10 @@ private:
     static bool keepBlobShadows();   // issue 103: PS2X_KEEP_BLOB_SHADOWS=1
     void updateDirtyPages();
     Target m_target{};
+    // Issue 103 step 4 (PS2X_UI_LAYER): the 2D layer; the queued group is drawn into it too (all its draws are the
+    // layer's), and starts it
+    std::unique_ptr<UiLayer> m_ui;
+    bool m_uiGroup = false, m_uiStart = false;
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;
 
@@ -266,4 +271,7 @@ private:
 };
 // Issue 103 step 1 (tests): world-to-view rows from a screen matrix and a batch projection
 bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4]);
+// Issue 103 step 4 (tests): how the renderer blends PS2 ALPHA (abe on): false if it does not take it; blend false:
+// the colour replaced (writeColor) or kept
+bool blendSetupForTest(uint64_t alpha, bool &blend, bool &writeColor, VkBlendFactor &src, VkBlendFactor &dst, VkBlendOp &op);
 } // namespace ps2x::gs
