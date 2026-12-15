@@ -10,6 +10,8 @@ float lit(vec2 pixel, float z)   // 1 = in the light, down to the shadow strengt
 	float depth = view_depth(z);
 	if (depth <= 0.0)
 		return 1.0;   // nothing drawn (the clear) or behind the camera
+	if (shadow.cascade.x > 0.5)
+		return mix(1.0, shadow.params.x, 1.0 - shadow_cascades_lit(view_position(pixel, depth), false));
 	vec4 p = vec4(view_position(pixel, depth), 1.0);
 	vec3 l = vec3(dot(shadow.rows[0], p), dot(shadow.rows[1], p), dot(shadow.rows[2], p));
 	if (any(greaterThan(abs(l.xy), vec2(1.0))))

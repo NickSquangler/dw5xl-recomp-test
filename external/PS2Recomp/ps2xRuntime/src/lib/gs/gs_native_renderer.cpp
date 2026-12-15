@@ -136,26 +136,28 @@ enum ViewStat : uint32_t
     VGiChanged = 59, VAoChanged, VCount = 64
 };
 constexpr float kBounceViewScale = 16.0f;   // native_apply_common.h
-// The shadow uniform block (native_draw.frag, native_shadow_apply.comp): rows, then strength, ground bias, texel,
-// character bias.
+// The shadow uniform block (native_shadow_cascades.h): rows, then strength, ground bias, texel, character bias; issue
+// 106: the cascades (count, blend, fade; their depths; per cascade its rows, biases and texel, its tile of the atlas).
 struct ShadowBlock
 {
     float rows[12];
     float params[4];
+    float cascades[92];
 };
+static_assert(sizeof(ShadowBlock) == 432, "ShadowBlock must match native_shadow_cascades.h");
 constexpr uint32_t kShadowSize = 2048;
 
 // The effect passes: 0 the picture (storage image), 1 its depth, 2 the shadow block, 3 the shadow map, 4 scratch,
-// 5 the effect view's counters (issue 105).
+// 5 the effect view's counters (issue 105), 6 the shadow cascades' atlas (issue 106, a depth comparison sampler).
 ResourceLayout effectsLayout()
 {
     ResourceLayout l{};
     l.sets[0].storage_image_mask = 1u;
-    l.sets[0].sampled_image_mask = 2u | 8u;
+    l.sets[0].sampled_image_mask = 2u | 8u | 64u;
     l.sets[0].uniform_buffer_mask = 4u;
     l.sets[0].storage_buffer_mask = 16u | 32u;
-    l.sets[0].fp_mask = 1u | 2u | 8u;
-    for (int i = 0; i < 6; ++i) l.sets[0].meta[i].array_size = 1;
+    l.sets[0].fp_mask = 1u | 2u | 8u | 64u;
+    for (int i = 0; i < 7; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(ApplyPush);
     return l;
 }
@@ -171,11 +173,11 @@ ResourceLayout fragmentLayout()
 {
     ResourceLayout l{};
     l.sets[0].sampler_mask = 0x21u;      // the HD replacements' sampler; 5: the shine maps' (trilinear)
-    l.sets[0].sampled_image_mask = 2u;   // the shadow map
+    l.sets[0].sampled_image_mask = 2u | 0x40u;   // the shadow map; 6: the shadow cascades' atlas (issue 106)
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
     l.sets[0].storage_buffer_mask = 0x18u;   // VRAM (texels, CLUTs), the draw states
-    l.sets[0].fp_mask = 3u;
-    for (int i = 0; i < 6; ++i) l.sets[0].meta[i].array_size = 1;
+    l.sets[0].fp_mask = 3u | 0x40u;
+    for (int i = 0; i < 7; ++i) l.sets[0].meta[i].array_size = 1;
     // set 1: every HD replacement a group uses, one array (bindless): a texture change does not split the draws
     l.sets[1].separate_image_mask = 1u;
     l.sets[1].fp_mask = 1u;
@@ -294,6 +296,26 @@ struct NativeRenderer::Impl
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr;
     Program *texDecode = nullptr;   // issue 103 step 3
     ImageHandle shadowMap;
+    // issue 106: the shadow cascades' maps, side by side in one depth image (2 per row), and the sampler that
+    // compares depths (lit where the receiver is no farther from the light than the caster); cascadeBlank: bound
+    // while there are none
+    ImageHandle cascadeAtlas, cascadeBlank;
+    SamplerHandle cascadeCompare;
+    uint32_t cascadeSize = 0, cascadeCols = 0, cascadeRows = 0;
+    void ensureCascadeAtlas(uint32_t count, uint32_t size)
+    {
+        const uint32_t cols = count > 1u ? 2u : 1u, rows = (count + 1u) / 2u;
+        if (cascadeAtlas && cascadeSize == size && cascadeCols == cols && cascadeRows == rows) return;
+        ImageCreateInfo info{};
+        info.width = cols * size;
+        info.height = rows * size;
+        info.format = VK_FORMAT_D32_SFLOAT;
+        info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.layout = ImageLayout::General;
+        cascadeAtlas = device.create_image(info);
+        cascadeSize = size; cascadeCols = cols; cascadeRows = rows;
+    }
     BufferHandle scratch;
     BufferHandle viewStats;   // DW5XL-DEBUG issue 105: the effect view's counters (bound to every effect pass)
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
@@ -634,6 +656,17 @@ struct NativeRenderer::Impl
         sinfo.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
         sinfo.layout = ImageLayout::General;
         shadowMap = device.create_image(sinfo);
+        sinfo.width = sinfo.height = 1;
+        cascadeBlank = device.create_image(sinfo);
+        SamplerCreateInfo cinfo{};
+        cinfo.mag_filter = cinfo.min_filter = VK_FILTER_NEAREST;
+        cinfo.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        cinfo.address_mode_u = cinfo.address_mode_v = cinfo.address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        cinfo.max_anisotropy = 1.0f;
+        cinfo.compare_enable = VK_TRUE;
+        cinfo.compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+        cinfo.max_lod = 0.0f;
+        cascadeCompare = device.create_sampler(cinfo);
         const uint32_t white = ~0u;
         ImageInitialData init{&white, 0, 0};
         blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
@@ -790,14 +823,16 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     // sit where the soldiers were on the screen a frame ago and shake against the ground (owner, 2026-12-15).
     // Issue 103 step 1: a collected frame's casters are its own: nothing to move. Frames not collected whole (other
     // screens, or a collection ended early) keep the A2 step 2 correction.
+    float motion[3][4] = {};
+    bool moved = false;
     if (m_shadowFromThisFrame)
         ++native::counters().shadowsFromThisFrame;
     else
     {
-        float motion[3][4];
         const native::MotionResult found = native::frameMotion(m_piecesBefore, m_pieces, motion);
         ++native::counters().shadowMotion[size_t(found)];
-        if (found == native::MotionResult::Found)
+        moved = found == native::MotionResult::Found;
+        if (moved)
         {
             for (size_t i = 0; i + 4 <= m_shadowCasters.size(); i += 4)
             {
@@ -810,6 +845,15 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
             // (no local named "far": windows.h defines far and near as macros)
             m_shadowCharactersFar += std::fabs(motion[2][3]);
         }
+    }
+    // Issue 106: SHADOW QUALITY MEDIUM and up: cascades over the whole near view instead of one map near the
+    // characters (gs_native_shadows.cpp); LOW: the single map below, unchanged
+    updateShadowAnchor(moved, motion);
+    const int quality = native::Scene::shadowQuality();
+    if (quality >= 2)
+    {
+        buildCascades(mesh, quality);
+        return;
     }
     // Phase 3: the casters near the characters (up to half as far again as the farthest of them) make the map, so
     // its resolution stays on what is around the soldiers; farther buildings and trees cast no shadow.
@@ -839,6 +883,157 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     std::memcpy(m_shadow.rows, rows, sizeof(rows));
     m_shadow.range = range;
     m_shadow.valid = true;
+    {
+        // issue 106: [native:shadow] (LOW: one map; its texel in view units, casters drawn and left out)
+        auto &n = native::counters();
+        n.shadowLevel = 1u;
+        n.shadowCascades = 1u;
+        n.shadowTexel[0] = std::max(hu, hv) * 2.0f / float(kShadowSize);
+        n.shadowCasters[0] = m_shadowDraw.size() / 12u;
+        n.shadowLeftOut += (m_shadowCasters.size() - m_shadowDraw.size()) / 12u;
+    }
+}
+
+// Issue 106: the space the cascades' texels snap in, fixed in the world (see the header)
+void NativeRenderer::updateShadowAnchor(bool moved, const float motion[3][4])
+{
+    if (m_anchorValid && m_anchorSeq == m_frameSeq) return;   // set for this frame already
+    const bool lastFrame = m_anchorValid && m_anchorSeq + 1u == m_frameSeq;
+    if (m_shadowFromThisFrame && m_worldValid)
+    {
+        std::memcpy(m_anchorToView, m_worldToView, sizeof(m_anchorToView));
+        m_anchorKind = 0;
+    }
+    else if (moved && lastFrame)
+    {
+        // last frame's view -> this frame's (the camera's motion) after the anchor -> last frame's view
+        float a[3][4];
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c)
+                a[r][c] = motion[r][0] * m_anchorToView[0][c] + motion[r][1] * m_anchorToView[1][c] +
+                          motion[r][2] * m_anchorToView[2][c] + (c == 3 ? motion[r][3] : 0.0f);
+        std::memcpy(m_anchorToView, a, sizeof(a));
+        m_anchorKind = 1;
+    }
+    else
+    {
+        // no record and no motion from the last frame: this frame's view becomes the fixed space (the frame queue off:
+        // later frames carry it along by the camera's motion)
+        std::memset(m_anchorToView, 0, sizeof(m_anchorToView));
+        m_anchorToView[0][0] = m_anchorToView[1][1] = m_anchorToView[2][2] = 1.0f;
+        m_anchorKind = 2;
+    }
+    m_anchorValid = true;
+    m_anchorSeq = m_frameSeq;
+}
+
+void NativeRenderer::buildCascades(const native::Batch &mesh, int quality)
+{
+    auto &n = native::counters();
+    shadows::Level level = shadows::level(quality);
+    // the atlas holds 2 maps per row: never wider than the device allows
+    const uint32_t most = m_impl->device.get_gpu_properties().limits.maxImageDimension2D;
+    while (level.size > 512u && level.size * 2u > most) level.size /= 2u;
+    shadows::Input in;
+    in.casters = m_shadowCasters.data();
+    in.floats = m_shadowCasters.size();
+    std::memcpy(in.light, mesh.light, sizeof(in.light));
+    in.view.fx = m_shadow.camera[0]; in.view.fy = m_shadow.camera[1];
+    in.view.cx = m_shadow.camera[2]; in.view.cy = m_shadow.camera[3];
+    in.view.ofx = m_shadow.ofx; in.view.ofy = m_shadow.ofy;
+    in.view.x0 = float(m_shadow.frame[0]); in.view.y0 = float(m_shadow.frame[1]);
+    in.view.x1 = float(m_shadow.frame[2] + 1); in.view.y1 = float(m_shadow.frame[3] + 1);
+    in.anchorToView = m_anchorValid ? m_anchorToView : nullptr;
+    if (!shadows::build(in, level, m_cascades)) return;
+    m_shadow.cascades = m_cascades.count;
+    m_shadow.valid = true;
+    n.shadowLevel = uint32_t(quality);
+    n.shadowCascades = uint32_t(m_cascades.count);
+    for (int i = 0; i < m_cascades.count; ++i)
+    {
+        n.shadowTexel[i] = m_cascades.cascade[i].texel;
+        n.shadowCasters[i] = m_cascades.cascade[i].triangles;
+    }
+    n.shadowLeftOut += m_cascades.leftOut;
+    n.shadowBeyond += m_cascades.beyond;
+    ++n.shadowSnap[m_anchorValid ? m_anchorKind : 2];
+}
+
+// Issue 106: the cascades' maps: every cascade's casters from the light into its tile of the atlas
+void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
+{
+    Impl &impl = *m_impl;
+    const uint32_t size = m_cascades.size;
+    impl.ensureCascadeAtlas(uint32_t(m_cascades.count), size);
+    BufferCreateInfo binfo{};
+    binfo.size = m_cascades.vertices.size() * sizeof(float);
+    binfo.domain = BufferDomain::Host;
+    binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    BufferHandle casters = impl.device.create_buffer(binfo, m_cascades.vertices.data());
+    RenderPassInfo rp;
+    rp.num_color_attachments = 0;
+    rp.depth_stencil = &impl.cascadeAtlas->get_view();
+    rp.op_flags = RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+    rp.clear_depth_stencil = {1.0f, 0};
+    rp.render_area = {{0, 0}, {impl.cascadeAtlas->get_width(), impl.cascadeAtlas->get_height()}};
+    cmd.begin_render_pass(rp);
+    cmd.set_opaque_state();
+    cmd.set_specialization_constant_mask(0);
+    cmd.set_program(impl.shadowDraw);
+    cmd.set_cull_mode(VK_CULL_MODE_NONE);
+    cmd.set_depth_test(true, true);
+    cmd.set_depth_compare(VK_COMPARE_OP_LESS_OR_EQUAL);
+    // slope-scaled bias (Granite's directional shadows: 4 and 3, here for depth increasing away from the light):
+    // a surface facing the light at a slant does not shadow itself across the filter's width
+    cmd.set_depth_bias(true);
+    cmd.set_depth_bias(4.0f, 3.0f);
+    cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    cmd.set_vertex_binding(0, *casters, 0, 16);
+    cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
+    for (int i = 0; i < m_cascades.count; ++i)
+    {
+        const shadows::Cascade &c = m_cascades.cascade[i];
+        if (!c.triangles) continue;
+        const float x = float((uint32_t(i) % 2u) * size), y = float((uint32_t(i) / 2u) * size);
+        cmd.set_viewport({x, y, float(size), float(size), 0.0f, 1.0f});
+        cmd.set_scissor({{int32_t(x), int32_t(y)}, {size, size}});
+        cmd.push_constants(c.rows, 0, sizeof(c.rows));
+        cmd.draw(c.triangles * 3u, 1u, c.first * 3u, 0u);
+    }
+    cmd.end_render_pass();
+    Impl::barrierAll(cmd);
+    auto &n = native::counters();
+    ++n.shadowMaps;
+    const uint64_t tris = m_cascades.vertices.size() / 12u;
+    if (tris < n.shadowCastersMin.load()) n.shadowCastersMin = tris;
+    if (tris > n.shadowCastersMax.load()) n.shadowCastersMax = tris;
+}
+
+// Issue 106: the cascades' part of the shadow block (native_shadow_cascades.h, after rows and params)
+void NativeRenderer::cascadeBlock(float *b) const
+{
+    if (!m_shadow.valid || m_shadow.cascades <= 0) return;   // zeros: LOW's map (or none)
+    const shadows::Result &r = m_cascades;
+    const float cols = r.count > 1 ? 2.0f : 1.0f, rows = float((r.count + 1) / 2);
+    b[0] = float(r.count);
+    b[1] = shadows::kBlend;
+    b[2] = shadows::kFade;
+    float *start = b + 4, *end = b + 8, *crows = b + 12, *bias = b + 60, *tile = b + 76;
+    for (int i = 0; i < r.count; ++i)
+    {
+        const shadows::Cascade &c = r.cascade[i];
+        start[i] = c.start;
+        end[i] = c.end;
+        std::memcpy(crows + 12 * i, c.rows, sizeof(c.rows));
+        // depth biases in view units, from the texel's size (a texel's slant); at least phase 3's 2 and 6 units
+        bias[4 * i + 0] = std::max(2.0f, 1.0f * c.texel) / c.range;
+        bias[4 * i + 1] = std::max(6.0f, 2.5f * c.texel) / c.range;
+        bias[4 * i + 2] = 1.0f / (float(r.size) * std::max(cols, rows));   // one texel of the atlas in uv (square atlas)
+        tile[4 * i + 0] = float(i % 2) / cols;
+        tile[4 * i + 1] = float(i / 2) / rows;
+        tile[4 * i + 2] = 1.0f / cols;
+        tile[4 * i + 3] = 1.0f / rows;
+    }
 }
 
 namespace
@@ -1333,6 +1528,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
+        ++m_frameSeq;   // issue 106
         for (auto &[fbp, state] : m_taaState)   // issue 101 M3 step 2: each TAA buffer resolves once per frame
             if (state == TaaResolved) state = TaaNone;
     }
@@ -1987,6 +2183,7 @@ void NativeRenderer::collectGpuTimes()
         n.gpuNs[1] += shadow;
         n.gpuNs[2] += before > shadow ? before - shadow : 0;   // ground effects (occlusion, bounce light, shadows on the ground), copies
         n.gpuNs[3] += draws;
+        n.gpuShadowApplyNs += ns(m, 6, 7);   // issue 106: the shadows on the ground (part of the effects)
         ++n.gpuGroups;
         m_gpuMarks.pop_front();
     }
@@ -2254,9 +2451,14 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         block.params[1] = std::min(0.004f, 2.0f / m_shadow.range);
         block.params[2] = 1.0f / float(kShadowSize);
         block.params[3] = std::min(0.015f, 6.0f / m_shadow.range);
+        cascadeBlock(block.cascades);   // issue 106
+        const bool cascades = m_shadow.valid && m_shadow.cascades > 0;
+        // (asked when bound: the ground group draws the atlas first, and may make it)
+        const auto cascadeMaps = [&]() -> const ImageHandle & { return cascades && impl.cascadeAtlas ? impl.cascadeAtlas : impl.cascadeBlank; };
         const auto bindShadow = [&] {
-            cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
+            cmd.set_texture(0, 1, (m_shadow.valid && !cascades ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+            cmd.set_texture(0, 6, cascadeMaps()->get_view(), *impl.cascadeCompare);
         };
         // DW5XL-DEBUG issue 103 (perf): GPU time per pass (PS2X_STATS / PS2X_GPU_TIMES): start, after the load (with
         // the texture cache's decodes),
@@ -2289,9 +2491,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_storage_texture(0, 0, s.color->get_view());
             cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
-            cmd.set_texture(0, 3, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
+            cmd.set_texture(0, 3, (m_shadow.valid && !cascades ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             cmd.set_storage_buffer(0, 4, *impl.scratch);
             cmd.set_storage_buffer(0, 5, *impl.viewStats);
+            cmd.set_texture(0, 6, cascadeMaps()->get_view(), *impl.cascadeCompare);
             cmd.push_constants(&ap, 0, sizeof(ap));
             cmd.dispatch(gx, gy, 1u);
             fullBarrier();
@@ -2352,7 +2555,18 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             effect(impl.ao);
             ++m_stats.aoFrames;
         }
-        if (ground && m_shadow.valid)
+        if (ground && cascades)
+        {
+            // issue 106: the cascades' maps, then the ground against them
+            if (gpuTimes()) marks.t[2] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            drawCascadeMaps(cmd);
+            if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            if (gpuTimes()) marks.t[6] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            if (!viewing) effect(impl.shadowApply);
+            if (gpuTimes()) marks.t[7] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            ++m_stats.shadowFrames;
+        }
+        else if (ground && m_shadow.valid)
         {
             // 0a. the shadow map: last frame's casters near the characters seen from the light
             const VkDeviceSize bytes = m_shadowDraw.size() * sizeof(float);
@@ -2385,7 +2599,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map (not under an
             // effect view, issue 105: the picture shows that pass alone)
+            if (gpuTimes()) marks.t[6] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             if (!viewing) effect(impl.shadowApply);
+            if (gpuTimes()) marks.t[7] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             ++m_stats.shadowFrames;
             {
                 auto &n = native::counters();
