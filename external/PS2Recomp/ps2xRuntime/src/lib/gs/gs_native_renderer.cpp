@@ -1564,6 +1564,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             st.maxColor[k] = mesh->maxColor[k];
         }
     }
+    // Issue 108 step 0: the shine census (PS2X_SHINE_CENSUS) counts the textures characters are drawn with
+    if ((flags & 1u) && character && !readsPicture && textures && textures->censusOn())
+        textures->countCharacterDraw(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
     // Specular highlights: a character's texture with a shine map (textures/<serial>/replacements/<name>.spec.png)
     // gets a highlight from the program's light (flag 26; the map's index and the strength in pad[1])
     if ((flags & 1u) && (flags & (1u << 16)) && character && !readsPicture && native::Scene::specular() && textures &&

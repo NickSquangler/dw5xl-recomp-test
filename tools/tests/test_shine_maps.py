@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Issue 108: tools/shine_maps.py on synthetic atlases (no game data): islands, proposed materials, review file
+edits and the shine map's values. Standard library only; runs on Linux and Windows."""
+
+import importlib.util
+import os
+import random
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SPEC = importlib.util.spec_from_file_location('shine_maps', os.path.join(HERE, '..', 'shine_maps.py'))
+sm = importlib.util.module_from_spec(SPEC)
+sys.modules['shine_maps'] = sm   # dataclasses look their module up
+SPEC.loader.exec_module(sm)
+
+W, H = 120, 136   # 3 x 2 tiles of 40 x 60, then a cut-out strip of 16 rows (alpha 0)
+TILES = [
+    # (x, y, material, base colour, noise, glint share)
+    (0, 0, 'steel', (130, 130, 135), 25, 0.03),
+    (40, 0, 'gold', (200, 160, 50), 30, 0.03),
+    (80, 0, 'skin', (215, 160, 125), 4, 0.0),
+    (0, 60, 'hair', (30, 25, 22), 6, 0.0),
+    (40, 60, 'leather', (85, 55, 35), 5, 0.0),
+    (80, 60, 'cloth', (50, 140, 60), 8, 0.0),
+]
+
+
+def synthetic_atlas(seed=108):
+    """Six touching 40 x 60 tiles of known materials, as a PS2 dump stores them (alpha 128 = opaque)."""
+    rnd = random.Random(seed)
+    px = [(0, 0, 0, 0)] * (W * H)
+    for x0, y0, _, base, noise, glints in TILES:
+        for y in range(y0, y0 + 60):
+            for x in range(x0, x0 + 40):
+                if rnd.random() < glints:
+                    c = tuple(min(255, v + 90) for v in (max(base),) * 3)   # a painted glint: bright, greyish
+                else:
+                    d = rnd.randint(-noise, noise)
+                    c = tuple(max(0, min(255, v + d + rnd.randint(-2, 2))) for v in base)
+                px[y * W + x] = c + (128,)
+    return sm.Image(W, H, px)
+
+
+def save(img, path):
+    data = bytearray()
+    for p in img.px:
+        data.extend(p)
+    sm.write_png(path, img.w, img.h, bytes(data), 4)
+
+
+class ShineMapsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_names(self):
+        # the map is named after the image without the palette hash (one map serves every palette)
+        self.assertEqual(sm.image_name('cc369c2926c2ed4d-57673672f27bd3f0-00002213.png'), 'cc369c2926c2ed4d-00002213')
+        self.assertEqual(sm.image_name('/x/f9a7286c796ff8b-00001594.png'), 'f9a7286c796ff8b-00001594')
+        self.assertEqual(sm.image_name('aa-bb-r16x20-00002214_upscayl.dds'), 'aa-r16x20-00002214')
+        with self.assertRaises(SystemExit):
+            sm.image_name('face.png')
+
+    def test_png_round_trip(self):
+        img = synthetic_atlas()
+        path = os.path.join(self.dir, 'a.png')
+        save(img, path)
+        back = sm.read_png(path)
+        self.assertEqual((back.w, back.h), (W, H))
+        self.assertEqual(back.px, img.px)
+
+    def test_six_islands_and_materials(self):
+        img = synthetic_atlas()
+        islands, labels = sm.propose_islands(img)
+        self.assertEqual(len(islands), 6, [(it.box, it.material) for it in islands])
+        by_box = {it.box: it for it in islands}
+        for x0, y0, material, *_ in TILES:
+            it = by_box.get((x0, y0, 40, 60))
+            self.assertIsNotNone(it, f'no island for the {material} tile at {x0},{y0}: {sorted(by_box)}')
+            self.assertEqual(it.pixels, 40 * 60)
+            self.assertEqual(it.material, material, f'{material} tile: {it}')
+        self.assertTrue(all(labels[y * W + x] == 0 for y in range(120, H) for x in range(W)))   # cut-out: none
+
+    def test_review_and_map(self):
+        img = synthetic_atlas()
+        src = os.path.join(self.dir, 'dumps', '1234abcd-5678ef-00002213.png')
+        os.makedirs(os.path.dirname(src))
+        save(img, src)
+        out, maps = os.path.join(self.dir, 'review'), os.path.join(self.dir, 'replacements')
+        self.assertEqual(sm.main(['propose', src, '--out', out]), 0)
+        for suffix in ('.review.txt', '.islands.png', '.preview.png'):
+            self.assertTrue(os.path.exists(os.path.join(out, '1234abcd-00002213' + suffix)), suffix)
+        self.assertEqual(sm.main(['make', out, '--to', maps]), 0)
+        spec = sm.read_png(os.path.join(maps, '1234abcd-00002213.spec.png'))
+        self.assertEqual((spec.w, spec.h), (W, H))
+        for x0, y0, material, *_ in TILES:
+            shine, sharp = sm.MATERIALS[material][:2]
+            want = (sm.to_byte(shine), 0, 0, sm.to_byte(sharp))
+            got = {spec.px[y * W + x] for y in range(y0, y0 + 60) for x in range(x0, x0 + 40)}
+            self.assertEqual(got, {want}, material)   # exactly the table's values on every pixel of the island
+        self.assertEqual({spec.px[y * W + x] for y in range(120, H) for x in range(W)}, {(0, 0, 0, 0)})
+
+        # the owner's edits: the cloth island becomes lacquer, a rectangle on the steel tile gets custom values
+        review = os.path.join(out, '1234abcd-00002213.review.txt')
+        with open(review, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        cloth = [l for l in lines if not l.startswith('#') and l.split()[1] == 'cloth']
+        self.assertEqual(len(cloth), 1)
+        cloth_id = cloth[0].split()[0]
+        lines = [l.replace(' cloth ', ' lacquer ', 1) if l.split()[:1] == [cloth_id] else l for l in lines]
+        lines.append('rect 0 0 10 10 0.5/1')
+        with open(review, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+        self.assertEqual(sm.main(['make', out, '--to', maps]), 0)
+        spec = sm.read_png(os.path.join(maps, '1234abcd-00002213.spec.png'))
+        lacquer = sm.MATERIALS['lacquer']
+        self.assertEqual(spec.px[(60 + 30) * W + 100], (sm.to_byte(lacquer[0]), 0, 0, sm.to_byte(lacquer[1])))
+        self.assertEqual(spec.px[5 * W + 5], (128, 0, 0, 255))
+        self.assertEqual(spec.px[5 * W + 15], (sm.to_byte(0.85), 0, 0, sm.to_byte(0.85)))   # steel outside it
+
+        # a bad material is refused with its line
+        with open(review, 'a', encoding='utf-8') as f:
+            f.write('rect 0 0 1 1 chrome\n')
+        with self.assertRaises(SystemExit):
+            sm.main(['make', out, '--to', maps])
+
+    def test_gold_trim(self):
+        # a steel plate with thin gold lines: steel+gold, the lines gold in the map
+        img = synthetic_atlas()
+        px = list(img.px)
+        for y in range(0, 60):
+            for x in (10, 25):
+                px[y * W + x] = (235, 190, 60, 128)
+        img = sm.Image(W, H, px)
+        islands, labels = sm.propose_islands(img)
+        steel = [it for it in islands if it.box == (0, 0, 40, 60)]
+        self.assertEqual(len(steel), 1)
+        self.assertEqual(steel[0].material, 'steel+gold')
+        gold = sm.gold_pixels(img, labels, islands)
+        per_pixel = sm.paint(W, H, labels, {it.id: it.material for it in islands}, [], gold)
+        self.assertEqual(per_pixel[30 * W + 10], 'gold')
+        self.assertEqual(per_pixel[30 * W + 12], 'steel')
+
+    def test_census(self):
+        folder = os.path.join(self.dir, 'census')
+        os.makedirs(folder)
+        img = synthetic_atlas()
+        save(img, os.path.join(folder, 'aa-11-00002213.png'))
+        save(img, os.path.join(folder, 'bb-22-00002213.png'))
+        with open(os.path.join(folder, 'census.tsv'), 'w', encoding='utf-8') as f:
+            f.write('# issue 108 shine census\ndraws\tpalettes\tmap\timage\ttexels\n'
+                    '500\t3\tno\tbb-00002213\tbb-22-00002213.png\n'
+                    '900\t1\tyes\taa-00002213\taa-11-00002213.png\n'
+                    '20\t1\tno\tcc-00002213\tcc-33-00002213.png\n')
+        rows = sm.read_census(folder)
+        self.assertEqual([r['image'] for r in rows], ['aa-00002213', 'bb-00002213', 'cc-00002213'])
+        out = os.path.join(self.dir, 'review')
+        # the most drawn without a map: bb (aa has one, cc's texels are missing)
+        self.assertEqual(sm.main(['propose', '--census', folder, '--top', '3', '--out', out]), 0)
+        self.assertEqual(sorted(f for f in os.listdir(out) if f.endswith('.review.txt')), ['bb-00002213.review.txt'])
+
+
+if __name__ == '__main__':
+    unittest.main()
