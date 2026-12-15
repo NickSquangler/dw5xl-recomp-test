@@ -7,12 +7,14 @@
 // drawn together (one load, one render pass, one store) when anything else comes.
 #include "runtime/gs/gs_backend.h"
 #include "image.hpp"   // Vulkan::ImageHandle (Granite)
+#include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
 #include "runtime/native/native_scene.h"
 
 #include <cstdint>
 #include <array>
 #include <bitset>
 #include <memory>
+#include <deque>
 #include <unordered_map>
 #include <vector>
 
@@ -125,6 +127,17 @@ private:
         double span[4] = {};   // the source texels covered (only the far corner is used)
     };
     std::unordered_map<uint32_t, CopyState> m_copies;
+    // DW5XL-DEBUG issue 103 (perf): GPU timestamps of each group's passes, read when the GPU has them
+    struct GpuMarks
+    {
+        Vulkan::QueryPoolHandle t[6];   // start, after load, shadow map start/end, draws start/end
+        float period = 1.0f;            // ns per tick
+        bool writeBack = false;         // a picture written back (t[4], t[5] only)
+    };
+    std::deque<GpuMarks> m_gpuMarks;
+    static bool gpuTimes();
+    void collectGpuTimes();
+    void storeTimed(const void *nativePass, void *surface);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
     void noteCopy(uint32_t fbp, uint32_t source, const double span[4]);
     static bool showCopySource();
     void updateDirtyPages();

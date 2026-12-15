@@ -1390,8 +1390,69 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     return Add::Ok;
 }
 
+// DW5XL-DEBUG issue 103 (perf): GPU timestamps of the native passes, on with PS2X_STATS or PS2X_GPU_TIMES
+bool NativeRenderer::gpuTimes()
+{
+    static const bool on = [] {
+        const char *a = std::getenv("PS2X_STATS"), *b = std::getenv("PS2X_GPU_TIMES");
+        return (a && *a && *a != '0') || (b && *b && *b != '0');
+    }();
+    return on;
+}
+
+void NativeRenderer::collectGpuTimes()
+{
+    // the results arrive when the device's frame context comes round again (Granite reads the query pools then)
+    auto &n = native::counters();
+    const auto ns = [](const GpuMarks &m, int a, int b) -> uint64_t {
+        if (!m.t[a] || !m.t[b]) return 0;
+        const uint64_t ta = m.t[a]->get_timestamp_ticks(), tb = m.t[b]->get_timestamp_ticks();
+        return tb > ta ? uint64_t(double(tb - ta) * double(m.period)) : 0;
+    };
+    while (!m_gpuMarks.empty())
+    {
+        const GpuMarks &m = m_gpuMarks.front();
+        bool ready = true;
+        for (const auto &t : m.t) ready = ready && (!t || t->is_signalled());
+        if (!ready)
+        {
+            if (m_gpuMarks.size() < 4096) break;   // never resolved (no frame context change): drop the oldest
+            m_gpuMarks.pop_front();
+            continue;
+        }
+        if (m.writeBack)
+        {
+            n.gpuNs[4] += ns(m, 4, 5);
+            m_gpuMarks.pop_front();
+            continue;
+        }
+        const uint64_t load = ns(m, 0, 1), shadow = ns(m, 2, 3), before = ns(m, 1, 4), draws = ns(m, 4, 5);
+        n.gpuNs[0] += load;
+        n.gpuNs[1] += shadow;
+        n.gpuNs[2] += before > shadow ? before - shadow : 0;   // ground effects (occlusion, bounce light, shadows on the ground), copies
+        n.gpuNs[3] += draws;
+        ++n.gpuGroups;
+        m_gpuMarks.pop_front();
+    }
+}
+
+// a picture written back to VRAM, timed (DW5XL-DEBUG issue 103 perf: the "write-back" share)
+void NativeRenderer::storeTimed(const void *nativePass, void *surface)
+{
+    const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
+    GpuMarks marks{};
+    if (gpuTimes()) marks.t[4] = pass.cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    m_impl->storeSurface(*pass.cmd, pass, *static_cast<Impl::Surface *>(surface));
+    if (!gpuTimes()) return;
+    marks.t[5] = pass.cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    marks.period = pass.cmd->get_device().get_gpu_properties().limits.timestampPeriod;
+    marks.writeBack = true;
+    m_gpuMarks.push_back(std::move(marks));
+}
+
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
+    if (gpuTimes()) collectGpuTimes();
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {
@@ -1480,8 +1541,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_texture(0, 1, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
         };
+        // DW5XL-DEBUG issue 103 (perf): GPU time per pass (PS2X_STATS / PS2X_GPU_TIMES): start, after the load,
+        // around the shadow map, before and after the draws
+        GpuMarks marks{};
+        if (gpuTimes()) marks.t[0] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         // 1. the picture holds VRAM's content: loaded only when it does not (first use, an upload into it, ...)
         if (!s.valid) impl.loadSurface(cmd, pass, s);
+        if (gpuTimes()) marks.t[1] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
         // A1: the effect passes over the picture as it is so far this frame (the ground, walls), at its own resolution
         ApplyPush ap{};
@@ -1540,6 +1606,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             srp.op_flags = RENDER_PASS_OP_CLEAR_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
             srp.clear_depth_stencil = {1.0f, 0};
             srp.render_area = {{0, 0}, {kShadowSize, kShadowSize}};
+            if (gpuTimes()) marks.t[2] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             cmd.begin_render_pass(srp);
             cmd.set_opaque_state();
             cmd.set_specialization_constant_mask(0);
@@ -1554,6 +1621,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.draw(uint32_t(m_shadowDraw.size() / 4u));
             cmd.end_render_pass();
             fullBarrier();
+            if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map
             effect(impl.shadowApply);
             ++m_stats.shadowFrames;
@@ -1605,6 +1673,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             ++native::counters().pictureCopies;
         }
 
+        if (gpuTimes()) marks.t[4] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         // 2. the draws, once, at the high resolution
         RenderPassInfo rp;
         rp.num_color_attachments = 1;
@@ -1714,6 +1783,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         }
         cmd.end_render_pass();
         fullBarrier();
+        if (gpuTimes())
+        {
+            marks.t[5] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            marks.period = cmd.get_device().get_gpu_properties().limits.timestampPeriod;
+            m_gpuMarks.push_back(std::move(marks));
+        }
 
         // 3. the picture is now newer than VRAM: it stays here until something else reads VRAM (writeBack)
         s.dirty = true;
@@ -1815,7 +1890,7 @@ void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown)
     {
         if (!s.dirty || (keepShown && s.fbp == m_shownFbp)) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { impl.storeSurface(*pass.cmd, pass, s); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s); });
     }
     updateDirtyPages();
 }
@@ -1829,7 +1904,7 @@ void NativeRenderer::writeBackPages(ParallelGS::GSInterface &gs, const std::bits
     {
         if (!s.dirty || !(s.pages & pages).any()) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { impl.storeSurface(*pass.cmd, pass, s); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s); });
         any = true;
     }
     if (any) updateDirtyPages();

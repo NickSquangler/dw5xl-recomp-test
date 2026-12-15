@@ -346,6 +346,10 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.shownCpu.load(), (unsigned long long)n.shownCopies.load(),
                                         (unsigned long long)n.shownFromSource.load());
                         }
+                        if (n.gpuGroups.load())   // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (needs PS2X_GPU_TIMES=1)
+                            std::printf("  gpu: load %.3f ms, shadow map %.3f ms, effects %.3f ms, draws %.3f ms, write-back %.3f ms (%llu groups)\n",
+                                        n.gpuNs[0].load() / 1e6, n.gpuNs[1].load() / 1e6, n.gpuNs[2].load() / 1e6,
+                                        n.gpuNs[3].load() / 1e6, n.gpuNs[4].load() / 1e6, (unsigned long long)n.gpuGroups.load());
                         if (n.shadowMaps.load())
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),

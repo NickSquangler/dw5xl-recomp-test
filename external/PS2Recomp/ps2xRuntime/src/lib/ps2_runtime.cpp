@@ -800,6 +800,25 @@ namespace ps2x_dev
                                  (unsigned long long)n.shadowMotion[3].load(), (unsigned long long)n.shineDraws.load());
 
                     {
+                        // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes in this window, in ms per
+                        // second and per game frame (the game's frame records; fields when there are none)
+                        static uint64_t s_gpuNs[5] = {}, s_gpuFrames = 0, s_gpuGroups = 0, s_gpuTick = 0;
+                        uint64_t ns[5], total = 0;
+                        for (int i = 0; i < 5; ++i) { ns[i] = n.gpuNs[i].load() - s_gpuNs[i]; s_gpuNs[i] += ns[i]; total += ns[i]; }
+                        const uint64_t frames = n.gameFrames.load() - s_gpuFrames, groups = n.gpuGroups.load() - s_gpuGroups;
+                        s_gpuFrames += frames; s_gpuGroups += groups;
+                        const uint64_t perFrame = frames ? frames : std::max<uint64_t>(1, tick - s_gpuTick);
+                        s_gpuTick = tick;
+                        if (groups)
+                            std::fprintf(stderr, "[native:gpu] tick=%llu ms/s total=%.2f load=%.2f shadowMap=%.2f effects=%.2f draws=%.2f "
+                                         "writeBack=%.2f ms/frame total=%.3f draws=%.3f per=%s frames=%llu groups=%llu\n",
+                                         static_cast<unsigned long long>(tick), total / 1e6 / secs, ns[0] / 1e6 / secs,
+                                         ns[1] / 1e6 / secs, ns[2] / 1e6 / secs, ns[3] / 1e6 / secs, ns[4] / 1e6 / secs,
+                                         total / 1e6 / double(perFrame), ns[3] / 1e6 / double(perFrame),
+                                         frames ? "game-frame" : "field", static_cast<unsigned long long>(perFrame),
+                                         static_cast<unsigned long long>(groups));
+                    }
+                    {
                         // issue 102 step 0: what still needs paraLLEl-GS (cumulative)
                         std::string refusals;
                         for (uint32_t r = 0; r < ps2x::native::Counters::RefuseCount; ++r)
