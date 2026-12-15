@@ -8,10 +8,10 @@
 // through, as before. What must see the frame's work at once ends a collection early ("split"): a read of VRAM
 // (read-back, snapshot, save state), a reset, a picture shown from pages the queued work writes, settings changes.
 // When several fields pass without a record (another screen), it stops collecting until the next record.
-// PS2X_FRAME_QUEUE=0: no frame queue (A/B).
+// Off by default (2026-12-15: it halved the pictures shown); PS2X_FRAME_QUEUE=1 turns it on.
 #include "runtime/gs/gs_backend.h"
 
 #include <memory>
 
 std::unique_ptr<GSRasterBackend> makeFrameQueueBackend(std::unique_ptr<GSRasterBackend> inner);
-bool frameQueueWanted();   // PS2X_FRAME_QUEUE is not 0
+bool frameQueueWanted();   // PS2X_FRAME_QUEUE=1

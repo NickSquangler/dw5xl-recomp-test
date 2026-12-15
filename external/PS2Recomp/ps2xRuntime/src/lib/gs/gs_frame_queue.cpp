@@ -432,8 +432,11 @@ private:
 
 bool frameQueueWanted()
 {
+    // Off by default since 2026-12-15 (owner): holding a battle frame until its record made the window show every
+    // other frame (owner's A/B: 27.9 pictures a second shown twice with it, 4.2 without; worst frame p95 90 vs 37 ms).
+    // PS2X_FRAME_QUEUE=1 turns it on until that is fixed.
     const char *v = std::getenv("PS2X_FRAME_QUEUE");
-    return !(v && v[0] == '0');
+    return v && v[0] == '1';
 }
 
 std::unique_ptr<GSRasterBackend> makeFrameQueueBackend(std::unique_ptr<GSRasterBackend> inner)
