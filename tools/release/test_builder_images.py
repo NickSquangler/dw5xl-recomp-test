@@ -7,12 +7,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+WORKFLOW = REPO / '.github/workflows/build.yml'
+# NickSquangler fork (owner 2026-12-15): the fork has no CI workflows; the checks of build.yml's jobs apply only where
+# the workflow exists (upstream).
+NO_WORKFLOW = 'no .github/workflows/build.yml in this repository (the fork runs no CI)'
 DIGEST = re.compile(r'^ghcr\.io/[a-z0-9-]+/dw5xl-release-(linux|windows)@sha256:[0-9a-f]{64}$')
 
 
 def job_text(name):
     """The lines of one job of build.yml (from its key to the next job key)."""
-    text = (REPO / '.github/workflows/build.yml').read_text()
+    text = WORKFLOW.read_text()
     jobs = re.split(r'^  (?=[a-z][a-z-]*:\s*$)', text.split('\njobs:\n', 1)[1], flags=re.M)
     found = [j for j in jobs if j.startswith(name + ':')]
     if not found:
@@ -29,11 +33,13 @@ class BuilderImages(unittest.TestCase):
         toolchain = (HERE / 'linux-toolchain-image').read_text().strip()
         self.assertTrue(toolchain == 'toolchain' or DIGEST.match(toolchain), toolchain)
 
+    @unittest.skipUnless(WORKFLOW.exists(), NO_WORKFLOW)
     def test_windows_job_runs_in_the_pinned_image(self):
         image = re.search(r'^\s+image:\s*(\S+)\s*$', job_text('windows-build'), re.M)
         self.assertIsNotNone(image, 'windows-build has no container image')
         self.assertEqual(image.group(1), (HERE / 'windows-builder-image').read_text().strip())
 
+    @unittest.skipUnless(WORKFLOW.exists(), NO_WORKFLOW)
     def test_release_jobs_download_nothing(self):
         for job in ('windows-build', 'linux-package'):
             text = job_text(job)
