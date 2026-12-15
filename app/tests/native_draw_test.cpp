@@ -1108,7 +1108,7 @@ void smaaChecks()
     std::vector<uint8_t> vram(4u << 20);
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
     catch (const std::exception &) { return; }
-    const uint32_t fbOff = 0, fbOn = 50, fbSplit = 100, fb2D = 150, fb2DOff = 250;   // (Z at page 200, unused)
+    const uint32_t fbOff = 0, fbOn = 50, fbSplit = 100, fb2D = 150, fb2DOff = 250, fbTaa = 300;   // (Z at page 200, unused)
     const auto frame = [&](uint32_t fb, int aa, bool split, bool scene3D) {
         ps2x::native::Scene::setAntiAliasing(aa);
         GSDrawState s = drawState(fb, 200);
@@ -1151,6 +1151,11 @@ void smaaChecks()
     frame(fbOn, 1, false, true);
     frame(fb2D, 1, false, false);
     b.Flush();
+    // TAA (value 2) fires at the same point: once for the frame, not at the additive 2D sprite before the HUD
+    const uint64_t taaBefore = ps2x::native::counters().taaPasses.load();
+    frame(fbTaa, 2, false, true);
+    b.Flush();
+    const uint64_t taaRuns = ps2x::native::counters().taaPasses.load() - taaBefore;
     ps2x::native::Scene::setAntiAliasing(0);
     std::vector<uint8_t> mem;
     b.SnapshotVram(mem);
@@ -1210,6 +1215,7 @@ void smaaChecks()
     CHECK(alphaChanged == 0u);
     CHECK(menuChanged == 0u);
     CHECK(passesOff == passesBefore);
+    CHECK(taaRuns == 1u);              // TAA: once, at the HUD
     CHECK(passes - passesOff == 1u);   // once, before the HUD (not at the additive effect); not for the 2D-only buffer
 }
 // Issue 101 M3 step 2 (TAA): frames of a grey 3D background (an STQ sprite), a white 3D triangle with long shallow
