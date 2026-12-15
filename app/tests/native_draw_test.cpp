@@ -16,6 +16,7 @@
 #include "gs/gs_texture_png.h"
 #include "gs/gs_texture_replace.h"
 #include "gs/gs_native_renderer.h"   // issue 103 step 3: the texture cache switch
+#include "gs/gs_ui_layer.h"          // issue 103 step 4: the 2D layer
 
 #include <array>
 #include <chrono>
@@ -951,6 +952,279 @@ void blobShadowChecks()
     CHECK(rimOn > 100u);
     ps2x::native::Scene::setShadows(false);
 }
+
+// Issue 103 step 4 (the 2D layer, gs_ui_layer.h), without the GPU:
+// 1. every blend the renderer takes, done on the layer (colour as on the frame buffer, the see-through share by
+//    uiLayerBlend), gives L + T * scene = what the PS2 formula gives on the scene, for any scene colour (three draws in
+//    a row, values that never clamp);
+// 2. the tracker: the layer starts at the first colour-changing 2D draw after 3D, holds every draw after it, and ends
+//    at a clear or a decoded mesh; a buffer filled only by identity copies of a layered one shows it.
+void uiLayerLogicChecks()
+{
+    using ps2x::gs::UiLayerTracker;
+    const auto factor = [](VkBlendFactor f, double alpha) {
+        switch (f)
+        {
+        case VK_BLEND_FACTOR_ZERO: return 0.0;
+        case VK_BLEND_FACTOR_ONE: return 1.0;
+        case VK_BLEND_FACTOR_SRC_ALPHA: return alpha;
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return 1.0 - alpha;
+        default: return -1000.0;   // (not expected: fails the comparison)
+        }
+    };
+    const auto apply = [](VkBlendOp op, double s, double d) {
+        return op == VK_BLEND_OP_ADD ? s + d : op == VK_BLEND_OP_SUBTRACT ? s - d : d - s;   // REVERSE_SUBTRACT
+    };
+    uint32_t taken = 0, exact = 0;
+    for (uint32_t a = 0; a < 3; ++a)
+        for (uint32_t b = 0; b < 3; ++b)
+            for (uint32_t c : {0u, 2u})
+                for (uint32_t d = 0; d < 3; ++d)
+                {
+                    const uint64_t alpha = a | (b << 2) | (c << 4) | (d << 6) | (uint64_t(0x30) << 32);   // FIX 0x30
+                    bool blend = false, writeColor = false;
+                    VkBlendFactor src{}, dst{};
+                    VkBlendOp op{};
+                    if (!ps2x::gs::blendSetupForTest(alpha, blend, writeColor, src, dst, op)) continue;
+                    ++taken;
+                    const ps2x::gs::UiLayerBlend lb = ps2x::gs::uiLayerBlend(blend, src, dst, op);
+                    bool ok = true;
+                    for (double scene : {0.15, 0.6})
+                    {
+                        double ps2 = scene, L = 0.0, T = 1.0;
+                        const double cs[3] = {0.5, 0.25, 0.375}, as[3] = {0.25, 0.75, 0.5};
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            const double C = c == 2u ? 0x30 / 128.0 : as[k];
+                            const double v[3] = {cs[k], ps2, 0.0};   // Cs, Cd, 0
+                            ps2 = (v[a] - v[b]) * C + v[d];
+                            if (!writeColor) continue;
+                            if (!blend) { L = cs[k]; T = 0.0; continue; }   // (the layer's colour replaced, nothing seen through)
+                            // the shader's blending pass: colour Cs, alpha the factor C
+                            L = apply(lb.op, factor(lb.srcColor, C) * cs[k], factor(lb.dstColor, C) * L);
+                            T = apply(lb.op, factor(lb.srcAlpha, C) * 1.0, factor(lb.dstAlpha, C) * T);
+                        }
+                        ok = ok && std::abs(L + T * scene - ps2) < 1e-9;
+                    }
+                    exact += ok;
+                    if (!ok) std::printf("ui layer: ALPHA %llx not exact on the layer\n", (unsigned long long)alpha);
+                }
+    std::printf("ui layer: %u blends taken by the renderer, %u exact on the layer\n", taken, exact);
+    CHECK(taken >= 9u && exact == taken);
+
+    UiLayerTracker t;
+    using R = UiLayerTracker::Role;
+    const auto draw = [](uint32_t fbp, bool mesh, bool fst, bool colour, bool clears) {
+        UiLayerTracker::DrawInfo d;
+        d.fbp = fbp; d.mesh = mesh; d.fst = fst; d.changesColor = colour; d.clears = clears;
+        return d;
+    };
+    const uint32_t P = 56, D = 0;
+    CHECK(t.commit(draw(P, false, false, true, true)) == R::Scene);    // the clear
+    CHECK(t.commit(draw(P, false, true, true, false)) == R::Scene);    // 2D before 3D (a menu)
+    CHECK(t.commit(draw(P, true, false, true, false)) == R::Scene);    // the world
+    CHECK(t.commit(draw(P, false, true, false, false)) == R::Scene);   // 2D that keeps the colour (the Z reset)
+    CHECK(t.peek(draw(P, false, true, true, false)) == R::Start);      // peek changes nothing:
+    CHECK(t.commit(draw(P, false, true, true, false)) == R::Start);    // the HUD starts
+    CHECK(t.active(P));
+    CHECK(t.commit(draw(P, false, true, false, false)) == R::Layer);
+    CHECK(t.commit(draw(P, false, false, true, false)) == R::Scene);   // 3D after it (particles among effects):
+    CHECK(!t.active(P));                                               // the layer ends,
+    CHECK(t.commit(draw(P, false, true, true, false)) == R::Start);    // and starts again at the next 2D draw
+    CHECK(t.commit(draw(D, false, true, true, false)) == R::Scene);    // another buffer: its own state
+    const int32_t full[4] = {0, 0, 255, 191}, half[4] = {0, 0, 127, 191}, rest[4] = {128, 0, 255, 191};
+    int32_t rect[4] = {};
+    t.noteDraw(D, P, true, half);
+    t.noteDraw(D, P, true, rest);
+    CHECK(t.takeCopy(D, rect) == P && rect[0] == 0 && rect[2] == 255 && rect[3] == 191);
+    CHECK(t.takeCopy(D, rect) == ~0u);                                 // nothing new since
+    t.displayed(D);
+    t.noteDraw(D, P, true, full);
+    t.noteDraw(D, ~0u, false, full);                                   // something else drawn over the copy
+    CHECK(t.takeCopy(D, rect) == ~0u);
+    t.displayed(D);
+    t.noteDraw(D, P, false, full);                                     // a copy that moves the picture
+    CHECK(t.takeCopy(D, rect) == ~0u);
+    CHECK(t.commit(draw(P, true, false, true, false)) == R::Scene);    // the next frame's world: the layer ends
+    CHECK(!t.active(P));
+    t.displayed(D);
+    t.noteDraw(D, P, true, full);
+    CHECK(t.takeCopy(D, rect) == ~0u);                                 // a copy of a picture without a layer
+    std::printf("ui layer tracker checks done\n");
+}
+
+// Issue 103 step 4, on the GPU: a frame drawn as a battle frame is (clear, 3D, a HUD of 2D draws: blended, opaque,
+// additive, a Z clip written without colour, a 2D draw behind the 3D; then the copy into the displayed buffer). With
+// the layer (PS2X_UI_LAYER=1) the window's picture must be the PS2's within 2 levels per channel; with mode 2 (the 3D
+// picture alone) exactly the frame drawn without its HUD; a copy that moves the picture by a texel is shown as drawn
+// (no composite) in both modes.
+std::vector<uint8_t> uiFrame(GSVulkanBackend &b, int mode, bool hud, bool shiftedCopy, uint64_t &tick, uint32_t &w, uint32_t &h,
+                             std::vector<uint8_t> *drawn = nullptr)
+{
+    ps2x::gs::setUiLayerMode(mode);
+    const uint32_t P = 50, D = 0, Z = 100;
+    const auto sprite = [&](GSDrawState s, float x0, float y0, float x1, float y1, uint32_t z, uint8_t r, uint8_t g, uint8_t bl,
+                            uint8_t a) {
+        GSPrimitiveBatch p{};
+        p.state = s;
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({x0, y0, z, r, g, bl, a});
+        p.vertices[1] = gsVertex({x1, y1, z, r, g, bl, a});
+        b.Submit(p);
+    };
+    GSDrawState s = drawState(P, Z);
+    s.prim.iip = false;
+    GSDrawState clear = s;
+    clear.context.test = (1ull << 16) | (1ull << 17);   // Z ALWAYS: Z 0 everywhere
+    sprite(clear, 0, 0, 256, 192, 0, 20, 40, 60, 128);
+    GSDrawState tri = s;                                // 3D: perspective (STQ) Gouraud triangles at Z 1000
+    tri.prim.type = GS_PRIM_TRIANGLE;
+    tri.prim.iip = true;
+    for (int k = 0; k < 2; ++k)
+    {
+        GSPrimitiveBatch p{};
+        p.state = tri;
+        p.vertexCount = 3;
+        const StripVertex v[2][3] = {{{20, 20, 1000, 200, 120, 40, 128}, {230, 20, 1000, 40, 160, 200, 128}, {20, 170, 1000, 90, 200, 90, 128}},
+                                     {{230, 20, 1000, 40, 160, 200, 128}, {230, 170, 1000, 220, 220, 220, 128}, {20, 170, 1000, 90, 200, 90, 128}}};
+        for (int i = 0; i < 3; ++i) p.vertices[i] = gsVertex(v[k][i]);
+        b.Submit(p);
+    }
+    if (hud)
+    {
+        GSDrawState h2 = s;                             // 2D (FST), Z test GEQUAL, Z written
+        h2.prim.fst = true;
+        GSDrawState blended = h2;
+        blended.prim.abe = true;
+        blended.context.alpha = 0x44;                   // (Cs - Cd) * As + Cd
+        sprite(blended, 30, 30, 130, 90, 2000, 250, 30, 30, 64);
+        GSDrawState opaque = h2;
+        sprite(opaque, 150, 100, 220, 160, 2000, 10, 200, 10, 128);
+        GSDrawState additive = blended;
+        additive.context.alpha = 0x48;                  // Cs * As + Cd
+        sprite(additive, 60, 70, 200, 110, 2000, 60, 50, 40, 128);
+        // a Z clip: colour kept (Cd), Z 3000 written, then a sprite at Z 2500 hidden where the clip is
+        GSDrawState clip = blended;
+        clip.context.alpha = 0x4A;
+        sprite(clip, 100, 20, 140, 180, 3000, 0, 0, 0, 128);
+        sprite(blended, 80, 40, 180, 60, 2500, 30, 30, 250, 100);
+        sprite(blended, 0, 160, 256, 182, 500, 250, 250, 30, 100);   // behind the 3D: only where the clear is
+    }
+    GSDrawState copy = drawState(D, Z);                 // the present copy: P's texels 1:1 into D, no Z
+    copy.context.test = 0;
+    copy.context.zbuf.zmask = true;
+    copy.prim.tme = true;
+    copy.prim.fst = true;
+    copy.prim.iip = false;
+    copy.context.tex0.tbp0 = P * 32u;
+    copy.context.tex0.tbw = 4;
+    copy.context.tex0.psm = 0;
+    copy.context.tex0.tw = 8;
+    copy.context.tex0.th = 8;
+    copy.context.tex0.tcc = 1;
+    copy.context.tex0.tfx = 1;                          // decal
+    for (int k = 0; k < 4; ++k)
+    {
+        GSPrimitiveBatch p{};
+        p.state = copy;
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        const float x0 = 64.0f * float(k), x1 = x0 + 64.0f;
+        const float du = shiftedCopy ? 1.5f : 0.5f;
+        p.vertices[0] = gsVertex({x0, 0, 0, 128, 128, 128, 128});
+        p.vertices[1] = gsVertex({x1, 192, 0, 128, 128, 128, 128});
+        p.vertices[0].u = uint16_t((x0 + du) * 16.0f); p.vertices[0].v = uint16_t(0.5f * 16.0f);
+        p.vertices[1].u = uint16_t((x1 + du) * 16.0f); p.vertices[1].v = uint16_t(192.5f * 16.0f);
+        b.Submit(p);
+    }
+    b.Flush();
+    const auto present = [&](uint32_t fbp) {
+        GSPresentationRequest show{};
+        show.pmode = 1;                                              // circuit 1
+        show.dispfb1 = (uint64_t(4) << 9) | fbp;                     // FBW 4 (256), CT32
+        show.display1 = (uint64_t(1023) << 32) | (uint64_t(191) << 44) | (uint64_t(3) << 23);   // 256 x 192
+        PresentationFrame f;
+        for (int i = 0; i < 4; ++i)   // (pictures come back a few presents later)
+        {
+            show.vsyncTick = ++tick;
+            f = b.Present(show);
+        }
+        w = f.width;
+        h = f.height;
+        std::vector<uint8_t> out;
+        const uint32_t stride = f.strideBytes ? f.strideBytes : f.width * 4u;
+        for (uint32_t y = 0; y < f.height && !f.pixels.empty(); ++y)
+            for (uint32_t x = 0; x < f.width; ++x)
+                for (int ch = 0; ch < 3; ++ch) out.push_back(f.pixels[size_t(y) * stride + x * 4u + ch]);
+        return out;
+    };
+    // the frame buffer's own picture (the reference: the present copy itself is drawn half a PS2 pixel off at high
+    // resolution, issue 104), then the displayed buffer
+    if (drawn) *drawn = present(P);
+    return present(D);
+}
+
+void uiLayerChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    uint64_t tick = 0;
+    uint32_t w[6] = {}, h[6] = {};
+    uiFrame(b, 0, true, false, tick, w[0], h[0]);   // (the first present sets the pictures' resolution: drawn again)
+    std::vector<uint8_t> ps2, noHud;   // the frame buffer's pictures (with and without the HUD)
+    const std::vector<uint8_t> copied = uiFrame(b, 0, true, false, tick, w[0], h[0], &ps2);
+    const auto before = ps2x::gs::uiLayerTotals();
+    const std::vector<uint8_t> layered = uiFrame(b, 1, true, false, tick, w[1], h[1]);
+    const auto after = ps2x::gs::uiLayerTotals();
+    const std::vector<uint8_t> sceneOnly = uiFrame(b, 2, true, false, tick, w[2], h[2]);
+    uiFrame(b, 0, false, false, tick, w[3], h[3], &noHud);
+    const std::vector<uint8_t> shifted = uiFrame(b, 0, true, true, tick, w[4], h[4]);
+    const std::vector<uint8_t> shiftedLayered = uiFrame(b, 1, true, true, tick, w[5], h[5]);
+    ps2x::gs::setUiLayerMode(0);
+    bool sizes = !ps2.empty() && ps2.size() == copied.size() && ps2.size() == noHud.size();
+    for (int i = 1; i < 6; ++i) sizes = sizes && w[i] == w[0] && h[i] == h[0];
+    if (!sizes)
+        for (int i = 0; i < 6; ++i) std::printf("ui layer: picture %d: %ux%u\n", i, w[i], h[i]);
+    std::printf("ui layer: pictures %ux%u; composites %llu, shown %llu, layer draws %llu, layer draw calls %llu\n", w[0], h[0],
+                (unsigned long long)(after.composites - before.composites), (unsigned long long)(after.shown - before.shown),
+                (unsigned long long)(after.layerDraws - before.layerDraws), (unsigned long long)(after.drawCalls - before.drawCalls));
+    CHECK(sizes);
+    if (!sizes) return;
+    const auto compare = [](const std::vector<uint8_t> &a, const std::vector<uint8_t> &c, uint32_t &differ) {
+        uint32_t worst = 0;
+        differ = 0;
+        for (size_t i = 0; i < a.size(); i += 3)
+        {
+            uint32_t m = 0;
+            for (int ch = 0; ch < 3; ++ch) m = std::max<uint32_t>(m, uint32_t(std::abs(int(a[i + ch]) - int(c[i + ch]))));
+            worst = std::max(worst, m);
+            differ += m != 0;
+        }
+        return worst;
+    };
+    uint32_t dLayer = 0, dScene = 0, dHud = 0, dShift = 0, dCopy = 0;
+    const uint32_t worstCopy = compare(ps2, copied, dCopy);
+    const uint32_t worstLayer = compare(ps2, layered, dLayer);
+    const uint32_t worstScene = compare(sceneOnly, noHud, dScene);
+    const uint32_t worstHud = compare(ps2, noHud, dHud);
+    const uint32_t worstShift = compare(shifted, shiftedLayered, dShift);
+    std::printf("ui layer: layered vs PS2 picture worst %u (%u pixels differ); 3D alone vs the frame without HUD worst %u (%u); "
+                "the HUD changes %u pixels; moved copy with/without the layer worst %u (%u); (without the layer the "
+                "displayed copy differs from the frame buffer's picture: worst %u, %u pixels)\n",
+                worstLayer, dLayer, worstScene, dScene, dHud, worstShift, dShift, worstCopy, dCopy);
+    CHECK(after.composites > before.composites && after.shown > before.shown);
+    CHECK(worstLayer <= 2u);
+    CHECK(dHud > 1000u);                 // the HUD is there
+    CHECK(worstScene == 0u);             // the layer holds all of it, and only it
+    CHECK(worstShift == 0u);             // not a copy of the picture as it is: shown as drawn
+}
 } // namespace
 
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
@@ -1143,13 +1417,16 @@ int main()
 {
 #ifdef _WIN32
     _putenv_s("PS2X_NATIVE_SCENE", "2");
+    _putenv_s("PS2X_GS_SYNCREADBACK", "1");   // issue 103 step 4: pictures read back by the present they belong to
 #else
     setenv("PS2X_NATIVE_SCENE", "2", 1);
+    setenv("PS2X_GS_SYNCREADBACK", "1", 1);
 #endif
     // Issue 101 M2: these cases compare the native renderer with the PS2 path, so texture filtering is OFF (as the
     // PS2); filtering changes perspective-textured pixels on purpose and is checked by replaying a recorded frame.
     ps2x::native::Scene::setTextureFilter(0);
     frontendChecks();
+    uiLayerLogicChecks();
     motionChecks();
     frameQueueChecks();
     worldFromRecordChecks();
@@ -1191,6 +1468,7 @@ int main()
         bounceChecks();
         lineChecks();
         blobShadowChecks();
+        uiLayerChecks();
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

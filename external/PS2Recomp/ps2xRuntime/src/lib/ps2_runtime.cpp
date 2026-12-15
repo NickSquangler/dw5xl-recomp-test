@@ -9,6 +9,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_present_stats.h"
 #include "gs/gs_trace.h"
+#include "gs/gs_ui_layer_mode.h"   // issue 103 step 4 (the [native:ui] line)
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_device_queue.h"
 #include "runtime/ps2_settings.h"
@@ -847,6 +848,18 @@ namespace ps2x_dev
                                      (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load(),
                                      (unsigned long long)n.shownCopies.load(), (unsigned long long)n.shownFromSource.load());
                     }
+#if defined(PS2X_HAS_VULKAN_GS)
+                    if (ps2x::gs::uiLayerMode())   // issue 103 step 4: the 2D layer (PS2X_UI_LAYER; cumulative)
+                    {
+                        const ps2x::gs::UiLayerTotals u = ps2x::gs::uiLayerTotals();
+                        std::fprintf(stderr, "[native:ui] mode=%d started=%llu ended=%llu endedBy3D=%llu draws=%llu groups=%llu "
+                                     "drawCalls=%llu composites=%llu notComposited=%llu shown=%llu\n", ps2x::gs::uiLayerMode(),
+                                     (unsigned long long)u.starts, (unsigned long long)u.ends, (unsigned long long)u.endsBy3D,
+                                     (unsigned long long)u.layerDraws, (unsigned long long)u.groups, (unsigned long long)u.drawCalls,
+                                     (unsigned long long)u.composites, (unsigned long long)u.notComposited,
+                                     (unsigned long long)u.shown);
+                    }
+#endif
                     // issue 103 step 3: the texture cache (cumulative; PS2X_TEXTURE_CACHE=1)
                     if (n.texHits.load() + n.texMisses.load() + n.texStale.load())
                         std::fprintf(stderr, "[native:texcache] hits=%llu new=%llu changed=%llu decodes=%llu evicted=%llu images=%llu mb=%.1f\n",
