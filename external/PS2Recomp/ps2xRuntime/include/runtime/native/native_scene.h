@@ -84,6 +84,9 @@ namespace ps2x::native
     inline const char *const kRefusalNames[] = {"empty", "mesh-shape", "vertex-count", "prim-mix", "frame-format",
                                                 "aa1-pabe-dither-clamp", "date", "z-format", "blend", "texture-format",
                                                 "clut-csm2", "texture-size", "mesh-data"};
+    // Issue 103 A2: names of Counters::WriteBack (who asked for a high-resolution picture to be written back to VRAM)
+    inline const char *const kWriteBackNames[] = {"texture", "gs-draw", "transfer-read", "local-copy", "upload",
+                                                  "display", "cpu-read", "resize", "target", "other"};
     // DW5XL-DEBUG issue 101: where native drawing stops, counted for the [native:path] line of PS2X_STATS
     struct Counters
     {
@@ -153,6 +156,19 @@ namespace ps2x::native
         std::atomic<uint64_t> transfers[3] = {};        // host to local (uploads), local to host (read-backs), local to local
         std::atomic<uint64_t> transferFormats[6] = {};  // CT32, CT24, CT16/16S, 8-bit, 4-bit, other (destination, or source of read-backs)
         std::atomic<uint64_t> clutLoads{0}, cpuVramReads{0};   // palette loads; whole-VRAM reads (snapshots, ReadVram)
+        // Issue 103 A2: pictures written back to VRAM, by who asked (each picture stored counts once; together they
+        // are pictureStores): a draw's texture under a newer picture that is not read from the picture itself, a draw
+        // left to paraLLEl-GS, a local->host transfer, a local->local copy, an upload into a picture, the scanout of
+        // a display buffer without a picture, a CPU read of VRAM (snapshot, ReadVram, CPU display conversion), a
+        // picture re-made at another size/scale/Z buffer, a draw into another
+        // buffer over a picture's pages, anything else (status reads, settings, save states)
+        enum WriteBack : uint32_t
+        {
+            WbTexture, WbGsDraw, WbTransferRead, WbLocalCopy, WbUpload, WbDisplay, WbCpuRead, WbResize,
+            WbTarget, WbOther, WbCount
+        };
+        std::atomic<uint64_t> writeBacks[WbCount] = {};
+        std::atomic<uint64_t> replayRecord{0};   // DW5XL-DEBUG: the record dw5xl_gsrender is replaying (0 in the game)
         std::atomic<uint64_t> shownPicture{0}, shownScanout{0}, shownCpu{0};   // pictures the window got: native, paraLLEl scanout, CPU conversion
         std::atomic<uint64_t> twoCircuits{0}, displayOffsets{0};               // presentations with both circuits / DBX,DBY
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch

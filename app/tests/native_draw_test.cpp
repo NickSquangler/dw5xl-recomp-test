@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -1023,6 +1024,120 @@ void blobShadowChecks()
 }
 } // namespace
 
+// Issue 103 A2: every picture written back to VRAM is counted by who asked for it (one synthetic case each). A
+// picture is drawn natively into buffer A, then one reader comes; only its reason may count, and the reasons together
+// must be pictureStores. Calls that read no VRAM (the window collecting field scanouts, transfer status, the bytes
+// of a read already made) must write nothing back (before the fix the window's collect wrote every picture back).
+void writeBackReasonChecks()
+{
+    using C = ps2x::native::Counters;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fbA = 0, fbB = 50, fbC = 100, zA = 150, zA2 = 200;   // pages
+    const auto sprite = [&](uint32_t fb, uint32_t zbp, uint8_t grey) {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zbp);
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({0, 0, 0, grey, grey, grey, 128});
+        p.vertices[1] = gsVertex({128, 96, 0, grey, grey, grey, 128});
+        return p;
+    };
+    const auto drawA = [&](uint32_t zbp = zA) { b.Submit(sprite(fbA, zbp, 200)); };
+    const auto clean = [&] { std::vector<uint8_t> mem; b.SnapshotVram(mem); };   // every picture written back
+    GSTransferCommand t{};
+    t.bitbltbuf.sbp = fbA * 32u; t.bitbltbuf.sbw = 4; t.bitbltbuf.spsm = 0;
+    t.bitbltbuf.dbp = fbA * 32u; t.bitbltbuf.dbw = 4; t.bitbltbuf.dpsm = 0;
+    t.trxpos.dsax = 4; t.trxpos.dsay = 4;
+    t.trxreg.rrw = 8; t.trxreg.rrh = 8;
+    std::vector<uint8_t> pixels(8u * 8u * 4u, 0x55);
+    struct Case { uint32_t reason; std::function<void()> read; bool none = false; };
+    const std::vector<Case> cases = {
+        // a texture at A's pages, but not A's picture (another buffer width): A reaches VRAM first
+        {C::WbTexture, [&] {
+             GSPrimitiveBatch p = sprite(fbB, zA2, 128);
+             p.state.prim.tme = true;
+             p.state.prim.fst = true;
+             p.state.context.tex0.tbp0 = fbA * 32u; p.state.context.tex0.tbw = 2; p.state.context.tex0.psm = 0;
+             p.state.context.tex0.tw = 7; p.state.context.tex0.th = 7; p.state.context.tex0.tfx = 1;
+             p.vertices[0].u = 0; p.vertices[0].v = 0; p.vertices[1].u = 128 * 16; p.vertices[1].v = 96 * 16;
+             b.Submit(p);
+             b.Flush();
+         }},
+        {C::WbGsDraw, [&] { oldSubmit(b, sprite(fbC, zA2, 50)); }},
+        {C::WbTransferRead, [&] {
+             GSTransferCommand r = t; r.direction = 1;
+             b.BeginTransfer(r);
+         }},
+        // the bytes of a read already made: nothing more (A was drawn again after the read began)
+        {C::WbOther, [&] {
+             std::vector<uint8_t> out(pixels.size());
+             b.ConsumeLocalToHostBytes(out.data(), uint32_t(out.size()));
+         }, true},
+        {C::WbLocalCopy, [&] { GSTransferCommand r = t; r.direction = 2; r.bitbltbuf.dbp = fbC * 32u; b.BeginTransfer(r); }},
+        {C::WbUpload, [&] {
+             GSTransferCommand r = t; r.direction = 0;
+             b.BeginTransfer(r);
+             b.UploadImage(pixels.data(), uint32_t(pixels.size()));
+         }},
+        // A shown as a 16-bit buffer: no picture of it to show, the scanout reads VRAM
+        {C::WbDisplay, [&] {
+             GSPresentationRequest show{};
+             show.pmode = 1;
+             show.dispfb1 = (uint64_t(4) << 9) | (uint64_t(0x02) << 15);   // FBP 0, FBW 4, CT16
+             show.display1 = (uint64_t(2559) << 32) | (uint64_t(191) << 44) | (uint64_t(9) << 23);   // 256 x 192
+             show.vsyncTick = 1;
+             PresentationFrame out;
+             b.PresentInto(show, out);
+         }},
+        {C::WbCpuRead, [&] { (void)b.ReadVram(0, fbA * 32u, 4, 1, 1); }},
+        {C::WbOther, [&] { PresentationFrame out; b.CollectFieldScanouts(out, UINT64_MAX, UINT64_MAX); }, true},
+        {C::WbOther, [&] { (void)b.GetTransferSnapshot(); }, true},
+        // A drawn again with another Z buffer: its picture is made anew (the old one reaches VRAM first)
+        {C::WbResize, [&] { drawA(zA2); b.Flush(); }},
+        // a draw into buffer D at A's base with another width: A's picture reaches VRAM before D's loads from it
+        {C::WbTarget, [&] {
+             GSPrimitiveBatch p = sprite(fbA, zA2, 90);
+             p.state.context.frame.fbw = 2;
+             p.vertices[1] = gsVertex({32, 32, 0, 90, 90, 90, 128});
+             b.Submit(p);
+             b.Flush();
+         }},
+        {C::WbOther, [&] { b.SetResolutionScale(b.GetResolutionScale()); }},   // settings
+    };
+    auto &n = ps2x::native::counters();
+    for (const Case &k : cases)
+    {
+        clean();
+        drawA();
+        b.Flush();   // drawn; the picture stays on the GPU (a flush reads no VRAM)
+        uint64_t before[C::WbCount];
+        for (uint32_t r = 0; r < C::WbCount; ++r) before[r] = n.writeBacks[r].load();
+        const uint64_t storesBefore = n.pictureStores.load();
+        k.read();
+        uint64_t sum = 0, own = 0, others = 0;
+        for (uint32_t r = 0; r < C::WbCount; ++r)
+        {
+            const uint64_t d = n.writeBacks[r].load() - before[r];
+            sum += d;
+            (r == k.reason ? own : others) += d;
+        }
+        std::printf("write-back reason %s%s: %llu pictures written back (others %llu, pictureStores %llu)\n",
+                    ps2x::native::kWriteBackNames[k.reason], k.none ? " (a call that reads no VRAM)" : "",
+                    (unsigned long long)own, (unsigned long long)others,
+                    (unsigned long long)(n.pictureStores.load() - storesBefore));
+        CHECK(k.none ? own == 0u : own >= 1u);
+        CHECK(others == 0u);
+        CHECK(sum == n.pictureStores.load() - storesBefore);
+    }
+}
+
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
 // shine map. The light is placed so that at one pixel the half vector is the normal (N.H = 1): there the highlight
 // must add specularMax * map * N.L * light colour / 128 (within 1); a map of 0, SPECULAR off, or a light behind the
@@ -1201,6 +1316,14 @@ void specularChecks()
     fs::remove_all(root, ec);
 }
 
+// The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
+// Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
+bool vulkanAvailable()
+{
+    try { GSVulkanBackend probe; return true; }
+    catch (const std::exception &e) { std::printf("SKIP Vulkan part: %s\n", e.what()); return false; }
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -1218,7 +1341,7 @@ int main()
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);
-    if (vulkanChecks(false, false))
+    if (vulkanAvailable() && vulkanChecks(false, false))
     {
         vulkanChecks(true, false);
         vulkanChecks(true, true);
@@ -1254,6 +1377,7 @@ int main()
         effectViewChecks();   // issue 105 (A1)
         lineChecks();
         blobShadowChecks();
+        writeBackReasonChecks();   // issue 103 A2
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();
