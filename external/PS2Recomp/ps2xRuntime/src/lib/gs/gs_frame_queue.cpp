@@ -3,12 +3,16 @@
 #include "runtime/native/native_scene.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cfenv>
+#include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -80,14 +84,42 @@ struct CallSync { GSSyncReason reason; };
 using Call = std::variant<CallSubmit, CallNative, CallClut, CallTransfer, CallUpload, CallFlush, CallTextureFlush, CallSync>;
 struct Queued { Call call; int round; };
 
+// Held calls handed to the renderer: a whole game frame (with its record) or, when something needs results now, the
+// calls held so far. `first` numbers its first call in the order of all handed-over calls.
+struct Work
+{
+    bool frame = false;
+    GSGameFrame record{};
+    std::vector<Queued> calls;
+    std::bitset<512> writes;
+    uint64_t first = 0;
+};
+
+// Issue 103 Addendum A1 option 1 (RT64-style): while a battle frame is collected, the pictures (Present, PresentInto,
+// SubmitFieldScanout, Sync(Presentation)) go to the renderer at once and show what it has drawn: the last finished
+// picture. Only draws and what must stay in order with them wait for the frame record; then the frame goes whole to the
+// queue's render thread (one frame drawn while the next is collected), so the GS worker never draws a frame in one
+// burst. A picture waits only for a handed-over frame's writes to the pages it shows (never shown half drawn).
 class FrameQueueBackend final : public GSRasterBackend
 {
 public:
-    explicit FrameQueueBackend(std::unique_ptr<GSRasterBackend> inner) : m_inner(std::move(inner)) {}
+    FrameQueueBackend(std::unique_ptr<GSRasterBackend> inner, bool renderThread)
+        : m_inner(std::move(inner)), m_threaded(renderThread) {}
     ~FrameQueueBackend() override
     {
-        std::unique_lock<std::mutex> lock(m_mutex);
-        split(lock, [] {});
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            drain(lock, [] {});
+        }
+        if (m_thread.joinable())
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_quit = true;
+            }
+            m_cv.notify_all();
+            m_thread.join();
+        }
     }
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override { direct(true, [&] { m_inner->Initialize(vram, vramSize); }); }
@@ -131,20 +163,29 @@ public:
             return;
         }
         m_recordTick = m_lastTick;
-        std::vector<Queued> calls;
-        calls.swap(m_queue);
+        Work work;
+        work.frame = true;
+        work.record = frame;
+        work.calls.swap(m_queue);
+        work.writes = m_writes;
         m_writes.reset();
-        std::unique_lock<std::mutex> order(m_order);
-        lock.unlock();
         ++ps2x::native::counters().framesCollected;
-        // the record first: the renderer knows the frame's camera before its draws
-        m_inner->EndGameFrame(frame);
-        std::vector<const GSNativeDraw *> meshes;
-        for (const Queued &q : calls)
-            if (const auto *n = std::get_if<CallNative>(&q.call)) meshes.push_back(&n->draw);
-        m_inner->BeginCollectedFrame(frame, meshes);
-        replay(calls);
-        m_inner->EndCollectedFrame();
+        if (!m_threaded)
+        {
+            work.first = m_handedOff;
+            m_handedOff += work.calls.size();
+            std::unique_lock<std::mutex> order(m_order);
+            lock.unlock();
+            runWork(work, false);
+            return;
+        }
+        // one frame drawn while the next is collected: the previous one must be finished first
+        if (!m_pending.empty())
+        {
+            ++ps2x::native::counters().recordWaits;
+            m_cv.wait(lock, [this] { return m_pending.empty(); });
+        }
+        handOff(std::move(work));
     }
 
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
@@ -159,8 +200,8 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         if (command.direction == 1u)   // a read-back: the frame's work so far must be in VRAM first
         {
-            ++ps2x::native::counters().splitByRead;
-            split(lock, [&] { m_inner->BeginTransfer(command); });
+            if (m_collecting && !m_queue.empty()) ++ps2x::native::counters().splitByRead;
+            drain(lock, [&] { m_inner->BeginTransfer(command); });
             return;
         }
         if (m_collecting)
@@ -205,28 +246,27 @@ public:
         if (reason == GSSyncReason::Finish && m_collecting) { push(CallSync{reason}); return; }
         if (reason == GSSyncReason::Presentation)
         {
-            // before a picture is shown (PresentInto follows): only the displayed pages must be complete, which
-            // the presentation itself checks; the inner sync works on what it has
-            forward(lock, [&] { m_inner->Sync(reason); });
+            // before a picture is shown (PresentInto follows): a display call, it waits for nothing held
+            display(lock, [&] { m_inner->Sync(reason); });
             return;
         }
         if (m_collecting && !m_queue.empty()) ++(reason == GSSyncReason::Reset ? ps2x::native::counters().splitOther
                                                                                   : ps2x::native::counters().splitByRead);
         if (reason == GSSyncReason::Reset) stopCollecting();
-        split(lock, [&] { m_inner->Sync(reason); });
+        drain(lock, [&] { m_inner->Sync(reason); });
     }
 
     PresentationFrame Present(const GSPresentationRequest &request) override
     {
         PresentationFrame frame;
-        present(request, [&] { frame = m_inner->Present(request); });
+        present(request, [&](const GSPresentationRequest &r) { frame = m_inner->Present(r); });
         return frame;
     }
 
     bool PresentInto(const GSPresentationRequest &request, PresentationFrame &out) override
     {
         bool updated = false;
-        present(request, [&] { updated = m_inner->PresentInto(request, out); });
+        present(request, [&](const GSPresentationRequest &r) { updated = m_inner->PresentInto(r, out); });
         return updated;
     }
 
@@ -241,7 +281,7 @@ public:
     bool SubmitFieldScanout(const GSPresentationRequest &request) override
     {
         bool submitted = false;
-        present(request, [&] { submitted = m_inner->SubmitFieldScanout(request); });
+        present(request, [&](const GSPresentationRequest &r) { submitted = m_inner->SubmitFieldScanout(r); });
         return submitted;
     }
 
@@ -255,7 +295,7 @@ public:
         bool cleared = false;
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_collecting && !m_queue.empty()) ++ps2x::native::counters().splitOther;
-        split(lock, [&] { cleared = m_inner->ClearFramebuffer(context, rgba); });
+        drain(lock, [&] { cleared = m_inner->ClearFramebuffer(context, rgba); });
         return cleared;
     }
 
@@ -303,32 +343,51 @@ private:
         ++ps2x::native::counters().collectedCalls;
     }
 
-    // The inner backend sees every call in the order the GS front end made them: each call to it holds m_order,
-    // taken while m_mutex is held, so a replay of earlier work (another thread) finishes first.
+    // Every call the inner backend gets holds m_order. Calls in stream order (draws when not collecting, reads, the
+    // held work) first wait until everything handed over is drawn; m_order is taken while m_mutex is held, so a call
+    // made later on another thread comes later.
+    void waitDrawn(std::unique_lock<std::mutex> &lock, uint64_t upTo)
+    {
+        if (!m_threaded || m_done.load() >= upTo) return;   // inline: drawn by whoever holds m_order
+        ++m_waiters;
+        m_cv.wait(lock, [&] { return m_done.load() >= upTo; });
+        --m_waiters;
+    }
+
     template <class F> void forward(std::unique_lock<std::mutex> &lock, F &&call)
     {
+        waitDrawn(lock, m_handedOff);
         std::unique_lock<std::mutex> order(m_order);
         lock.unlock();
         call();
     }
 
-    // The queue drawn (not as a whole game frame), then `call` (if any).
-    template <class F> void split(std::unique_lock<std::mutex> &lock, F &&call)
+    // What needs results now: the held calls drawn (not as a whole game frame), then `call`.
+    template <class F> void drain(std::unique_lock<std::mutex> &lock, F &&call)
     {
-        std::vector<Queued> calls;
-        calls.swap(m_queue);
+        Work work;
+        work.calls.swap(m_queue);
+        work.writes = m_writes;
         m_writes.reset();
-        std::unique_lock<std::mutex> order(m_order);
-        lock.unlock();
-        replay(calls);
-        call();
+        if (!m_threaded)
+        {
+            work.first = m_handedOff;
+            m_handedOff += work.calls.size();
+            std::unique_lock<std::mutex> order(m_order);
+            lock.unlock();
+            runWork(work, false);
+            call();
+            return;
+        }
+        if (!work.calls.empty()) handOff(std::move(work));
+        forward(lock, call);
     }
 
     template <class F> void read(F &&call)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_collecting && !m_queue.empty()) ++ps2x::native::counters().splitByRead;
-        split(lock, call);
+        drain(lock, call);
     }
 
     template <class F> void direct(bool stop, F &&call)
@@ -336,12 +395,27 @@ private:
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_collecting && !m_queue.empty()) ++ps2x::native::counters().splitOther;
         if (stop) stopCollecting();
-        split(lock, call);
+        drain(lock, call);
     }
 
-    // A picture shown: when it reads pages the queued work writes, the work is drawn first (a split); when several
-    // fields pass without a record, collecting stops (another screen). Otherwise the picture is shown at once and
-    // the frame stays collected.
+    // A display call: to the renderer at once, between two of the render thread's calls (it gives way).
+    template <class F> void display(std::unique_lock<std::mutex> &lock, F &&call)
+    {
+        ++m_displayWaiting;
+        lock.unlock();
+        {
+            std::lock_guard<std::mutex> order(m_order);
+            call();
+        }
+        --m_displayWaiting;
+        std::lock_guard<std::mutex> relock(m_mutex);
+        m_cv.notify_all();
+    }
+
+    // A picture: shown at once from what the renderer has drawn. When several fields pass without a record (another
+    // screen), collecting stops and the held calls are drawn first. While held calls write the shown pages, the window
+    // keeps the last finished picture: the field it was drawn for is the front end's stamp as of the last record. It
+    // waits only for frames already handed to the render thread that write the shown pages.
     template <class F> void present(const GSPresentationRequest &request, F &&call)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -350,31 +424,32 @@ private:
         {
             ++ps2x::native::counters().collectStops;
             stopCollecting();
-            split(lock, call);
+            drain(lock, [&] { call(request); });
             return;
         }
-        const std::bitset<512> shown = m_collecting && !m_queue.empty() ? displayPages(request) : std::bitset<512>{};
-        if ((shown & m_writes).any())
+        GSPresentationRequest shownRequest = request;
+        if (m_collecting && (!m_queue.empty() || !m_pending.empty()))
         {
-            // only the held calls up to the last one that writes the shown pages are drawn first (DW5: the copy of
-            // the finished picture into the shown buffer, sent after the frame record); the rest stays held
-            size_t last = 0;
-            for (size_t i = 0; i < m_queue.size(); ++i)
-                if ((writes(m_queue[i].call) & shown).any()) last = i + 1;
-            std::vector<Queued> head(std::make_move_iterator(m_queue.begin()),
-                                     std::make_move_iterator(m_queue.begin() + std::ptrdiff_t(last)));
-            m_queue.erase(m_queue.begin(), m_queue.begin() + std::ptrdiff_t(last));
-            m_writes.reset();
-            for (const Queued &q : m_queue) m_writes |= writes(q.call);
-            if (std::any_of(head.begin(), head.end(), [](const Queued &q) { return std::holds_alternative<CallNative>(q.call); }))
-                ++ps2x::native::counters().splitByDisplay;   // a frame's own batches drawn early: a real split
-            std::unique_lock<std::mutex> order(m_order);
-            lock.unlock();
-            replay(head);
-            call();
-            return;
+            const std::bitset<512> shown = displayPages(request);
+            if ((shown & m_writes).any())
+            {
+                ++ps2x::native::counters().picturesAhead;
+                shownRequest.fieldTarget = request.fieldTargetAtRecord;
+            }
+            uint64_t upTo = 0;
+            for (const Work &work : m_pending)
+            {
+                if (!(work.writes & shown).any()) continue;
+                for (size_t i = work.calls.size(); i-- > 0;)
+                    if ((writes(work.calls[i].call) & shown).any()) { upTo = std::max<uint64_t>(upTo, work.first + i + 1u); break; }
+            }
+            if (m_done.load() < upTo)
+            {
+                ++ps2x::native::counters().pictureWaits;
+                waitDrawn(lock, upTo);
+            }
         }
-        forward(lock, call);
+        display(lock, [&] { call(shownRequest); });
     }
 
     static std::bitset<512> writes(const Call &call)
@@ -396,15 +471,81 @@ private:
 
     void stopCollecting() { m_collecting = false; }
 
-    void replay(const std::vector<Queued> &calls)
+    // To the render thread (m_mutex held); started on first use.
+    void handOff(Work &&work)
     {
-        const int saved = std::fegetround();
-        for (const Queued &q : calls)
+        work.first = m_handedOff;
+        m_handedOff += work.calls.size() + 1u;   // + 1: the work's end (EndCollectedFrame), so a wait covers it
+        m_pending.push_back(std::move(work));
+        if (!m_thread.joinable()) m_thread = std::thread([this] { renderLoop(); });
+        m_cv.notify_all();
+    }
+
+    void renderLoop()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        for (;;)
         {
-            std::fesetround(q.round);
-            std::visit([this](const auto &c) { run(c); }, q.call);
+            m_cv.wait(lock, [this] { return m_quit || !m_pending.empty(); });
+            if (m_pending.empty()) return;
+            Work &work = m_pending.front();   // stays (a deque keeps references) until drawn: pictures look at it
+            lock.unlock();
+            runWork(work, true);
+            lock.lock();
+            m_pending.pop_front();
+            m_cv.notify_all();
+        }
+    }
+
+    // Draws one work item. On the render thread (`threaded`) each call takes m_order on its own and gives way to a
+    // waiting display call; m_done counts the calls drawn (and the end). Inline, m_order is already held.
+    void runWork(const Work &work, bool threaded)
+    {
+        const auto step = [&](auto &&f) {
+            if (threaded)
+            {
+                if (m_displayWaiting.load())
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_cv.wait(lock, [this] { return m_displayWaiting.load() == 0; });
+                }
+                std::lock_guard<std::mutex> order(m_order);
+                f();
+            }
+            else
+                f();
+        };
+        const auto drawn = [&] {
+            ++m_done;
+            if (threaded && m_waiters.load())
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_cv.notify_all();
+            }
+        };
+        std::vector<const GSNativeDraw *> meshes;
+        if (work.frame)
+        {
+            for (const Queued &q : work.calls)
+                if (const auto *n = std::get_if<CallNative>(&q.call)) meshes.push_back(&n->draw);
+            // the record first: the renderer knows the frame's camera before its draws
+            step([&] {
+                m_inner->EndGameFrame(work.record);
+                m_inner->BeginCollectedFrame(work.record, meshes);
+            });
+        }
+        const int saved = std::fegetround();
+        for (const Queued &q : work.calls)
+        {
+            step([&] {
+                std::fesetround(q.round);
+                std::visit([this](const auto &c) { run(c); }, q.call);
+            });
+            drawn();
         }
         std::fesetround(saved);
+        if (work.frame) step([&] { m_inner->EndCollectedFrame(); });
+        if (threaded) drawn();   // the end (handOff counted it)
     }
     void run(const CallSubmit &c) { m_inner->Submit(c.batch); }
     void run(const CallNative &c)
@@ -422,9 +563,17 @@ private:
 
     static constexpr uint64_t kFieldsWithoutRecord = 4;
     std::unique_ptr<GSRasterBackend> m_inner;
+    const bool m_threaded;
     std::mutex m_mutex, m_order;
-    std::vector<Queued> m_queue;
-    std::bitset<512> m_writes;
+    std::condition_variable m_cv;   // with m_mutex: work handed over or drawn, display calls done, quit
+    std::vector<Queued> m_queue;    // the frame being collected
+    std::bitset<512> m_writes;      // the pages it writes
+    std::deque<Work> m_pending;     // handed to the render thread, not yet drawn (the front one being drawn)
+    uint64_t m_handedOff = 0;       // calls handed over so far (with each work's end)
+    std::atomic<uint64_t> m_done{0};
+    std::atomic<int> m_waiters{0}, m_displayWaiting{0};
+    std::thread m_thread;
+    bool m_quit = false;
     bool m_collecting = false;
     uint64_t m_lastTick = 0, m_recordTick = 0;
 };
@@ -434,12 +583,20 @@ bool frameQueueWanted()
 {
     // Off by default since 2026-12-15 (owner): holding a battle frame until its record made the window show every
     // other frame (owner's A/B: 27.9 pictures a second shown twice with it, 4.2 without; worst frame p95 90 vs 37 ms).
-    // PS2X_FRAME_QUEUE=1 turns it on until that is fixed.
+    // Issue 103 A1 (second try, RT64-style: pictures pass, the frame is drawn on a render thread) stays off until the
+    // owner's timing; PS2X_FRAME_QUEUE=1 turns it on.
     const char *v = std::getenv("PS2X_FRAME_QUEUE");
     return v && v[0] == '1';
 }
 
-std::unique_ptr<GSRasterBackend> makeFrameQueueBackend(std::unique_ptr<GSRasterBackend> inner)
+bool frameQueueThreadWanted()
 {
-    return std::make_unique<FrameQueueBackend>(std::move(inner));
+    // PS2X_FRAME_QUEUE_THREAD=0: held frames drawn on the thread that sends the record (as before A1), for comparisons
+    const char *v = std::getenv("PS2X_FRAME_QUEUE_THREAD");
+    return !(v && v[0] == '0');
+}
+
+std::unique_ptr<GSRasterBackend> makeFrameQueueBackend(std::unique_ptr<GSRasterBackend> inner, bool renderThread)
+{
+    return std::make_unique<FrameQueueBackend>(std::move(inner), renderThread);
 }

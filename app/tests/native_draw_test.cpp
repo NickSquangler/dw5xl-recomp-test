@@ -11,6 +11,7 @@
 #include "gs/gs_record_format.h"
 #include "gs/gs_native_renderer.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include <string>
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 #include "gs/gs_texture_png.h"
@@ -732,6 +733,11 @@ struct LogBackend final : GSRasterBackend
     void TextureFlush() override { log.push_back("texflush"); }
     void Sync(GSSyncReason) override { log.push_back("sync"); }
     PresentationFrame Present(const GSPresentationRequest &) override { log.push_back("present"); return {}; }
+    bool SubmitFieldScanout(const GSPresentationRequest &r) override
+    {
+        log.push_back("scanout" + std::to_string(r.vsyncTick) + (r.fieldTarget >= 0 ? "f" + std::to_string(r.fieldTarget) : ""));
+        return true;
+    }
     bool ClearFramebuffer(const GSContext &, uint32_t) override { log.push_back("clear"); return true; }
     uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { log.push_back("consume"); return 0; }
     uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { const_cast<LogBackend *>(this)->log.push_back("read"); return 0; }
@@ -751,7 +757,7 @@ void frameQueueChecks()
 {
     auto inner = std::make_unique<LogBackend>();
     LogBackend *log = inner.get();
-    auto queue = makeFrameQueueBackend(std::move(inner));
+    auto queue = makeFrameQueueBackend(std::move(inner), false);   // held frames drawn inline: the log in call order
     const auto batch = [](uint32_t fbp) {
         GSPrimitiveBatch b{};
         b.state.context.frame.fbp = fbp;
@@ -793,18 +799,14 @@ void frameQueueChecks()
     PresentationFrame out;
     queue->PresentInto(show, out);
     CHECK(joined(log->log) == "present");
-    // ... from the buffer the held frame draws into: the frame first (a split)
+    // ... from the buffer the held frame draws into: also at once (issue 103 A1 option 1: the window shows the last
+    // finished picture; the frame stays held until its record), then a read: the held work first
     show.dispfb1 = (uint64_t(8) << 9) | 0x80u;
     queue->PresentInto(show, out);
-    CHECK(joined(log->log) == "present,submit128,present");
-    log->log.clear();
-    // ... only up to the last call that writes it: later work (the next frame's) stays held
-    queue->Submit(batch(0x80));
+    CHECK(joined(log->log) == "present,present");
     queue->Submit(batch(0x40));
-    queue->PresentInto(show, out);
-    CHECK(joined(log->log) == "submit128,present");
     (void)queue->ReadVram(0, 0, 8, 0, 0);
-    CHECK(joined(log->log) == "submit128,present,submit64,read");
+    CHECK(joined(log->log) == "present,present,submit128,submit64,read");
     log->log.clear();
     // a read: the held work first
     queue->Submit(batch(0x40));
@@ -819,6 +821,70 @@ void frameQueueChecks()
     queue->Submit(batch(0x40));
     CHECK(joined(log->log) == "submit64,present,submit64");
     std::printf("frame queue checks done\n");
+}
+
+// Issue 103 Addendum A1 option 1 (RT64-style): pictures pass straight through while a frame is collected (the
+// window keeps the last finished picture); the frame's draws reach the renderer only after its record, on the
+// queue's render thread; a picture waits only for a handed-over frame's writes to the shown buffer; a read releases
+// everything in order. The stream as DW5 sends it: draws into a work buffer, the record, the copy into the shown
+// buffer, the next frame's draws; a field's picture between any of them.
+void frameQueueDisplayChecks(bool renderThread)
+{
+    std::printf("frame queue display checks, %s\n", renderThread ? "render thread" : "inline");
+    auto inner = std::make_unique<LogBackend>();
+    LogBackend *log = inner.get();
+    auto queue = makeFrameQueueBackend(std::move(inner), renderThread);
+    const auto batch = [](uint32_t fbp) {
+        GSPrimitiveBatch b{};
+        b.state.context.frame.fbp = fbp;
+        b.state.context.frame.fbw = 8;
+        b.state.context.scissor = {0, 511, 0, 223};
+        b.vertexCount = 3;
+        return b;
+    };
+    GSPresentationRequest show{};
+    show.pmode = 1;                                        // circuit 1: FBP 0, FBW 8, CT32, 512 x 224
+    show.dispfb1 = (uint64_t(8) << 9);
+    show.display1 = (uint64_t(2559) << 32) | (uint64_t(447) << 44) | (uint64_t(4) << 23);
+    PresentationFrame out;
+    GSGameFrame record;
+    record.id = 1;
+    queue->EndGameFrame(record);                           // the first record: collecting from here
+    queue->Submit(batch(0x80));                            // frame 2's draws (work buffer)
+    show.vsyncTick = 1;
+    queue->SubmitFieldScanout(show);                       // a field ends: its picture at once
+    CHECK(joined(log->log) == "record1,scanout1");
+    queue->Submit(batch(0));                               // the copy of frame 1 into the shown buffer
+    show.vsyncTick = 2;
+    show.fieldTarget = 1;                                  // the front end's stamp: the newest (held) copy's field
+    show.fieldTargetAtRecord = 0;                          // ... and as of the last record
+    queue->SubmitFieldScanout(show);                       // still at once: the held copy is not drawn early
+    show.fieldTargetAtRecord = -1;
+    show.fieldTarget = -1;
+    queue->Submit(batch(0x80));
+    show.vsyncTick = 3;
+    queue->PresentInto(show, out);
+    // every picture forwarded at once and in order, none of the held draws; the field of what the renderer has
+    CHECK(joined(log->log) == "record1,scanout1,scanout2f0,present");
+    std::printf("frame queue (display): before the record: %s\n", joined(log->log).c_str());
+    record.id = 2;
+    queue->EndGameFrame(record);                           // frame 2 handed over whole
+    show.vsyncTick = 4;
+    queue->SubmitFieldScanout(show);                       // must not show the shown buffer before the copy is drawn
+    queue->Submit(batch(0x40));                            // frame 3, held
+    (void)queue->ReadVram(0, 0, 8, 0, 0);                  // a read: everything first, in order
+    std::vector<std::string> rest;
+    size_t scanout = SIZE_MAX, copy = SIZE_MAX;
+    for (size_t i = 0; i < log->log.size(); ++i)
+    {
+        if (log->log[i] == "scanout4") { scanout = i; continue; }
+        if (log->log[i] == "submit0") copy = i;
+        rest.push_back(log->log[i]);
+    }
+    std::printf("frame queue (display): after the record and a read: %s\n", joined(log->log).c_str());
+    CHECK(joined(rest) == "record1,scanout1,scanout2f0,present,record2,begin2/0,submit128,submit0,submit128,end,submit64,read");
+    CHECK(scanout != SIZE_MAX && copy != SIZE_MAX && scanout > copy);
+    std::printf("frame queue display checks done\n");
 }
 
 // Issue 103 step 1: world-to-view from the game's screen matrix and a batch's projection
@@ -1316,6 +1382,83 @@ void specularChecks()
     fs::remove_all(root, ec);
 }
 
+// Issue 103 (A4): pipelines built during play are counted where they are built. The first draw of a new state builds
+// the renderer's pipelines on the drawing thread (counted for the renderer, timed); the same draw again builds none.
+// With a pipeline cache file (PS2X_PIPELINE_CACHE_DIR), a second device's same draw is counted again, and every build
+// is sorted into cache hit, miss or unknown.
+static void setEnv(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1); else unsetenv(name);
+#endif
+}
+void pipelineChecks()
+{
+    using namespace ps2x::vkpipe;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    const auto cacheDir = std::filesystem::temp_directory_path() / "dw5xl_native_draw_pipelines";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    setEnv("PS2X_PIPELINE_CACHE_DIR", cacheDir.string().c_str());
+    Counts firstRun[2], secondDraw[2];
+    for (int run = 0; run < 2; ++run)   // run 1: a new device, the cache file run 0 saved
+    {
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr); return; }
+        const auto draw = [&] {
+            GSPrimitiveBatch p{};
+            p.state = drawState(0, 100);
+            p.state.context.test = 0;
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.iip = true;
+            p.vertexCount = 3;
+            p.vertices[0] = gsVertex({20, 20, 0, 200, 40, 40, 128});
+            p.vertices[1] = gsVertex({180, 30, 0, 40, 200, 40, 128});
+            p.vertices[2] = gsVertex({60, 150, 0, 40, 40, 200, 128});
+            b.Submit(p);
+            b.Flush();
+            std::vector<uint8_t> mem;
+            b.SnapshotVram(mem);   // the draw has run
+        };
+        const Report r0 = totals();
+        draw();
+        const Report r1 = totals();
+        draw();
+        const Report r2 = totals();
+        const auto delta = [](const Counts &a, const Counts &b) {
+            Counts d;
+            d.built = b.built - a.built; d.hits = b.hits - a.hits; d.misses = b.misses - a.misses;
+            d.unknown = b.unknown - a.unknown; d.ns = b.ns - a.ns; d.maxNs = b.maxNs;
+            return d;
+        };
+        firstRun[run] = delta(r0.by[Renderer], r1.by[Renderer]);
+        secondDraw[run] = delta(r1.by[Renderer], r2.by[Renderer]);
+        std::printf("pipelines (run %d, cache file %s): first draw built %llu (hit/miss/unknown %llu/%llu/%llu, %.2f ms), "
+                    "same draw again %llu; other threads %llu\n", run, run ? "saved by run 0" : "new",
+                    (unsigned long long)firstRun[run].built, (unsigned long long)firstRun[run].hits,
+                    (unsigned long long)firstRun[run].misses, (unsigned long long)firstRun[run].unknown,
+                    firstRun[run].ns / 1e6, (unsigned long long)secondDraw[run].built,
+                    (unsigned long long)(r2.by[Other].built - r0.by[Other].built));
+        CHECK(firstRun[run].built > 0u);                       // the new state's pipelines, counted for the renderer
+        CHECK(firstRun[run].ns > 0u && r1.by[Renderer].maxNs > 0u);
+        CHECK(firstRun[run].hits + firstRun[run].misses + firstRun[run].unknown == firstRun[run].built);
+        CHECK(secondDraw[run].built == 0u);                    // nothing new: no pipeline built
+        CHECK(r2.by[Other].built == r0.by[Other].built);       // this thread is the renderer's
+    }
+    CHECK(firstRun[1].built == firstRun[0].built);   // a new device builds the same pipelines again (from the cache)
+    CHECK(std::filesystem::exists(cacheDir / "vulkan-pipelines-renderer.bin"));
+    setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr);
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
 // The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
 // Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
 bool vulkanAvailable()
@@ -1337,6 +1480,8 @@ int main()
     frontendChecks();
     motionChecks();
     frameQueueChecks();
+    frameQueueDisplayChecks(true);
+    frameQueueDisplayChecks(false);
     worldFromRecordChecks();
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
@@ -1378,6 +1523,7 @@ int main()
         lineChecks();
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
+        pipelineChecks();   // issue 103 (A4)
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

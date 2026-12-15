@@ -5,6 +5,8 @@
 #include "../gs/gs_gpu_picture.h"
 #include "../gs/gs_vulkan_share.h"
 #include "../gs/vulkan_pipeline_cache.h"
+#include "../gs/vulkan_pipeline_hooks.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include <map>
 #include <unordered_map>
 #include "runtime/host_window.h"
@@ -143,6 +145,8 @@ VKAPI_ATTR VkResult VKAPI_CALL lockedDeviceWaitIdle(VkDevice device)
 PFN_vkVoidFunction imguiLoad(const char *name, void *instance)
 {
     const PFN_vkVoidFunction f = vkGetInstanceProcAddr(static_cast<VkInstance>(instance), name);
+    // issue 103 (A4): ImGui's pipeline (made at the first overlay frame) is counted with the others
+    if (f && std::strcmp(name, "vkCreateGraphicsPipelines") == 0) return ps2x::vkpipe::wrapOverlayCreateGraphicsPipelines(f);
     if (!g_imguiQueueLock || !f) return f;
     if (std::strcmp(name, "vkQueueSubmit") == 0)
     {
@@ -369,6 +373,7 @@ bool canPresentOn(const GSVulkanShare &share, SDL_Window *window)
 
 bool SdlPresenter::init(SDL_Window *window, bool vsync, std::shared_ptr<GSVulkanShare> share)
 {
+    ps2x::vkpipe::Scope pipelineScope(ps2x::vkpipe::Window);   // issue 103 (A4)
     if (!Vulkan::Context::init_loader(nullptr)) return false;
     impl->platform.window = window;
     impl->window = window;
@@ -398,6 +403,7 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync, std::shared_ptr<GSVulkan
         std::fprintf(stderr, "[window:sdl] Vulkan device could not be created\n");
         return false;
     }
+    ps2x::vkpipe::install(impl->wsi.get_context());   // issue 103 (A4): a device of its own (shared: already there)
     impl->platform.vulkanSurface = false;   // the context's probe surface does not count: which swapchain is used
     if (!impl->wsi.init_surface_swapchain())
     {
@@ -408,7 +414,8 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync, std::shared_ptr<GSVulkan
                                                                  : (std::string("a Vulkan device of its own (") + why + ")").c_str());
     auto &device = impl->wsi.get_device();
     const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
-    impl->pipelineCache = !(software && software[0] == '1');   // not for tests and tools on CPU drivers
+    // not for tests and tools on CPU drivers, unless PS2X_PIPELINE_CACHE_DIR names a folder for it (issue 103 A4)
+    impl->pipelineCache = !(software && software[0] == '1') || ps2x::vulkan_cache::explicitDir();
     if (impl->pipelineCache) ps2x::vulkan_cache::load(device, "vulkan-pipelines-window.bin");   // issue 101 (perf)
     Vulkan::ResourceLayout vl{}, fl{};
     vl.push_constant_size = 8;
@@ -436,6 +443,7 @@ uint64_t SdlPresenter::vulkanDevice() const
 
 bool SdlPresenter::receive(GpuSharedPicture &shared)
 {
+    ps2x::vkpipe::Scope pipelineScope(ps2x::vkpipe::Window);   // issue 103 (A4)
     // Issue 103 step 2: the picture is an image of the same VkDevice, written by the renderer's copy, which has
     // finished (the caller saw its fence) and left it in TRANSFER_SRC_OPTIMAL; copied into the window's own image.
     if (!impl->sharedDevice || !shared.image)
@@ -470,6 +478,7 @@ bool SdlPresenter::receive(GpuSharedPicture &shared)
 
 bool SdlPresenter::readPicture(std::vector<uint8_t> &rgba, uint32_t &width, uint32_t &height)
 {
+    ps2x::vkpipe::Scope pipelineScope(ps2x::vkpipe::Window);   // issue 103 (A4)
     if (!impl->picture)
         return false;
     auto &device = impl->wsi.get_device();
@@ -509,6 +518,7 @@ void SdlPresenter::setPresentMode(int mode)
 void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t imageHeight, uint32_t sourceWidth,
                            uint32_t sourceHeight, const float rect[4], bool smooth)
 {
+    ps2x::vkpipe::Scope pipelineScope(ps2x::vkpipe::Window);   // issue 103 (A4): the window's draws and ImGui's
     impl->platform.checkSize();
     if (!impl->wsi.begin_frame()) return;
     auto &device = impl->wsi.get_device();

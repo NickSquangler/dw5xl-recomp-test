@@ -7,6 +7,8 @@
 #include "gs_texture_replace.h"
 #include "gs_native_renderer.h"
 #include "vulkan_pipeline_cache.h"
+#include "vulkan_pipeline_hooks.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include "gs_vulkan_share.h"
 #include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
@@ -109,6 +111,7 @@ struct GSVulkanBackend::Impl
             if (!handle->init_instance_and_device(nullptr, 0, nullptr, 0, flags))
                 throw std::runtime_error("Vulkan device creation failed");
         }
+        ps2x::vkpipe::install(*handle);   // DW5XL-DEBUG issue 103 (A4): pipelines built during play are counted
         return handle;
     }
     ParallelGS::GSInterface gs;
@@ -223,13 +226,16 @@ struct GSVulkanBackend::Impl
     {
         const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
         const bool plainDescriptors = software && software[0] == '1';
+        ps2x::vkpipe::markRendererThread();   // issue 103 (A4): the renderer's start-up pipelines
         device.set_context(context);
         // Issue 103 step 2: the window's device submits to the same queue: both go through this lock
         {
             auto lockRef = queueLock;
             device.set_queue_lock([lockRef] { lockRef->lock(); }, [lockRef] { lockRef->unlock(); });
         }
-        if (!plainDescriptors)   // issue 101 (perf); not on CPU drivers (tests, tools)
+        // issue 101 (perf); not on CPU drivers (tests, tools) unless PS2X_PIPELINE_CACHE_DIR names a folder for it
+        // (issue 103 A4: first-run and warm-cache replays)
+        if (!plainDescriptors || ps2x::vulkan_cache::explicitDir())
         {
             ps2x::vulkan_cache::load(device, "vulkan-pipelines-renderer.bin");
             cacheLoaded = true;
@@ -272,6 +278,7 @@ struct GSVulkanBackend::Impl
     ~Impl()
     {
         Util::register_thread_index(0);
+        ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
         gs.flush(); device.wait_idle();
         cacheSave.finish();
         if (cacheLoaded) ps2x::vulkan_cache::save(device, "vulkan-pipelines-renderer.bin");
@@ -293,6 +300,7 @@ struct GSVulkanBackend::Impl
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
+        ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
         if (flush) syncNative(keepShown, reason);   // issue 101: queued native draws and their pictures come before anything else
         return lock;
     }
@@ -523,6 +531,7 @@ bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
 {
     std::unique_lock lock(m_impl->mutex);   // not access(): that would draw the queue on every batch
     Util::register_thread_index(0);
+    ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
     return m_impl->submitNative(draw);
 }
 void GSVulkanBackend::BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)

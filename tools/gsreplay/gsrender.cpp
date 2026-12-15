@@ -23,6 +23,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -369,6 +370,8 @@ int main(int argc, char **argv)
             {
                 GSPresentationRequest request{};
                 in.get(request);
+                // issue 103 A1: recordings before 2026-12-15 have a padding byte where the stamp as of the last record is
+                if (request.fieldTargetAtRecord != 0 && request.fieldTargetAtRecord != 1) request.fieldTargetAtRecord = -1;
                 lastTick = request.vsyncTick;
                 shownFbp = uint32_t((request.pmode & 1u) ? request.dispfb1 & 0x1FFu : request.dispfb2 & 0x1FFu);
                 if (!initialized)
@@ -382,6 +385,9 @@ int main(int argc, char **argv)
                                  frame.strideBytes ? frame.strideBytes : frame.width * 4u);
                     writeFb(stem + ".fb.ppm", *backend, fb.set ? fb : lastTarget);
                     ticks.erase(request.vsyncTick);
+                    // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built so far (all devices; times are this PC's)
+                    std::printf("tick %lu: pipelines: %s\n", (unsigned long)request.vsyncTick,
+                                ps2x::vkpipe::format(ps2x::vkpipe::totals()).c_str());
                     if (nativeRecords)
                         std::printf("tick %lu: native batches %llu, drawn natively %llu, game frames %llu\n", (unsigned long)request.vsyncTick,
                                     (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn, (unsigned long long)gameFrames);
@@ -444,10 +450,13 @@ int main(int argc, char **argv)
                             std::printf("  game blob shadows left out: %llu triangles\n", (unsigned long long)n.blobShadowsSkipped.load());
                         // Issue 103 step 1: frames drawn whole by the frame queue
                         std::printf("  frames: game frames %llu, collected %llu, split read/display/other %llu/%llu/%llu, stops %llu, "
+                                    "pictures ahead %llu, picture waits %llu, record waits %llu, "
                                     "shadows from this frame %llu, world from record %llu/%llu\n",
                                     (unsigned long long)gameFrames, (unsigned long long)n.framesCollected.load(),
                                     (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
                                     (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
+                                    (unsigned long long)n.picturesAhead.load(), (unsigned long long)n.pictureWaits.load(),
+                                    (unsigned long long)n.recordWaits.load(),
                                     (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
                                     (unsigned long long)n.worldNotFromRecord.load());
                     }

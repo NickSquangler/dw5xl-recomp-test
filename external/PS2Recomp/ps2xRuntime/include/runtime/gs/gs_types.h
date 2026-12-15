@@ -290,6 +290,10 @@ struct GSPresentationRequest
     bool hasPreferredSource = false;
     // Issue 023 step 2K: the field the displayed picture was drawn for (0 even, 1 odd), -1 if not known.
     int8_t fieldTarget = -1;
+    // Issue 103 A1: the same as of the game's last frame record (GS::endGameFrame), for the frame queue: while it holds
+    // a frame, the renderer has drawn the stream only up to that record. Recordings carry it from 2026-12-15 (the request is
+    // written whole, the struct's size unchanged); older ones have a padding byte here (gsrender takes -1 unless 0 or 1).
+    int8_t fieldTargetAtRecord = -1;
 };
 
 struct PresentationFrame
