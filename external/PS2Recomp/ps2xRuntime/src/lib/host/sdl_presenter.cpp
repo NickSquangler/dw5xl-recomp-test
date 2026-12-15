@@ -75,7 +75,16 @@ struct SdlPresenter::Impl
     SDL_Window *window = nullptr;
     bool imguiReady = false, imguiFrame = false;
     VkRenderPass imguiPass = VK_NULL_HANDLE;   // Granite's (cached) pass ImGui's pipeline was made for
-    std::unordered_map<uint64_t, Vulkan::ImageHandle> overlayTextures;   // by ImGui descriptor set
+    // A PC SETTINGS picture. Its view and sampler are made here, not taken from Granite: with descriptor heaps
+    // (VK_EXT_descriptor_heap, e.g. NVIDIA's drivers) Granite makes no VkImageView for a sampled image and its
+    // samplers are heap indices, which ImGui's descriptor sets cannot use (the Esc crash, 2026-12-15).
+    struct OverlayPicture
+    {
+        Vulkan::ImageHandle image;
+        VkImageView view = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    std::unordered_map<uint64_t, OverlayPicture> overlayTextures;   // by ImGui descriptor set
 };
 
 #ifdef PS2X_HAS_IMGUI
@@ -126,6 +135,15 @@ void overlay_imguiSetup()
     std::fprintf(stderr, "[window:sdl] overlays: ImGui on Vulkan\n");
 }
 
+void destroyOverlayPicture(SdlPresenter::Impl &impl, SdlPresenter::Impl::OverlayPicture &picture)
+{
+    auto &device = impl.wsi.get_device();
+    const auto &table = device.get_device_table();
+    if (picture.view) table.vkDestroyImageView(device.get_device(), picture.view, nullptr);
+    if (picture.sampler) table.vkDestroySampler(device.get_device(), picture.sampler, nullptr);
+    picture = {};
+}
+
 void overlay_imguiShutdown()
 {
     auto *impl = g_impl;
@@ -133,8 +151,11 @@ void overlay_imguiShutdown()
     auto &device = impl->wsi.get_device();
     device.wait_idle();
     ps2x::host::sdl::setEventHook(nullptr);
-    for (auto &[set, image] : impl->overlayTextures)
+    for (auto &[set, picture] : impl->overlayTextures)
+    {
         ImGui_ImplVulkan_RemoveTexture(reinterpret_cast<VkDescriptorSet>(set));
+        destroyOverlayPicture(*impl, picture);
+    }
     impl->overlayTextures.clear();
     if (impl->imguiFrame) ImGui::EndFrame();
     impl->imguiFrame = false;
@@ -181,16 +202,38 @@ ps2x::host::OverlayTexture overlay_createTexture(const uint8_t *rgba, int width,
     auto *impl = g_impl;
     if (!impl || !impl->imguiReady || width <= 0 || height <= 0) return {};
     auto &device = impl->wsi.get_device();
+    const auto &table = device.get_device_table();
     auto info = Vulkan::ImageCreateInfo::immutable_2d_image(uint32_t(width), uint32_t(height), VK_FORMAT_R8G8B8A8_UNORM);
     Vulkan::ImageInitialData initial{rgba, 0, 0};
-    auto image = device.create_image(info, &initial);
-    if (!image) return {};
+    SdlPresenter::Impl::OverlayPicture picture;
+    picture.image = device.create_image(info, &initial);
+    if (!picture.image) return {};
+
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = picture.image->get_image();
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.maxLod = 0.0f;
+    if (table.vkCreateImageView(device.get_device(), &viewInfo, nullptr, &picture.view) != VK_SUCCESS ||
+        table.vkCreateSampler(device.get_device(), &samplerInfo, nullptr, &picture.sampler) != VK_SUCCESS)
+    {
+        destroyOverlayPicture(*impl, picture);
+        return {};
+    }
     const VkDescriptorSet set = ImGui_ImplVulkan_AddTexture(
-        device.get_stock_sampler(Vulkan::StockSampler::LinearClamp).get_sampler(), image->get_view().get_view().view,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!set) return {};
+        picture.sampler, picture.view, picture.image->get_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+    if (!set)
+    {
+        destroyOverlayPicture(*impl, picture);
+        return {};
+    }
     const uint64_t id = reinterpret_cast<uint64_t>(set);
-    impl->overlayTextures[id] = std::move(image);
+    impl->overlayTextures[id] = std::move(picture);
     return ps2x::host::OverlayTexture{id, width, height};
 }
 
@@ -202,6 +245,7 @@ void overlay_destroyTexture(ps2x::host::OverlayTexture &texture)
     if (it == impl->overlayTextures.end()) return;
     impl->wsi.get_device().wait_idle();   // a frame in flight may still draw it (rare: a state list refresh)
     ImGui_ImplVulkan_RemoveTexture(reinterpret_cast<VkDescriptorSet>(texture.id));
+    destroyOverlayPicture(*impl, it->second);
     impl->overlayTextures.erase(it);
 }
 
