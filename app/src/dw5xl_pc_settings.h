@@ -15,7 +15,7 @@ namespace dw5xl::pcsettings {
 // illumination), WORLD (ON, OFF: the terrain and buildings drawn by that renderer too, issue 101 phase 3),
 // FILTERING (OFF, 2x, 4x, 8x, 16x: that renderer's texture filtering, mip levels and anisotropic, issue 101 M2),
 // SPECULAR (ON, OFF: highlights on characters' textures that have a shine map; needs SHADING), DRAW DISTANCE (NORMAL, FAR:
-// the game draws its near layer farther, issue 101 M4, dw5xl_draw_distance.h), SMAA (ON, OFF: that renderer smooths the 3D scene's edges before the HUD, issue 101 M3;
+// the game draws its near layer farther, issue 101 M4, dw5xl_draw_distance.h), SMOOTHING (OFF, SMAA, TAA: that renderer smooths the 3D scene's edges before the HUD, issue 101 M3, dw5xl.ini anti_aliasing;
 // needs NEW RENDERER), DEFAULT (its page only). Values are indices into those lists.
 enum Row { RowVsync, RowScale, RowAntiAliasing, RowDisplay, RowShowFps, RowAspect, RowFov, RowUpscaler, RowC1Speed, RowRunSpeed,
            RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowWorld, RowFilter, RowSpecular, RowDrawDistance, RowSmaa, RowDefault };
@@ -42,7 +42,7 @@ static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictur
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
                 c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0, drawDistance = 0,
-                smaa = 1; };   // the new renderer OFF until it is verified; SMAA OFF until the owner chooses
+                smaa = 0; };   // the new renderer OFF until it is verified; SMOOTHING (index = Scene::antiAliasing: OFF, SMAA, TAA) OFF until the owner chooses
 // Options: opened from the game's Options menu (the game runs the screen). InPlay: opened with Esc or Back held
 // during play; the game is paused and its input blocked, the window thread runs the screen.
 enum class Mode { Closed, Options, InPlay };

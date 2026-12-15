@@ -596,7 +596,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 2, 2, 2, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 2, 2, 3, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -1082,7 +1082,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMAA"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1102,7 +1102,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Sharp, steady textures far away and at slanted angles (NEW RENDERER). OFF: as the PS2.",
                             "Soft highlights on armor that has a shine map (SHADING).",
                             "FAR: buildings, trees and fences seen twice as far (if the game has room for them).",
-                            "Smooths the jagged edges of the 3D scene; menus and HUD stay sharp (NEW RENDERER).",
+                            "Smooths the 3D scene's edges: SMAA (one picture), TAA (steadier, uses earlier pictures). Menus and HUD stay sharp (NEW RENDERER).",
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
@@ -1115,6 +1115,7 @@ struct Assets {
     Tex aspect[dw5xl::widescreen::kAspects][2], fov[dw5xl::pcsettings::kFovValues];   // aspect: white / yellow
     Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
+    Tex smoothing[2][2];                              // SMOOTHING SMAA / TAA, white / yellow (issue 101 M3; OFF is the OFF picture)
     Tex distance[2][2];                               // DRAW DISTANCE NORMAL / FAR, white / yellow (issue 101 M4)
     Tex number[2][5][2];                              // [resolution / anti-aliasing][value][white / yellow]
     Tex glow, help[kRows];
@@ -1271,6 +1272,8 @@ void buildAssets()
     { const MImage w = word("FAST"); if (!w.w) return fail("FAST"); A.fast[0] = upload(w); A.fast[1] = upload(tinted(w, k)); }
     const char *distances[2] = {"NORMAL", "FAR"};
     for (int i = 0; i < 2; ++i) { const MImage w = word(distances[i]); if (!w.w) return fail(distances[i]); A.distance[i][0] = upload(w); A.distance[i][1] = upload(tinted(w, k)); }
+    const char *smoothings[2] = {"SMAA", "TAA"};
+    for (int i = 0; i < 2; ++i) { const MImage w = word(smoothings[i]); if (!w.w) return fail(smoothings[i]); A.smoothing[i][0] = upload(w); A.smoothing[i][1] = upload(tinted(w, k)); }
     const char *answers[2] = {"YES", "NO"};
     for (int i = 0; i < 2; ++i) { const MImage w = word(answers[i]); if (!w.w) return fail(answers[i]); A.yesNo[i][0] = upload(w); A.yesNo[i][1] = upload(tinted(w, k)); }
     // the number font, the separator line, the glow and the bar icons: the boot pictures
@@ -1539,8 +1542,8 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("smooth_lighting", s.values.lighting == 0 ? "on" : "off");
     ps2x::native::Scene::setSpecular(s.values.specular == 0);
     ps2x::settings::saveText("specular", s.values.specular == 0 ? "on" : "off");
-    ps2x::native::Scene::setAntiAliasing(s.values.smaa == 0 ? 1 : 0);   // issue 101 M3
-    ps2x::settings::saveText("anti_aliasing", s.values.smaa == 0 ? "smaa" : "off");
+    ps2x::native::Scene::setAntiAliasing(s.values.smaa);   // issue 101 M3: SMOOTHING OFF, SMAA, TAA
+    ps2x::settings::saveText("anti_aliasing", s.values.smaa == 2 ? "taa" : s.values.smaa == 1 ? "smaa" : "off");
     ps2x::native::Scene::setShadows(s.values.shadows == 0);
     ps2x::settings::saveText("shadows", s.values.shadows == 0 ? "on" : "off");
     ps2x::native::Scene::setAmbientOcclusion(s.values.occlusion == 0);
@@ -1610,7 +1613,7 @@ void drawOverlay()
         v.lighting = ps2x::native::Scene::perPixelLighting() ? 0 : 1;
         v.shadows = ps2x::native::Scene::shadows() ? 0 : 1;
         v.specular = ps2x::native::Scene::specular() ? 0 : 1;
-        v.smaa = ps2x::native::Scene::antiAliasing() == 1 ? 0 : 1;
+        v.smaa = ps2x::native::Scene::antiAliasing();
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
         v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() || ps2x::native::Scene::nativeProps() ? 0 : 1;
@@ -1704,17 +1707,20 @@ void drawOverlay()
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
+        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowSmaa ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
                 const Tex &t = A.fast[cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowSmaa && v > 0) {              // issue 101 M3: SMAA / TAA, built words (OFF: the OFF picture)
+                const Tex &t = A.smoothing[v - 1][cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowDrawDistance) {                // issue 101 M4: NORMAL / FAR, built words
                 const Tex &t = A.distance[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
-            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || r == RowSmaa || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
-                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter ? 1 : v][cur];
+            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter || r == RowSmaa) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
+                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter || r == RowSmaa ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {
                 // A3.5: three words; narrowed together if they would pass the screen's right edge (640, less 16)

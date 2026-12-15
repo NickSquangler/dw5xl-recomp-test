@@ -12,7 +12,7 @@
 //   - Stage objects switch detail at gp-0x79F8 (single player 3000, two players 1500) and gp-0x79FC (7000, objects
 //     flagged 0x1800), set by FUN_0019AE40 when a stage loads.
 //   - Display lists: two buffers of 0x70800 bytes (0x369D00 and 0x3DA500; control words at 0x44AD00 and 0x44AD20:
-//     +0 write pointer, +4 base, +8 open tag), filled by bump allocation without a bounds check. FUN_001133B8 resets
+//     +0 write pointer, +4 base, +8 open tag; pointers held as uncached-accelerated addresses, | 0x20000000), filled by bump allocation without a bounds check. FUN_001133B8 resets
 //     the next list when the game switches lists (once a frame): the other one is then the finished frame's.
 // The override (camera 0, single player only):
 //   - fog step: FAR writes the doubled row into the stage's table entry for the call only (the game's values are
@@ -146,8 +146,10 @@ void listReset(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     const uint32_t lists = uint32_t(kLists) & 0x1FFFFFFu;
     if (next == lists || next == lists + 0x20u) {
         const uint32_t finished = next == lists ? lists + 0x20u : lists;
-        const uint32_t base = word(ram, finished + 4u), end = word(ram, finished);
-        const uint32_t expected = finished == lists ? uint32_t(kListBase0) : uint32_t(kListBase1);
+        // the game keeps both as addresses in the uncached-accelerated segment (base | 0x20000000, set up by US
+        // 0x142700): compared as physical addresses
+        const uint32_t base = word(ram, finished + 4u) & 0x1FFFFFFu, end = word(ram, finished) & 0x1FFFFFFu;
+        const uint32_t expected = (finished == lists ? uint32_t(kListBase0) : uint32_t(kListBase1)) & 0x1FFFFFFu;
         // a list the override knows (its base where the game puts it); anything else is not measured
         if (base == expected && end >= base) {
             const uint32_t used = end - base;

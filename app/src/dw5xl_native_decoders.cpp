@@ -291,6 +291,112 @@ namespace ps2x::native
         return true;
     }
 
+    namespace
+    {
+        // VU CLIP flags of (x, y, z) against +-|w| (the VU compares magnitudes as integers; a w with exponent 0
+        // counts as the largest denormal)
+        uint32_t clipFlags(const float (&v)[3], float w)
+        {
+            uint32_t wb;
+            std::memcpy(&wb, &w, 4);
+            const int32_t limit = (wb & 0x7F800000u) != 0u ? int32_t(wb & 0x7FFFFFFFu) : 0x007FFFFF;
+            uint32_t out = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                uint32_t b;
+                std::memcpy(&b, &v[k], 4);
+                out |= (int32_t(b) > limit ? 1u : 0u) << (2 * k);
+                out |= (int32_t(b ^ 0x80000000u) > limit ? 1u : 0u) << (2 * k + 1);
+            }
+            return out;
+        }
+        // VU FTOI: truncation, saturated
+        int32_t ftoi(float v, float scale)
+        {
+            const double d = double(v) * double(scale);
+            return d >= 2147483647.0 ? 2147483647 : d <= -2147483648.0 ? int32_t(-2147483647 - 1) : int32_t(d);
+        }
+        void put(std::vector<uint8_t> &out, const void *qword)
+        {
+            const uint8_t *b = static_cast<const uint8_t *>(qword);
+            out.insert(out.end(), b, b + 16);
+        }
+    } // namespace
+
+    bool buildCharacterPacket(const uint8_t *vuData, const VU1State &state, std::vector<uint8_t> &packet, uint32_t &clip)
+    {
+        const uint32_t top = state.top & 0x3FFu;
+        const uint32_t count = uint32_t(qw(vuData, top + 3u).i[0]) & 0x7FFFu;
+        if (count == 0 || count > 256)
+            return false;
+        packet.clear();
+        packet.reserve((4u + 3u * count) * 16u);
+        for (uint32_t k = 0; k < 4; ++k)
+            put(packet, vuData + ((top + k) & 0x3FFu) * 16u);
+        const float q = state.vf[2][2], nearW = state.vf[2][3];
+        const float k1 = state.vf[25][2], k2 = state.vf[25][3];
+        uint32_t alpha;
+        std::memcpy(&alpha, &state.vf[19][3], 4);
+        const uint32_t vi10 = uint32_t(state.vi[10]), vi15 = uint32_t(state.vi[15]);
+        uint32_t clipw = 0;
+        uint32_t p = top + 4u;
+        for (uint32_t v = 0; v < count; ++v)
+        {
+            const Q h = qw(vuData, p++);
+            const int bones = h.i[3];
+            if (bones < 1 || bones > 3)
+                return false;
+            float c[4] = {}, nl[3] = {};
+            for (int b = 0; b < bones; ++b)
+            {
+                const Q n = qw(vuData, p), pos = qw(vuData, p + 1u);
+                p += 2u;
+                const uint32_t base = uint32_t(n.i[3]);
+                // clip position: the bone's matrix (columns at base + 296) times the position, summed over bones
+                for (int col = 0; col < 4; ++col)
+                {
+                    const Q m = qw(vuData, base + 296u + uint32_t(col));
+                    for (int r = 0; r < 4; ++r)
+                        c[r] += m.f[r] * pos.f[col];
+                }
+                // light: the bone's three light rows (base + 16..18) times the normal, summed over bones
+                for (int col = 0; col < 3; ++col)
+                {
+                    const Q l = qw(vuData, base + 16u + uint32_t(col));
+                    for (int r = 0; r < 3; ++r)
+                        nl[r] += l.f[r] * n.f[col];
+                }
+            }
+            uint32_t rgba[4];
+            for (int ch = 0; ch < 3; ++ch)
+            {
+                float col = state.vf[12][ch] * std::max(nl[0], 0.0f) + state.vf[13][ch] * std::max(nl[1], 0.0f) +
+                            state.vf[14][ch] * std::max(nl[2], 0.0f) + state.vf[15][ch];
+                col = std::min(col, state.vf[29][ch]);
+                rgba[ch] = uint32_t(ftoi(col, 1.0f));
+            }
+            rgba[3] = alpha;
+            const float w = c[3];
+            const float g[3] = {c[0] - k1 * w, c[1] - k1 * w, k1};
+            clipw = ((clipw << 6) | clipFlags(g, k2 * w)) & 0xFFFFFFu;
+            const bool culled = !(w - nearW > 0.0f) || (clipw & 0x3CFu) != 0u;
+            const float inv = 1.0f / w;
+            uint32_t st[4];
+            std::memcpy(&st[0], &h.f[0], 4);
+            std::memcpy(&st[1], &h.f[1], 4);
+            std::memcpy(&st[2], &q, 4);
+            st[3] = 0;
+            const uint32_t xyz[4] = {uint32_t(ftoi(c[0] * inv, 16.0f)), uint32_t(ftoi(c[1] * inv, 16.0f)),
+                                     uint32_t(ftoi(c[2] * inv, 16.0f)),
+                                     ((culled ? vi15 : uint32_t(h.i[2])) + vi10) & 0xFFFFu};
+            put(packet, st);
+            put(packet, rgba);
+            put(packet, xyz);
+        }
+        clip = clipw;
+        return true;
+    }
+
 } // namespace ps2x::native
 
 namespace dw5xl::native_decoders
@@ -308,11 +414,17 @@ bool decodeCharacter(const uint8_t *data, const VU1State &state, Kind, ps2x::nat
 {
     return ps2x::native::decodeCharacterBatch(data, state, out);
 }
+bool buildCharacter(const uint8_t *data, const VU1State &state, Kind, const ps2x::native::Batch &batch,
+                    std::vector<uint8_t> &packet, uint32_t &clip)
+{
+    return ps2x::native::buildCharacterPacket(data, state, packet, clip) &&
+           packet.size() == (4u + 3u * batch.vertices.size()) * 16u;
+}
 } // namespace
 
 void install()
 {
-    ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter});
+    ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter});
     ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch});
 }
 } // namespace dw5xl::native_decoders

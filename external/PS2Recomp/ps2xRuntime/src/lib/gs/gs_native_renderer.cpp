@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "gs_native_renderer.h"
+#include "gs_native_taa.h"
 #include "gs_texture_replace.h"
+#include "gs_ui_layer.h"
 #include "runtime/native/native_scene.h"
 
 #include "gs_interface.hpp"
@@ -296,11 +298,12 @@ struct NativeRenderer::Draw
     bool passPart = true;         // false: ATST NEVER, nothing passes the alpha test
     uint8_t failMode = 0;         // what failing pixels still write: 0 nothing (KEEP), 1 FB_ONLY, 2 ZB_ONLY, 3 RGB_ONLY
     int32_t scissor[4];           // x0, y0, x1, y1 inclusive
+    bool jitter = false;          // issue 101 M3 step 2: a 3D draw into a TAA buffer, shifted by the frame's jitter
 
     bool sameRun(const Draw &o) const
     {
         const uint8_t a = samplerKind(), b = o.samplerKind();
-        return (a == b || a == 255u || b == 255u) && blend.blend == o.blend.blend &&
+        return (a == b || a == 255u || b == 255u) && jitter == o.jitter && blend.blend == o.blend.blend &&
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
@@ -807,7 +810,8 @@ struct NativeRenderer::Impl
     }
 };
 
-NativeRenderer::NativeRenderer(Vulkan::Device &device) : m_impl(std::make_unique<Impl>(device)) {}
+NativeRenderer::NativeRenderer(Vulkan::Device &device)
+    : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)) {}
 NativeRenderer::~NativeRenderer()
 {
     if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
@@ -975,6 +979,13 @@ bool worldToViewFromScreen(const float screen[16], const native::Camera &cam, fl
 bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4])
 {
     return worldToViewFromScreen(screen, cam, out);
+}
+
+bool blendSetupForTest(uint64_t alpha, bool &blend, bool &writeColor, VkBlendFactor &src, VkBlendFactor &dst, VkBlendOp &op)
+{
+    const BlendSetup b = blendSetup(alpha);
+    blend = b.blend; writeColor = b.writeColor; src = b.src; dst = b.dst; op = b.op;
+    return b.ok;
 }
 
 void NativeRenderer::beginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
@@ -1246,6 +1257,33 @@ bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
     return (pages & reads).any();
 }
 
+// Issue 101 (sharper 2D): sprites drawn texel-aligned above PS2 resolution (flag 27, native_draw.frag): FST
+// sprites whose texels map exactly 1:1 onto PS2 pixels in both directions (the strip copies of a picture, HUD,
+// fonts at their size). Bilinear ones only when their coordinates fall on texel centres (the GS reads single texels
+// there too). PS2X_SPRITE_ALIGN=0 turns it off (A/B).
+static bool spriteAligned(const GSPrimitiveBatch *prims, size_t count, bool linear)
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_SPRITE_ALIGN"); return !(v && *v == '0'); }();
+    if (!on || !count) return false;
+    const GSDrawState &s = prims[0].state;
+    if (s.prim.type != GS_PRIM_SPRITE || !s.prim.tme || !s.prim.fst) return false;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const GSVertex &a = prims[i].vertices[0], &b = prims[i].vertices[1];
+        const double dx = double(b.x) - double(a.x), dy = double(b.y) - double(a.y);
+        const double du = (double(b.u) - double(a.u)) / 16.0, dv = (double(b.v) - double(a.v)) / 16.0;
+        if (dx == 0.0 || dy == 0.0 || std::abs(du - dx) > 1e-4 || std::abs(dv - dy) > 1e-4) return false;
+        if (linear)
+        {
+            // u - x and v - y (the same at every pixel) must end in half a texel: whole after the offset
+            const double fu = double(a.u) / 16.0 - (double(a.x) - s.context.xyoffset.ofx / 16.0) - 0.5;
+            const double fv = double(a.v) / 16.0 - (double(a.y) - s.context.xyoffset.ofy / 16.0) - 0.5;
+            if (std::abs(fu - std::round(fu)) > 1e-4 || std::abs(fv - std::round(fv)) > 1e-4) return false;
+        }
+    }
+    return true;
+}
+
 NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
                                              const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
 {
@@ -1335,7 +1373,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (m_recordsThisFrame++ == 0 && !m_frameBuilt) ++native::counters().recordsBeforeCharacters;
     }
     bool clearsScene = false;
-    if (sprite && !s.prim.tme && !s.prim.abe && c.frame.fbp == m_sceneFbp)
+    if (sprite && !s.prim.tme && !s.prim.abe)
     {
         const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
         for (size_t i = 0; i < count && !clearsScene; ++i)
@@ -1347,6 +1385,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                           std::max(a.x, b.x) - ofx > float(c.scissor.x1) && std::max(a.y, b.y) - ofy > float(c.scissor.y1);
         }
     }
+    // (issue 101 M3 step 2: a clear of any buffer starts that buffer's next TAA frame)
+    const bool clearsBuffer = clearsScene;
+    clearsScene = clearsScene && c.frame.fbp == m_sceneFbp;
     const bool fieldChanged = mesh && mesh->field != m_field;
     // Issue 103 step 1: a collected frame starts at its first draw and has no other start inside it
     const bool newFrame = m_collected ? m_collectedStart
@@ -1388,6 +1429,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
+        for (auto &[fbp, state] : m_taaState)   // issue 101 M3 step 2: each TAA buffer resolves once per frame
+            if (state == TaaResolved) state = TaaNone;
     }
     if (mesh && mesh->kind == native::Kind::Terrain && mesh->modelKey && m_pieces.size() < 4096u &&
         (m_pieces.empty() || m_pieces.back().key != mesh->modelKey))
@@ -1686,6 +1729,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // pass, the world drawn after it (flag 19) as the ground does.
     const bool shadowsOn = mesh && native::Scene::shadows();
     if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (character ? 0u : 1u << 19);
+    if ((flags & 1u) && !(flags & (1u << 24)) && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
     st.flags = flags;
     st.alphaRef = aref;
     st.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
@@ -1856,7 +1900,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // it is drawn, then the scene passes (SMAA) run at the start of the HUD's group, then the HUD is drawn over the
     // result, sharp. Menus (2D only) never reach it.
     const auto sceneBuffer = std::find(m_sceneBuffers.begin(), m_sceneBuffers.end(), c.frame.fbp);
-    const bool adds = s.prim.abe && (c.alpha & 3u) == 0u && ((c.alpha >> 2) & 3u) == 2u && ((c.alpha >> 6) & 3u) == 1u;
+    const bool adds = addsLight(s);
     if (s.prim.fst && d.blend.writeColor && !adds && sceneBuffer != m_sceneBuffers.end() && sceneDonePasses())
     {
         if (!m_draws.empty()) return Add::Flush;
@@ -1903,6 +1947,38 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
         if (m_target.zbp == ~0u) m_target = target;
     }
+    // Issue 101 M3 step 2: TAA (jitter, the resolve before the HUD)
+    bool taaResolveHere = false;
+    taaAdd(mesh, s, d, clearsBuffer, taaResolveHere);
+    if (taaResolveHere && !m_draws.empty())
+    {
+        native::counters().endReason = 4u;
+        return Add::Flush;   // the scene so far is drawn first; the resolve starts the HUD's group
+    }
+    if (taaResolveHere) taaStartResolve(c.frame.fbp);
+    // Issue 103 step 4 (PS2X_UI_LAYER): the 2D part over a 3D frame is drawn into a layer of its own too; a group is
+    // all layer draws or none, and the layer's start begins a group (the 3D picture is kept as it is there)
+    UiLayerTracker::DrawInfo uiDraw{};
+    if (uiLayerMode())
+    {
+        if (!m_ui) m_ui = std::make_unique<UiLayer>(m_impl->device);
+        bool clears = sprite && !s.prim.tme && !s.prim.abe;
+        for (size_t i = 0; i < count && clears; ++i)
+        {
+            const GSVertex &a = prims[i].vertices[0], &b = prims[i].vertices[1];
+            const float x0 = c.xyoffset.ofx / 16.0f, y0 = c.xyoffset.ofy / 16.0f;
+            clears = std::min(a.x, b.x) - x0 <= float(c.scissor.x0) && std::min(a.y, b.y) - y0 <= float(c.scissor.y0) &&
+                     std::max(a.x, b.x) - x0 > float(c.scissor.x1) && std::max(a.y, b.y) - y0 > float(c.scissor.y1);
+        }
+        uiDraw = {c.frame.fbp, mesh != nullptr, bool(s.prim.fst),
+                  d.blend.writeColor && (d.passPart || d.failMode == 1u || d.failMode == 3u), clears};
+        const UiLayerTracker::Role role = m_ui->tracker.peek(uiDraw);
+        if (!m_draws.empty() && ((role != UiLayerTracker::Role::Scene) != m_uiGroup || role == UiLayerTracker::Role::Start))
+        {
+            native::counters().endReason = 0u;
+            return Add::Flush;
+        }
+    }
     if (m_draws.empty())
     {
         m_target = target;
@@ -1930,6 +2006,30 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     m_texPages |= texPages;
     noteCopy(c.frame.fbp, sprite && readsPicture && !readsOwnPicture && !zWrite ? pictureSource : ~0u, pictureSpan);
     if (readsOwnPicture) m_copyTarget = true;
+    if (m_ui && uiLayerMode())   // issue 103 step 4
+    {
+        const UiLayerTracker::Role role = m_ui->tracker.commit(uiDraw);
+        if (m_draws.empty())
+        {
+            m_uiGroup = role != UiLayerTracker::Role::Scene;
+            m_uiStart = role == UiLayerTracker::Role::Start;
+        }
+        // an opaque sprite copy of another picture that puts each texel on its own pixel (the battle's present copy:
+        // u = x + 0.5): the buffer it fills can show the copied picture's 3D and layer
+        bool identity = sprite && readsPicture && !readsOwnPicture && !zWrite && pictureSource != ~0u && s.prim.fst &&
+                        !d.blend.blend && d.blend.writeColor && d.passPart && !s.prim.fge;
+        for (size_t i = 0; i < count && identity; ++i)
+            for (uint32_t q = 0; q < 2u && identity; ++q)
+            {
+                const GSVertex &pv = prims[i].vertices[q];
+                const double du = pv.u / 16.0 - (pv.x - c.xyoffset.ofx / 16.0), dv = pv.v / 16.0 - (pv.y - c.xyoffset.ofy / 16.0);
+                identity = d.linear ? std::abs(du - 0.5) < 0.01 && std::abs(dv - 0.5) < 0.01
+                                    : du >= -0.001 && du < 0.999 && dv >= -0.001 && dv < 0.999;
+                // the texel's colour unchanged: decal, or modulate by 128 (1.0)
+                identity = identity && (c.tex0.tfx == 1u || (c.tex0.tfx == 0u && pv.r == 128u && pv.g == 128u && pv.b == 128u));
+            }
+        m_ui->tracker.noteDraw(c.frame.fbp, identity ? pictureSource : ~0u, identity, rect);
+    }
     if (readsPicture) ++native::counters().pictureTextures;
     {
         // the pages this draw writes: colour where it changes it, Z where it writes it
@@ -2021,6 +2121,113 @@ void NativeRenderer::storeTimed(const void *nativePass, void *surface, uint32_t 
     m_gpuMarks.push_back(std::move(marks));
 }
 
+namespace
+{
+// Issue 101 M3 step 2: the inverse of a 3x4 affine transform (rows); false when it does not invert
+bool invertAffine(const float m[3][4], float out[3][4])
+{
+    const double a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0], h = m[2][1],
+                 i = m[2][2];
+    const double A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
+    const double det = a * A + b * B + c * C;
+    const double scale = std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(d) + std::fabs(e) + std::fabs(f) +
+                         std::fabs(g) + std::fabs(h) + std::fabs(i);
+    if (!(std::fabs(det) > 1e-12 * scale * scale * scale)) return false;
+    const double r[3][3] = {{A / det, (c * h - b * i) / det, (b * f - c * e) / det},
+                            {B / det, (a * i - c * g) / det, (c * d - a * f) / det},
+                            {C / det, (b * g - a * h) / det, (a * e - b * d) / det}};
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int col = 0; col < 3; ++col) out[row][col] = float(r[row][col]);
+        out[row][3] = float(-(r[row][0] * m[0][3] + r[row][1] * m[1][3] + r[row][2] * m[2][3]));
+    }
+    return true;
+}
+} // namespace
+
+void NativeRenderer::taaAdd(const native::Batch *mesh, const GSDrawState &s, Draw &d, bool clears, bool &resolveHere)
+{
+    resolveHere = false;
+    if (native::Scene::antiAliasing() != 2)
+    {
+        if (m_taaWasOn)   // switched off: the histories go (switched on again later, every buffer starts again)
+        {
+            m_taa->reset();
+            m_taaState.clear();
+            m_taaCameraFbp = ~0u;
+            m_taaWasOn = false;
+        }
+        return;
+    }
+    m_taaWasOn = true;
+    const GSContext &c = s.context;
+    const uint32_t fbp = c.frame.fbp;
+    const bool colour = d.blend.writeColor;
+    uint8_t &state = m_taaState[fbp];
+    if (clears && state == TaaResolved) state = TaaNone;   // the buffer's next frame
+    if (!mesh && s.prim.fst)   // 2D (texel coordinates): the HUD, text, copies; never jittered
+    {
+        resolveHere = colour && state == Taa3D && !addsLight(s);   // (the same HUD start as SMAA's: no added-light sprites)
+        return;
+    }
+    // 3D after this frame's resolve (DW5: additive effects between a 2D glow and the HUD) is drawn as it is: it
+    // would not reach the history, so a jitter would only make it shimmer
+    if (state == TaaResolved) return;
+    if (colour) state = Taa3D;
+    d.jitter = m_taa->active(fbp);
+    if (mesh && m_taaCameraFbp == ~0u && mesh->camera.fx != 0.0f && mesh->camera.fy != 0.0f && mesh->camera.zb != 0.0f)
+    {
+        // the camera of this frame's 3D (its first decoded batch), with the offset its vertices were placed with
+        const float ofx = c.xyoffset.ofx / 16.0f;
+        const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
+        const float cam[8] = {mesh->camera.fx, mesh->camera.fy, mesh->camera.cx, mesh->camera.cy, mesh->camera.za,
+                              mesh->camera.zb, ofx, ofy};
+        std::memcpy(m_taaCamera, cam, sizeof(cam));
+        m_taaCameraFbp = fbp;
+    }
+}
+
+void NativeRenderer::taaStartResolve(uint32_t fbp)
+{
+    auto &n = native::counters();
+    m_taaState[fbp] = TaaResolved;
+    m_taaResolveFbp = fbp;
+    m_taaResolveCameraValid = m_taaCameraFbp == fbp;
+    std::memcpy(m_taaResolveCamera, m_taaCamera, sizeof(m_taaCamera));
+    m_taaCameraFbp = ~0u;
+    // the camera's motion from this frame back to the last one: the game's records (a frame collected whole by the
+    // frame queue), else pieces of ground seen in both frames (A2 step 2), else unknown
+    m_taaMotionKnown = false;
+    if (m_taaResolveCameraValid)
+    {
+        float inverse[3][4];
+        if (m_collected && m_worldValid && m_previousWorldValid && invertAffine(m_worldToView, inverse))
+        {
+            // view now -> world -> view before
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 4; ++col)
+                {
+                    float v = col == 3 ? m_previousWorldToView[r][3] : 0.0f;
+                    for (int k = 0; k < 3; ++k) v += m_previousWorldToView[r][k] * inverse[k][col];
+                    m_taaMotion[r][col] = v;
+                }
+            m_taaMotionKnown = true;
+            ++n.taaMotion[0];
+        }
+        else
+        {
+            float beforeToNow[3][4];
+            if (native::frameMotion(m_piecesBefore, m_pieces, beforeToNow) == native::MotionResult::Found &&
+                invertAffine(beforeToNow, m_taaMotion))
+            {
+                m_taaMotionKnown = true;
+                ++n.taaMotion[1];
+            }
+        }
+    }
+    if (!m_taaMotionKnown) ++n.taaMotion[2];
+}
+
 // DW5XL-DEBUG issue 105 (A1): prints the effect view's counters of the frames the GPU has finished (wait: all of them,
 // after the device is idle). One line per frame for the first 8 frames, then every 50th.
 void NativeRenderer::collectViewStats(bool wait)
@@ -2081,6 +2288,7 @@ void NativeRenderer::collectViewStats(bool wait)
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
+    if (NativeTaa::gpuTimes()) m_taa->collectGpuTimes();
     if (!m_viewReadbacks.empty()) collectViewStats(false);
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
@@ -2303,6 +2511,22 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
+        // Issue 101 M3 step 2 (TAA): the frame's 3D is drawn; blended with its history before the HUD's draws. A group
+        // that reads its own picture (DW5's mid-frame Z reset reads the scene) keeps the depth before it for the resolve.
+        if (m_taaResolveFbp == t.fbp)
+        {
+            NativeTaa::Camera cam;
+            cam.valid = m_taaResolveCameraValid;
+            cam.fx = m_taaResolveCamera[0]; cam.fy = m_taaResolveCamera[1]; cam.cx = m_taaResolveCamera[2];
+            cam.cy = m_taaResolveCamera[3]; cam.za = m_taaResolveCamera[4]; cam.zb = m_taaResolveCamera[5];
+            cam.ofx = m_taaResolveCamera[6]; cam.ofy = m_taaResolveCamera[7];
+            m_taa->resolve(cmd, t.fbp, s.color, s.copy, s.depth, s.kx, s.ky, cam, m_taaMotionKnown ? m_taaMotion : nullptr);
+        }
+        else if (m_copyTarget && m_taa->active(t.fbp) && native::Scene::antiAliasing() == 2)
+            m_taa->saveDepth(cmd, t.fbp, s.depth);
+        float jitterX = 0.0f, jitterY = 0.0f;   // (read after the resolve: this group's 3D belongs to the next frame)
+        if (m_taa->active(t.fbp)) NativeTaa::jitter(m_taa->phase(t.fbp), jitterX, jitterY);
+
         // issue 103: a buffer filled only by copies of another picture keeps that picture, as it is now
         if (auto it = m_copies.find(t.fbp); it != m_copies.end())
         {
@@ -2343,6 +2567,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             if (gpuTimes()) marks.t[7] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             ++native::counters().aaPasses;
         }
+        // issue 103 step 4 (PS2X_UI_LAYER): a buffer holding a copy of a layered picture gets the composite now (its source
+        // may be drawn into before the window shows it); a group of layer draws starts or continues the layer
+        const bool uiPass = m_ui && uiLayerMode() && m_uiGroup;
+        if (m_ui && uiLayerMode()) m_ui->composeCopy(cmd, t.fbp);
+        if (uiPass) m_ui->beginGroup(cmd, t.fbp, *s.color, *s.depth, s.kx, s.ky, m_uiStart);
 
         if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
         {
@@ -2442,6 +2671,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 DrawPush push{};
                 push.offset[0] = 0.5f / kx;
                 push.offset[1] = 0.5f / ky;
+                if (d.jitter)   // issue 101 M3 step 2: TAA's sub-pixel shift (picture pixels)
+                {
+                    push.offset[0] += jitterX / kx;
+                    push.offset[1] += jitterY / ky;
+                }
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
@@ -2461,6 +2695,86 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         }
         cmd.end_render_pass();
         fullBarrier();
+        if (uiPass)
+        {
+            // Issue 103 step 4: the same draws into the 2D layer (the colour they add, and how much of the 3D picture
+            // still shows through: gs_ui_layer.h), against the layer's copy of Z as the group started, so each passes
+            // and fails the Z test as above; alpha is not kept there (the window shows colour only)
+            RenderPassInfo lp;
+            lp.num_color_attachments = 1;
+            lp.color_attachments[0] = &m_ui->layerImage(t.fbp).get_view();
+            lp.depth_stencil = &m_ui->depthImage(t.fbp).get_view();
+            lp.load_attachments = 1u;
+            lp.store_attachments = 1u;
+            lp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
+            lp.render_area = {{0, 0}, {s.W, s.H}};
+            cmd.begin_render_pass(lp);
+            cmd.set_opaque_state();
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_program(impl.draw);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, pos));
+            cmd.set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+            cmd.set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, stqf));
+            cmd.set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
+            cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            const bool depth = t.zbp != ~0u;
+            for (const Draw &d : m_draws)
+            {
+                const int32_t sx0 = std::max(d.scissor[0], m_rect[0]), sy0 = std::max(d.scissor[1], m_rect[1]);
+                const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
+                const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
+                const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
+                const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
+                if (sx0 > sx1 || sy0 > sy1 || X0 >= X1 || Y0 >= Y1) continue;
+                const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
+                std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+                bindShadow();
+                if (d.texture && d.anisotropy)
+                    cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
+                else
+                    cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+                cmd.set_sampler(0, 5, impl.filteredSampler(1));
+                cmd.set_bindless(1, hdSet);
+                cmd.set_storage_buffer(0, 3, *pass.vram);
+                cmd.set_storage_buffer(0, 4, *states);
+                DrawPush push{};
+                push.offset[0] = 0.5f / kx;
+                push.offset[1] = 0.5f / ky;
+                push.scale[0] = 2.0f / float(pw);
+                push.scale[1] = 2.0f / float(ph);
+                push.vramWords = pass.vram_size / 4u;
+                cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
+                cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
+                const UiLayerBlend lb = uiLayerBlend(d.blend.blend, d.blend.src, d.blend.dst, d.blend.op);
+                // the colour pass of each part (as above, without the alpha pass): what passes the alpha test, then
+                // what fails it
+                const auto part = [&](bool fail, bool writeRgb, bool writeZ) {
+                    const bool colour = writeRgb && d.blend.writeColor;
+                    if (!colour && !writeZ) return;
+                    push.pass = (d.blend.blend ? 1u : 0u) | (fail ? 2u : 0u);
+                    cmd.push_constants(&push, 0, sizeof(push));
+                    cmd.set_depth_test(depth && (d.depthTest || writeZ), depth && writeZ);
+                    cmd.set_depth_compare(d.depthCompare);
+                    cmd.set_blend_enable(colour);
+                    if (colour)
+                    {
+                        cmd.set_blend_factors(lb.srcColor, lb.srcAlpha, lb.dstColor, lb.dstAlpha);
+                        cmd.set_blend_op(lb.op, lb.op);
+                    }
+                    cmd.set_color_write_mask(colour ? 0xFu : 0u);
+                    cmd.draw(uint32_t(d.vertices.size()));
+                    UiLayer::countDrawCall();
+                };
+                if (d.passPart) part(false, true, d.depthWrite);
+                if (d.failMode == 1u) part(true, true, false);
+                else if (d.failMode == 2u) part(true, false, d.depthWrite);
+                else if (d.failMode == 3u) part(true, true, false);
+            }
+            cmd.end_render_pass();
+            fullBarrier();
+        }
         if (gpuTimes())
         {
             marks.t[5] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
@@ -2472,6 +2786,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         s.dirty = true;
     });
     native::counters().drawCalls += m_stats.drawCalls - callsBefore;
+    m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
     m_states.clear();
@@ -2511,6 +2826,8 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
             m_shownFbp = fbp;
             auto it = m_copies.find(fbp);
             if (it != m_copies.end()) it->second.displayed = true;   // the next draw into it starts a new round
+            if (m_ui && uiLayerMode())   // issue 103 step 4: the 3D picture with the 2D layer over it
+                if (Vulkan::ImageHandle composite = m_ui->shown(fbp, width, height, kx, ky)) return composite;
             // issue 103: shown as the picture it was copied from (the source texels the copies covered fill the
             // displayed area: the menus' 448 lines in 224 displayed rows)
             // Only copies that shrink the picture (the menus: 448 lines into 224): a 1:1 copy (the battle's present
@@ -2531,6 +2848,14 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
         }
     m_shownFbp = ~0u;
     return {};
+}
+
+// Issue 101 M3: a draw that only adds light (Cs * As + Cd), such as the battle's glows drawn as 2D sprites among the
+// scene's last effects: it does not start the HUD, so SMAA and TAA run once per frame, at the HUD
+bool NativeRenderer::addsLight(const GSDrawState &s)
+{
+    const uint64_t a = s.context.alpha;
+    return s.prim.abe && (a & 3u) == 0u && ((a >> 2) & 3u) == 2u && ((a >> 6) & 3u) == 1u;
 }
 
 bool NativeRenderer::sceneDonePasses()

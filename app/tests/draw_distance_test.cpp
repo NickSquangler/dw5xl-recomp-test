@@ -25,7 +25,7 @@ using dw5xl::drawdistance::kListCapacity;
 constexpr uint32_t kFogStep = 0x1CC880, kListReset = 0x1133B8, kCameraInit = 0x1A27B0;
 constexpr uint32_t kFogTable = 0x31B7F0, kStage = 0x53A252, kCameras = 0x4B1EB0, kLists = 0x44C600;
 constexpr uint32_t kModeFlags = 0x35B2BC, kDetail = 0x35AF78, kDetailFlagged = 0x35AF74;
-constexpr uint32_t kBase0 = 0x36B600, kBase1 = 0x3DBE00;
+constexpr uint32_t kBase0 = 0x36B600, kBase1 = 0x3DBE00, kUncached = 0x20000000;
 constexpr uint32_t kCameraSize = 0x24, kFogCaller = 0x600000;   // the fog step's argument: +0x10 the camera
 
 unsigned checks = 0, failures = 0;
@@ -89,8 +89,9 @@ struct Env
         put(ram, kModeFlags, twoPlayers ? 0x100u : 0u);
         putFloat(ram, kDetail, twoPlayers ? 1500.0f : 3000.0f);
         putFloat(ram, kDetailFlagged, 7000.0f);
-        put(ram, kLists, kBase0); put(ram, kLists + 4, kBase0);
-        put(ram, kLists + 0x20, kBase1); put(ram, kLists + 0x24, kBase1);
+        // as the game sets them up (US 0x142700): the bases in the uncached-accelerated segment (| 0x20000000)
+        put(ram, kLists, kBase0 | kUncached); put(ram, kLists + 4, kBase0 | kUncached);
+        put(ram, kLists + 0x20, kBase1 | kUncached); put(ram, kLists + 0x24, kBase1 | kUncached);
         ram[kFogCaller + 0x10] = 0;
         dw5xl::drawdistance::setFar(false, false);
         ps2_game_overrides::applyMatching(runtime, "SLES_538.60", 0, 0, false);

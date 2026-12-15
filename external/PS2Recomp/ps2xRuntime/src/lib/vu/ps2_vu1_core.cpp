@@ -2205,6 +2205,27 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (decoded)
         {
             batch.kind = kind;
+            // Issue 103 step 5 (PS2X_SKIP_NATIVE_VU1=1): a run the renderer draws from its batch, whose program has a
+            // builder, is not executed: the packet built from its inputs goes to the GS (in GIF order, as its XGKICK
+            // would) and the run leaves the CLIP register as the program would. The program's other register and
+            // data memory writes are not made: no later run reads them (tests/out/103/b2-skipcheck-*.log).
+            if (ps2x::native::Scene::drawNative() && ps2x::native::Scene::skipVu1() && decoder->build)
+            {
+                thread_local std::vector<uint8_t> packet;
+                uint32_t clip = m_state.clip;
+                packet.clear();
+                if (decoder->build(vuData, m_state, kind, batch, packet, clip) && packet.size() >= 16u)
+                {
+                    m_state.clip = clip;
+                    ++ps2x::native::counters().skipped[int(kind) & 3];
+                    auto mesh = std::make_shared<const ps2x::native::Batch>(std::move(batch));
+                    if (memory)
+                        memory->submitNativeGifPacket(packet.data(), uint32_t(packet.size()), std::move(mesh));
+                    m_nativeBatch.reset();
+                    m_lastRunLifted = false;
+                    return;
+                }
+            }
             if (ps2x::native::Scene::drawNative())
                 m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
             else
