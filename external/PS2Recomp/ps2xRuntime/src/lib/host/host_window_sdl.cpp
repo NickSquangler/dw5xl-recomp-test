@@ -24,6 +24,7 @@ struct State
     float wheel = 0.0f, dx = 0.0f, dy = 0.0f;
     uint64_t startNs = 0, lastPollNs = 0;
     float frameSeconds = 0.0f;
+    bool (*eventHook)(const void *) = nullptr;
 };
 State g;
 
@@ -187,6 +188,7 @@ void pollEvents()
     SDL_Event e;
     while (SDL_PollEvent(&e))
     {
+        if (g.eventHook) g.eventHook(&e);
         switch (e.type)
         {
         case SDL_EVENT_QUIT:
@@ -212,6 +214,7 @@ void pollEvents()
 }
 
 bool closeRequested() { return g.quit; }
+void setEventHook(bool (*hook)(const void *)) { g.eventHook = hook; }
 
 bool hidden() { return !g.window || (SDL_GetWindowFlags(g.window) & SDL_WINDOW_HIDDEN); }
 bool focused() { return g.window && (SDL_GetWindowFlags(g.window) & SDL_WINDOW_INPUT_FOCUS); }

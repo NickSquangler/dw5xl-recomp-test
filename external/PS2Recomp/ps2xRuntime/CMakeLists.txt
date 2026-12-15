@@ -564,6 +564,11 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+# Issue 101 A3.4: the window's ImGui frame and overlay pictures (rlImGui in raylib's window)
+if(TARGET rlImGui)
+    target_sources(ps2_runtime PRIVATE src/lib/host/host_imgui.cpp)
+    target_link_libraries(ps2_runtime PRIVATE rlImGui imgui)
+endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VulkanGs.cmake")
 target_link_libraries(ps2EntryRunner
     PRIVATE

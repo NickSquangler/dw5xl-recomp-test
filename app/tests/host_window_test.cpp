@@ -8,6 +8,7 @@
 #include "gs_gpu_picture.h"
 #include "context.hpp"
 #include "device.hpp"
+#include "imgui.h"
 #include "raylib.h"
 #include <SDL3/SDL.h>
 #include <cstdio>
@@ -297,11 +298,79 @@ int gpu()
     std::printf("%s gpu: a %s picture reached the window's image on the GPU, twice\n", failures ? "FAIL" : "PASS", "300x200");
     return failures ? 1 : 0;
 }
+// The overlays in the SDL window: ImGui on Vulkan (text, a box, a window, a picture) over the picture, for a few
+// frames, then shut down with the presenter.
+int overlay()
+{
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
+    if (!ps2x::host::openSdlWindow("host_window_test", 640, 448, false))
+    {
+        std::printf("SKIP overlay: no SDL window here\n");
+        return 77;
+    }
+    auto presenter = std::make_unique<ps2x::host::SdlPresenter>();
+    if (!presenter->init(ps2x::host::sdl::window(), true))
+    {
+        presenter.reset();
+        ps2x::host::closeSdlWindow();
+        std::printf("SKIP overlay: no Vulkan surface here\n");
+        return 77;
+    }
+    int failures = 0;
+    ps2x::host::imguiSetup();
+    if (!ImGui::GetCurrentContext())
+    {
+        std::printf("FAIL overlay: no ImGui context after setup\n");
+        return 1;
+    }
+    std::vector<uint8_t> icon(32 * 32 * 4, 200);
+    ps2x::host::OverlayTexture texture = ps2x::host::createOverlayTexture(icon.data(), 32, 32);
+    if (!texture)
+    {
+        std::printf("FAIL overlay: no overlay picture\n");
+        ++failures;
+    }
+    std::vector<uint8_t> picture(size_t(640) * 448 * 4, 90);
+    int vertices = 0;
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        ps2x::host::pollEvents();
+        ps2x::host::imguiBegin();
+        if (ps2x::host::measureText("FPS: 60", 18) <= 0)
+        {
+            std::printf("FAIL overlay: text has no width\n");
+            ++failures;
+        }
+        ps2x::host::drawRect(8, 8, 120, 28, 0xC0000000u);
+        ps2x::host::drawText("FPS: 60", 16, 13, 18, 0xFF00FF00u);
+        ImGui::Begin("test");
+        ImGui::Text("frame %d", frame);
+        if (texture) ImGui::Image(ImTextureID(texture.id), ImVec2(32, 32));
+        ImGui::End();
+        ps2x::host::imguiEnd();
+        const float rect[4] = {0.0f, 0.0f, 640.0f, 448.0f};
+        presenter->present(picture.data(), 640, 448, 640, 448, rect, false);
+        if (ImDrawData *data = ImGui::GetDrawData()) vertices = data->TotalVtxCount;
+    }
+    if (vertices <= 0)
+    {
+        std::printf("FAIL overlay: ImGui drew nothing\n");
+        ++failures;
+    }
+    ps2x::host::destroyOverlayTexture(texture);
+    presenter.reset();
+    ps2x::host::closeSdlWindow();
+    std::printf("%s overlay: 3 frames with text, a box, a window and a picture (%d vertices in the last)\n",
+                failures ? "FAIL" : "PASS", vertices);
+    return failures ? 1 : 0;
+}
 } // namespace
 
 int main(int argc, char **argv)
 {
     if (argc > 1 && std::strcmp(argv[1], "present") == 0) return present();
     if (argc > 1 && std::strcmp(argv[1], "gpu") == 0) return gpu();
+    if (argc > 1 && std::strcmp(argv[1], "overlay") == 0) return overlay();
     return keys();
 }

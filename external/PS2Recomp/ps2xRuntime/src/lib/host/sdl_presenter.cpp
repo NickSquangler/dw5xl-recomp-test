@@ -4,6 +4,15 @@
 #include "device.hpp"
 #include "../gs/gs_gpu_picture.h"
 #include <map>
+#include <unordered_map>
+#include "runtime/host_window.h"
+#include "host_window_sdl.h"
+#ifdef PS2X_HAS_IMGUI
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+#include "imgui_impl_vulkan.h"
+#include <cfloat>
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <cstdio>
@@ -59,12 +68,157 @@ struct SdlPresenter::Impl
     Vulkan::ImageHandle picture;
     bool vsync = true;
     std::map<uint64_t, Vulkan::ImageHandle> imported;   // A3.3: the renderer's shared pictures, by id
+    // A3.4: ImGui (overlays, PC SETTINGS, the F1 panel) drawn over the picture
+    SDL_Window *window = nullptr;
+    bool imguiReady = false, imguiFrame = false;
+    VkRenderPass imguiPass = VK_NULL_HANDLE;   // Granite's (cached) pass ImGui's pipeline was made for
+    std::unordered_map<uint64_t, Vulkan::ImageHandle> overlayTextures;   // by ImGui descriptor set
 };
+
+#ifdef PS2X_HAS_IMGUI
+namespace
+{
+SdlPresenter::Impl *g_impl = nullptr;   // the window's presenter (one window)
+
+bool imguiEvent(const void *event)
+{
+    return ImGui::GetCurrentContext() && ImGui_ImplSDL3_ProcessEvent(static_cast<const SDL_Event *>(event));
+}
+
+PFN_vkVoidFunction imguiLoad(const char *name, void *instance)
+{
+    return vkGetInstanceProcAddr(static_cast<VkInstance>(instance), name);
+}
+
+void overlay_imguiSetup()
+{
+    auto *impl = g_impl;
+    if (!impl || impl->imguiReady) return;
+    auto &device = impl->wsi.get_device();
+    auto &context = impl->wsi.get_context();
+    // ImGui's pipeline is made at the first frame, for the window's own render pass (present())
+    IMGUI_CHECKVERSION();
+    if (!ImGui::GetCurrentContext()) ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+    ImGui_ImplSDL3_InitForVulkan(impl->window);
+    ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_1, imguiLoad, context.get_instance());
+    ImGui_ImplVulkan_InitInfo init{};
+    init.ApiVersion = VK_API_VERSION_1_1;
+    init.Instance = context.get_instance();
+    init.PhysicalDevice = context.get_gpu();
+    init.Device = context.get_device();
+    init.QueueFamily = context.get_queue_info().family_indices[Vulkan::QUEUE_INDEX_GRAPHICS];
+    init.Queue = context.get_queue_info().queues[Vulkan::QUEUE_INDEX_GRAPHICS];
+    init.DescriptorPoolSize = 1024;   // the PC SETTINGS pictures (one descriptor set each) and ImGui's own
+    init.MinImageCount = 2;
+    init.ImageCount = std::max(2u, device.get_num_swapchain_images());
+    if (!ImGui_ImplVulkan_Init(&init))
+    {
+        std::fprintf(stderr, "[window:sdl] ImGui's Vulkan backend did not start: no overlays\n");
+        ImGui_ImplSDL3_Shutdown();
+        return;
+    }
+    ps2x::host::sdl::setEventHook(imguiEvent);
+    impl->imguiReady = true;
+    std::fprintf(stderr, "[window:sdl] overlays: ImGui on Vulkan\n");
+}
+
+void overlay_imguiShutdown()
+{
+    auto *impl = g_impl;
+    if (!impl || !impl->imguiReady) return;
+    auto &device = impl->wsi.get_device();
+    device.wait_idle();
+    ps2x::host::sdl::setEventHook(nullptr);
+    for (auto &[set, image] : impl->overlayTextures)
+        ImGui_ImplVulkan_RemoveTexture(reinterpret_cast<VkDescriptorSet>(set));
+    impl->overlayTextures.clear();
+    if (impl->imguiFrame) ImGui::EndFrame();
+    impl->imguiFrame = false;
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    impl->imguiPass = VK_NULL_HANDLE;
+    impl->imguiReady = false;
+}
+
+void overlay_imguiBegin()
+{
+    auto *impl = g_impl;
+    if (!impl || !impl->imguiReady || impl->imguiFrame) return;
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    ImGui::NewFrame();
+    impl->imguiFrame = true;
+}
+
+int overlay_measureText(const char *text, int size)
+{
+    if (!g_impl || !g_impl->imguiReady) return 0;
+    overlay_imguiBegin();
+    return int(ImGui::GetFont()->CalcTextSizeA(float(size), FLT_MAX, 0.0f, text).x + 0.5f);
+}
+
+void overlay_drawRect(int x, int y, int width, int height, uint32_t rgba)
+{
+    if (!g_impl || !g_impl->imguiReady) return;
+    overlay_imguiBegin();
+    ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(float(x), float(y)), ImVec2(float(x + width), float(y + height)), rgba);
+}
+
+void overlay_drawText(const char *text, int x, int y, int size, uint32_t rgba)
+{
+    if (!g_impl || !g_impl->imguiReady) return;
+    overlay_imguiBegin();
+    ImGui::GetForegroundDrawList()->AddText(ImGui::GetFont(), float(size), ImVec2(float(x), float(y)), rgba, text);
+}
+
+ps2x::host::OverlayTexture overlay_createTexture(const uint8_t *rgba, int width, int height)
+{
+    auto *impl = g_impl;
+    if (!impl || !impl->imguiReady || width <= 0 || height <= 0) return {};
+    auto &device = impl->wsi.get_device();
+    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(uint32_t(width), uint32_t(height), VK_FORMAT_R8G8B8A8_UNORM);
+    Vulkan::ImageInitialData initial{rgba, 0, 0};
+    auto image = device.create_image(info, &initial);
+    if (!image) return {};
+    const VkDescriptorSet set = ImGui_ImplVulkan_AddTexture(
+        device.get_stock_sampler(Vulkan::StockSampler::LinearClamp).get_sampler(), image->get_view().get_view().view,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!set) return {};
+    const uint64_t id = reinterpret_cast<uint64_t>(set);
+    impl->overlayTextures[id] = std::move(image);
+    return ps2x::host::OverlayTexture{id, width, height};
+}
+
+void overlay_destroyTexture(ps2x::host::OverlayTexture &texture)
+{
+    auto *impl = g_impl;
+    if (!impl || !texture) return;
+    auto it = impl->overlayTextures.find(texture.id);
+    if (it == impl->overlayTextures.end()) return;
+    impl->wsi.get_device().wait_idle();   // a frame in flight may still draw it (rare: a state list refresh)
+    ImGui_ImplVulkan_RemoveTexture(reinterpret_cast<VkDescriptorSet>(texture.id));
+    impl->overlayTextures.erase(it);
+}
+
+const ps2x::host::SdlOverlayHooks kHooks{overlay_measureText, overlay_drawRect, overlay_drawText, overlay_imguiSetup, overlay_imguiShutdown, overlay_imguiBegin,
+                                         overlay_createTexture, overlay_destroyTexture};
+} // namespace
+#endif
 
 SdlPresenter::SdlPresenter() : impl(std::make_unique<Impl>()) {}
 
 SdlPresenter::~SdlPresenter()
 {
+#ifdef PS2X_HAS_IMGUI
+    if (impl && g_impl == impl.get())
+    {
+        overlay_imguiShutdown();
+        ps2x::host::setSdlOverlayHooks(nullptr);
+        g_impl = nullptr;
+    }
+#endif
     if (impl && impl->program) impl->wsi.get_device().wait_idle();
 }
 
@@ -72,6 +226,7 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
 {
     if (!Vulkan::Context::init_loader(nullptr)) return false;
     impl->platform.window = window;
+    impl->window = window;
     impl->vsync = vsync;
     impl->wsi.set_platform(&impl->platform);
     impl->wsi.set_present_mode(vsync ? Vulkan::PresentMode::SyncToVBlank : Vulkan::PresentMode::UnlockedMaybeTear);
@@ -93,6 +248,10 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
                                            device.request_shader(k_present_frag, sizeof(k_present_frag), &fl));
     const auto &gpu = device.get_gpu_properties();
     std::fprintf(stderr, "[window:sdl] Vulkan presents on %s, vsync %s\n", gpu.deviceName, vsync ? "on" : "off");
+#ifdef PS2X_HAS_IMGUI
+    g_impl = impl.get();
+    ps2x::host::setSdlOverlayHooks(&kHooks);
+#endif
     return impl->program != nullptr;
 }
 
@@ -237,6 +396,28 @@ void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t 
         cmd->set_viewport({rect[0], rect[1], rect[2], rect[3], 0.0f, 1.0f});
         cmd->draw(3);
     }
+#ifdef PS2X_HAS_IMGUI
+    if (impl->imguiFrame)
+    {
+        // ImGui sets its own viewport (the whole window) and pipeline: nothing of Granite's is drawn after it
+        Vulkan::DeferredPipelineCompile state{};
+        cmd->extract_pipeline_state(state);   // the pass Granite began (its compatible form)
+        const VkRenderPass pass = state.compatible_render_pass ? state.compatible_render_pass->get_render_pass() : VK_NULL_HANDLE;
+        if (pass != VK_NULL_HANDLE && pass != impl->imguiPass)
+        {
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            pipeline.RenderPass = pass;
+            pipeline.Subpass = 0;
+            pipeline.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            impl->imguiPass = pass;
+        }
+        ImGui::Render();
+        if (impl->imguiPass != VK_NULL_HANDLE)
+            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd->get_command_buffer());
+        impl->imguiFrame = false;
+    }
+#endif
     cmd->end_render_pass();
     device.submit(cmd);
     impl->wsi.end_frame();

@@ -134,4 +134,24 @@ namespace ps2x::host
         if (captured) DisableCursor();
         else EnableCursor();
     }
+
+    namespace { const SdlOverlayHooks *g_overlayHooks = nullptr; }
+    void setSdlOverlayHooks(const SdlOverlayHooks *hooks) { g_overlayHooks = hooks; }
+    const SdlOverlayHooks *sdlOverlayHooks() { return g_overlayHooks; }
+
+    int measureText(const char *text, int size)
+    {
+        if (g_backend == Backend::Sdl) return g_overlayHooks ? g_overlayHooks->measureText(text, size) : 0;
+        return MeasureText(text, size);
+    }
+    void drawRect(int x, int y, int width, int height, uint32_t rgba)
+    {
+        if (g_backend == Backend::Sdl) { if (g_overlayHooks) g_overlayHooks->drawRect(x, y, width, height, rgba); return; }
+        DrawRectangle(x, y, width, height, Color{uint8_t(rgba), uint8_t(rgba >> 8), uint8_t(rgba >> 16), uint8_t(rgba >> 24)});
+    }
+    void drawText(const char *text, int x, int y, int size, uint32_t rgba)
+    {
+        if (g_backend == Backend::Sdl) { if (g_overlayHooks) g_overlayHooks->drawText(text, x, y, size, rgba); return; }
+        DrawText(text, x, y, size, Color{uint8_t(rgba), uint8_t(rgba >> 8), uint8_t(rgba >> 16), uint8_t(rgba >> 24)});
+    }
 }

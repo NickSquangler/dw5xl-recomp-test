@@ -729,7 +729,7 @@ const char *kMenuHelp[kMenuRows] = {"Back to the game.", "Saves the game as it i
 const char *kMainMenuRefused = "Not here: the game can't return to its main menu from this screen.";
 const char *kMainMenuQuestion[2] = {"Return to the main menu?", "Progress since your last save will be lost."};
 const char *kScreenNames[4] = {"MENU", "PC SETTINGS", "SAVE STATE", "LOAD STATE"};
-struct SlotInfo { bool used = false; std::filesystem::file_time_type written{}; std::time_t time = 0; bool olderThanCard = false; Texture2D picture{}; };
+struct SlotInfo { bool used = false; std::filesystem::file_time_type written{}; std::time_t time = 0; bool olderThanCard = false; ps2x::host::OverlayTexture picture{}; };
 struct MenuState {
     Screen screen = Screen::Menu;
     int menuRow = 0, listRow = 0;
@@ -806,7 +806,7 @@ void refreshSlots(bool log)
     M.cardTime = M.cardWritten == std::filesystem::file_time_type::min() ? 0 : wallTime(M.cardWritten);
     for (int r = 0; r <= kSlots; ++r) {
         SlotInfo &slot = M.slots[size_t(r)];
-        if (slot.picture.id) { UnloadTexture(slot.picture); slot.picture = {}; }
+        if (slot.picture) ps2x::host::destroyOverlayTexture(slot.picture);
         slot.written = std::filesystem::last_write_time(slotPath(r), ec);
         slot.used = !ec;
         slot.time = slot.used ? wallTime(slot.written) : 0;
@@ -814,9 +814,12 @@ void refreshSlots(bool log)
         std::filesystem::path png = slotPath(r);
         png.replace_extension(".png");
         if (slot.used && std::filesystem::exists(png, ec)) {
-            slot.picture = LoadTexture(png.string().c_str());
-            SetTextureFilter(slot.picture, TEXTURE_FILTER_BILINEAR);
-            SetTextureWrap(slot.picture, TEXTURE_WRAP_CLAMP);
+            ::Image image = LoadImage(png.string().c_str());   // A3.4: a picture for either window
+            if (image.data) {
+                ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+                slot.picture = ps2x::host::createOverlayTexture(static_cast<const uint8_t *>(image.data), image.width, image.height);
+                UnloadImage(image);
+            }
         }
     }
     if (!log) return;
@@ -1099,7 +1102,7 @@ const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How 
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
 
-struct Tex { Texture2D t{}; int w = 0, h = 0; };      // w, h: the picture's size in its source texels
+struct Tex { ps2x::host::OverlayTexture t{}; int w = 0, h = 0; };      // w, h: the picture's size in its source texels
 struct Assets {
     bool tried = false, ok = false;
     Tex label[dw5xl::pcsettings::kLabelRows], pageLabel[dw5xl::pcsettings::kMenuChoices], pageHelp[dw5xl::pcsettings::kMenuChoices], labelDefault, onOff[2][2];   // onOff[ON/OFF][white/yellow]
@@ -1120,11 +1123,9 @@ struct Assets {
 Tex upload(const MImage &img)
 {
     Tex t; t.w = img.w; t.h = img.h;
-    ::Image ri{const_cast<uint8_t *>(img.rgba.data()), img.w, img.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-    t.t = LoadTextureFromImage(ri);
-    SetTextureFilter(t.t, TEXTURE_FILTER_BILINEAR);
-    SetTextureWrap(t.t, TEXTURE_WRAP_CLAMP);          // filtering at an edge must not reach the opposite edge (027 v4:
-                                                      // a dark line at the ground picture's top in big windows)
+    // smooth, edges clamped: filtering at an edge must not reach the opposite edge (027 v4: a dark line at the
+    // ground picture's top in big windows). A3.4: a picture for either window.
+    t.t = ps2x::host::createOverlayTexture(img.rgba.data(), img.w, img.h);
     return t;
 }
 MImage tinted(MImage img, const float k[3]) { for (size_t i = 0; i < img.rgba.size(); i += 4) for (int c = 0; c < 3; ++c) img.rgba[i + c] = uint8_t(std::min(255.0f, img.rgba[i + c] * k[c])); return img; }
@@ -1333,7 +1334,7 @@ void buildAssets()
 struct Map { float x, y, sx, sy; ImVec2 at(float gx, float gy) const { return ImVec2(x + gx * sx, y + gy * sy); } };
 void image(ImDrawList *dl, const Map &m, const Tex &t, float gx, float gy, float gw, float gh, ImU32 tint = IM_COL32_WHITE)
 {
-    if (!t.t.id) return;
+    if (!t.t) return;
     dl->AddImage(ImTextureID(t.t.id), m.at(gx, gy), m.at(gx + gw, gy + gh), ImVec2(0, 0), ImVec2(1, 1), tint);
 }
 void separator(ImDrawList *dl, const Map &m, float gy, float fullEnd, float fadeEnd)
@@ -1470,7 +1471,7 @@ void drawList(ImDrawList *dl, const Map &m)
     }
     const SlotInfo &sel = M.slots[size_t(M.listRow)];
     dl->AddRectFilled(m.at(300, 96), m.at(500, 271), IM_COL32(0, 0, 0, 170));
-    if (sel.used && sel.picture.id)
+    if (sel.used && sel.picture)
         dl->AddImage(ImTextureID(sel.picture.id), m.at(302, 98), m.at(498, 269));
     else if (sel.used) {                              // a state from before pictures were saved with states
         const Tex &none = smallTex("No picture");

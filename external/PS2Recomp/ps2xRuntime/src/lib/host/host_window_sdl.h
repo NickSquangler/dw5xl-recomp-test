@@ -12,6 +12,8 @@ namespace ps2x::host::sdl
     SDL_Window *window();
     void pollEvents();
     bool closeRequested();
+    // Issue 101 A3.4: every event also goes here first (ImGui), when set
+    void setEventHook(bool (*hook)(const void *sdlEvent));
 
     bool hidden();
     bool focused();

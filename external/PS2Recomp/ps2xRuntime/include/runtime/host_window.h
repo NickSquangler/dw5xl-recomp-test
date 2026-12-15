@@ -4,6 +4,8 @@
 // use raylib's numbers (KEY_*, GAMEPAD_*, MOUSE_BUTTON_*): key bindings saved in dw5xl.ini keep their meaning, and
 // another window maps them with a table.
 
+#include <cstdint>
+
 namespace ps2x::host
 {
     // Which window the port runs in (A3.2): raylib's OpenGL window (default for now) or the SDL3 window that Vulkan
@@ -56,4 +58,41 @@ namespace ps2x::host
     float mouseWheel();
     void mouseDelta(float &dx, float &dy);
     void setCursorCaptured(bool captured);   // hidden and held in the window (mouse look)
+
+    // Issue 101 A3.4: drawing over the picture (window pixels), in either window. Colours are RGBA bytes packed
+    // r | g << 8 | b << 16 | a << 24 (ImGui's IM_COL32). raylib draws them at once; the SDL window draws them with the
+    // overlays (ImGui) when it presents.
+    int measureText(const char *text, int size);
+    void drawRect(int x, int y, int width, int height, uint32_t rgba);
+    void drawText(const char *text, int x, int y, int size, uint32_t rgba);
+
+    // A picture for ImGui (ImTextureID(texture.id)): smooth filtering, edges clamped.
+    struct OverlayTexture
+    {
+        uint64_t id = 0;
+        int width = 0, height = 0;
+        explicit operator bool() const { return id != 0; }
+    };
+    // The ImGui frame of the window (debug builds with ImGui; src/lib/host/host_imgui.cpp)
+    void imguiSetup();
+    void imguiShutdown();
+    void imguiBegin();
+    void imguiEnd();
+    OverlayTexture createOverlayTexture(const uint8_t *rgba, int width, int height);
+    void destroyOverlayTexture(OverlayTexture &texture);
+
+    // What the SDL window's presenter does for the functions above (registered by it; none: nothing is drawn)
+    struct SdlOverlayHooks
+    {
+        int (*measureText)(const char *text, int size);
+        void (*drawRect)(int x, int y, int width, int height, uint32_t rgba);
+        void (*drawText)(const char *text, int x, int y, int size, uint32_t rgba);
+        void (*imguiSetup)();
+        void (*imguiShutdown)();
+        void (*imguiBegin)();
+        OverlayTexture (*createTexture)(const uint8_t *rgba, int width, int height);
+        void (*destroyTexture)(OverlayTexture &texture);
+    };
+    void setSdlOverlayHooks(const SdlOverlayHooks *hooks);
+    const SdlOverlayHooks *sdlOverlayHooks();
 }

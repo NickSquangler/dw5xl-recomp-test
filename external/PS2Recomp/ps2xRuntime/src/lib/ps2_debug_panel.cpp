@@ -2183,7 +2183,7 @@ void PS2DebugPanel::initialize()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (!m_initialized)
     {
-        rlImGuiSetup(true);
+        ps2x::host::imguiSetup();   // A3.4: rlImGui, or ImGui on Vulkan in the SDL window
         m_initialized = true;
     }
 #endif
@@ -2194,7 +2194,7 @@ void PS2DebugPanel::shutdown()
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
     if (m_initialized)
     {
-        rlImGuiShutdown();
+        ps2x::host::imguiShutdown();
         m_initialized = false;
     }
 #endif
@@ -2220,14 +2220,14 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
-    rlImGuiBegin();
+    ps2x::host::imguiBegin();
     if (overlay)
     {
         m_overlayDraw();
     }
     if (!debugger)
     {
-        rlImGuiEnd();
+        ps2x::host::imguiEnd();
         return;
     }
 
@@ -2316,7 +2316,7 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
     }
     ImGui::End();
 
-    rlImGuiEnd();
+    ps2x::host::imguiEnd();
 #else
     (void)runtime;
 #endif

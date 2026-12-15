@@ -479,6 +479,24 @@ namespace ps2x_dev
     static uint32_t s_lastFrameW = 0u;
     static uint32_t s_lastFrameH = 0u;
     static uint32_t s_lastFrameRows = 1u; // rows in s_lastFrame (FB_HEIGHT)
+    // Issue 101 A3.4: the last picture went to the SDL window on the GPU; s_lastFrame is filled from the window's
+    // image when something needs the pixels (frame dumps, state pictures), not every frame.
+    static bool s_lastFrameOnGpu = false;
+    static void ensureLastFramePixels()
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        if (!s_lastFrameOnGpu || !g_sdlPresenter)
+            return;
+        uint32_t w = 0u, h = 0u;
+        if (g_sdlPresenter->readPicture(s_lastFrame, w, h))
+        {
+            s_lastFrameW = w;
+            s_lastFrameH = h;
+            s_lastFrameRows = h;
+        }
+        s_lastFrameOnGpu = false;
+#endif
+    }
 
     static uint32_t buttonMask(const std::string &nameIn)
     {
@@ -518,6 +536,7 @@ namespace ps2x_dev
 
     static bool writePng(const std::string &path)
     {
+        ensureLastFramePixels();
         if (s_lastFrame.empty() || s_lastFrameW == 0u || s_lastFrameH == 0u)
             return false;
         // s_lastFrame rows are FB_WIDTH (640) pixels apart
@@ -1364,6 +1383,7 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         if (width != tex.width() || height != tex.height())
             tex.resize(width, height);
         tex.updateGpu();
+        ps2x_dev::s_lastFrameOnGpu = true;
         s_windowFrameNewPicture = true;
         s_lastWidth = outWidth = width;
         s_lastHeight = outHeight = height;
@@ -1471,6 +1491,7 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }, copyBytes);
         }
     }
+    ps2x_dev::s_lastFrameOnGpu = false;
     ps2x_dev::s_lastFrameW = copyWidth;
     ps2x_dev::s_lastFrameH = copyHeight;
     ps2x_dev::s_lastFrameRows = texHeight;
@@ -1742,6 +1763,7 @@ std::filesystem::path PS2Runtime::stateDirectory()
 void PS2Runtime::requestStateWithPicture(bool save, const std::string &path, const std::string &backup)
 {
     const std::string &target = save ? path : backup;
+    ps2x_dev::ensureLastFramePixels();
     const uint32_t w = ps2x_dev::s_lastFrameW, h = ps2x_dev::s_lastFrameH;
     if (!target.empty() && w != 0u && h != 0u && !ps2x_dev::s_lastFrame.empty())
     {
@@ -2119,9 +2141,8 @@ bool PS2Runtime::initialize(const char *title)
         const bool sdlWindow = ps2x::host::backend() == ps2x::host::Backend::Sdl;
         if (!sdlWindow)
             SetTargetFPS(configuredHostTargetFps());
-        if (sdlWindow && m_debugUiInitCallback)   // A3.4: the imgui overlays (PC SETTINGS, F1) move to Vulkan
-            std::fprintf(stderr, "[window:sdl] no overlays yet: PC SETTINGS and the F1 panel need raylib's window (A3.4)\n");
-        else if (m_debugUiInitCallback)
+        (void)sdlWindow;   // A3.4: the ImGui overlays (PC SETTINGS, F1) run in either window
+        if (m_debugUiInitCallback)
         {
             m_debugUiInitCallback(*this, m_debugUiUserData);
             m_debugUiInitialized = true;
@@ -4373,37 +4394,39 @@ void PS2Runtime::run()
             s_maxFrameMs = 0.0f;
         }
 
-        if (s_showFpsOverlay && !sdlWindow && !ps2x::host::hidden())
+        // A3.4: Color -> the window layer's packed RGBA
+        auto packed = [](Color c) { return uint32_t(c.r) | uint32_t(c.g) << 8 | uint32_t(c.b) << 16 | uint32_t(c.a) << 24; };
+        if (s_showFpsOverlay && !ps2x::host::hidden())
         {
             const uint32_t aaNow = m_gs.getAASamples();
             const char *fpsText = TextFormat("FPS: %.0f  |  VSync: %.1f  |  Output: %ux (%ux%u)  |  AA: %ux%s",
                 s_gameFps, s_vsyncRate, m_gs.getResolutionScale(), presentWidth, presentHeight, aaNow,
                 aaNow < s_aaChoice ? TextFormat(" (set %ux, max at this output)", s_aaChoice) : "");
             constexpr int kFontSize = 18;
-            const int textW = MeasureText(fpsText, kFontSize);
-            DrawRectangle(8, 8, textW + 16, kFontSize + 10, Fade(BLACK, 0.75f));
+            const int textW = ps2x::host::measureText(fpsText, kFontSize);
+            ps2x::host::drawRect(8, 8, textW + 16, kFontSize + 10, packed(Fade(BLACK, 0.75f)));
             const Color statColor = (s_gameFps >= 45.0f && s_vsyncRate >= 45.0f) ? GREEN :
                                     (s_gameFps >= 25.0f && s_vsyncRate >= 25.0f) ? YELLOW : RED;
-            DrawText(fpsText, 16, 13, kFontSize, statColor);
+            ps2x::host::drawText(fpsText, 16, 13, kFontSize, packed(statColor));
         }
-        if (s_showBuildOverlay && !sdlWindow && !ps2x::host::hidden())
+        if (s_showBuildOverlay && !ps2x::host::hidden())
         {
             const char *buildText = TextFormat("Build: %s  |  Tick: %llu",
                 m_buildId.empty() ? "unknown" : m_buildId.c_str(), static_cast<unsigned long long>(currentVsync));
             constexpr int kFontSize = 18;
             const int y = s_showFpsOverlay ? 44 : 8;
-            DrawRectangle(8, y, MeasureText(buildText, kFontSize) + 16, kFontSize + 10, Fade(BLACK, 0.75f));
-            DrawText(buildText, 16, y + 5, kFontSize, WHITE);
+            ps2x::host::drawRect(8, y, ps2x::host::measureText(buildText, kFontSize) + 16, kFontSize + 10, packed(Fade(BLACK, 0.75f)));
+            ps2x::host::drawText(buildText, 16, y + 5, kFontSize, packed(WHITE));
         }
         // Issue 027 v3: the result of F5 / F9 for a few seconds, centred at the bottom of the window. While a host screen
         // pauses the game (027 v4: the states menu), that screen shows it in its own help line.
-        if (const std::string message = stateMessage(); !message.empty() && !sdlWindow && !ps2x::host::hidden() && !eeScheduler().hostPaused())
+        if (const std::string message = stateMessage(); !message.empty() && !ps2x::host::hidden() && !eeScheduler().hostPaused())
         {
             constexpr int kFontSize = 22;
-            const int textW = MeasureText(message.c_str(), kFontSize);
+            const int textW = ps2x::host::measureText(message.c_str(), kFontSize);
             const int x = (ps2x::host::renderWidth() - textW) / 2, y = ps2x::host::renderHeight() - kFontSize - 40;
-            DrawRectangle(x - 12, y - 7, textW + 24, kFontSize + 14, Fade(BLACK, 0.75f));
-            DrawText(message.c_str(), x, y, kFontSize, WHITE);
+            ps2x::host::drawRect(x - 12, y - 7, textW + 24, kFontSize + 14, packed(Fade(BLACK, 0.75f)));
+            ps2x::host::drawText(message.c_str(), x, y, kFontSize, packed(WHITE));
         }
 
         // DW5XL-DEBUG issue 023 3S: PS2X_WINDOW_SHOT=<field>:<path.png> saves the whole window (overlays included)
@@ -4417,6 +4440,13 @@ void PS2Runtime::run()
                 }
             }
             if (!m_windowShotRequest.empty() && s_shotPath.empty()) { s_shotPath = m_windowShotRequest; s_shotTick = 0; m_windowShotRequest.clear(); }
+            if (!s_shotPath.empty() && currentVsync >= s_shotTick && sdlWindow) {
+                // A3.4: the SDL window saves the game picture without the overlays
+                ps2x_dev::writePng(s_shotPath);
+                std::fprintf(stderr, "[window:shot] field %llu -> %s (picture only in the SDL window)\n",
+                             static_cast<unsigned long long>(currentVsync), s_shotPath.c_str());
+                s_shotPath.clear();
+            }
             if (!s_shotPath.empty() && currentVsync >= s_shotTick && !sdlWindow) {
                 rlDrawRenderBatchActive(); // raylib's text and boxes of this frame are still batched until now
                 ::Image shot = LoadImageFromScreen();

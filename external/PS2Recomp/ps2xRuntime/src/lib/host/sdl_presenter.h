@@ -30,8 +30,8 @@ public:
     void present(const uint8_t *pixels, uint32_t imageWidth, uint32_t imageHeight, uint32_t sourceWidth,
                  uint32_t sourceHeight, const float rect[4], bool smooth);
 
-private:
     struct Impl;
+private:
     std::unique_ptr<Impl> impl;
 };
 }
