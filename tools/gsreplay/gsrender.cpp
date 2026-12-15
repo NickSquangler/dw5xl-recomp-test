@@ -147,6 +147,25 @@ int main(int argc, char **argv)
                 ps2x::native::Scene::setShadows(false);
             else if (arg == "--frames-before-copy")   // issue 103 (test aid): ... before the frame's copy into the shown buffer
                 framesBeforeCopy = true;
+            else if (arg == "--set" && i + 1 < argc)   // issue 103: a PC SETTINGS -> RENDERER switch, name=on|off
+            {
+                const std::string kv = argv[++i];
+                const auto eq = kv.find('=');
+                const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (value != "on" && value != "off") throw std::runtime_error("--set " + kv + ": name=on|off");
+                const bool on = value == "on";
+                namespace n = ps2x::native;
+                if (key == "shading") n::Scene::setPerPixelLighting(on);
+                else if (key == "specular") n::Scene::setSpecular(on);
+                else if (key == "shadows") n::Scene::setShadows(on);
+                else if (key == "occlusion") n::Scene::setAmbientOcclusion(on);
+                else if (key == "bounce") n::Scene::setGlobalIllumination(on);
+                else if (key == "terrain") n::Scene::setNativeTerrain(on);
+                else if (key == "buildings") n::Scene::setNativeBuildings(on);
+                else if (key == "props") n::Scene::setNativeProps(on);
+                else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
+                else throw std::runtime_error("--set: shading|specular|shadows|occlusion|bounce|terrain|buildings|props|world");
+            }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
             else
@@ -404,6 +423,8 @@ int main(int argc, char **argv)
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),
                                         (unsigned long long)n.shadowCastersMax.load());
+                        if (n.blobShadowsSkipped.load())   // issue 103: the game's round shadows left out (SHADOWS on)
+                            std::printf("  game blob shadows left out: %llu triangles\n", (unsigned long long)n.blobShadowsSkipped.load());
                         // Issue 103 step 1: frames drawn whole by the frame queue
                         std::printf("  frames: game frames %llu, collected %llu, split read/display/other %llu/%llu/%llu, stops %llu, "
                                     "shadows from this frame %llu, world from record %llu/%llu\n",

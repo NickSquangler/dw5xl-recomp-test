@@ -131,6 +131,8 @@ namespace ps2x::native
         // issue 103 (owner: menus at full resolution): pictures of a copy-only buffer taken from its source, and
         // fields shown that way
         std::atomic<uint64_t> shownCopies{0}, shownFromSource{0};
+        // issue 103: the game's round blob-shadow triangles left out because SHADOWS draws real ones
+        std::atomic<uint64_t> blobShadowsSkipped{0};
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};

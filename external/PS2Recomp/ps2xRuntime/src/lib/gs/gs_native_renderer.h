@@ -148,6 +148,7 @@ private:
     void storeTimed(const void *nativePass, void *surface);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
     void noteCopy(uint32_t fbp, uint32_t source, const double span[4]);
     static bool showCopySource();
+    static bool keepBlobShadows();   // issue 103: PS2X_KEEP_BLOB_SHADOWS=1
     void updateDirtyPages();
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws

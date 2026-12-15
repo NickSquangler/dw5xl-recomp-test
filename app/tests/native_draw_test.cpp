@@ -884,6 +884,73 @@ void lineChecks()
     CHECK(slantMissed == 0u);
     CHECK(slantFar <= 2u);              // only at its ends (the GS leaves its last pixel out)
 }
+
+// Issue 103: the game's round blob shadow (black untextured fan, alpha fading to 0 at the rim, blended) is left out
+// with SHADOWS on and drawn with SHADOWS off; a fan with colour, or without a transparent rim, is always drawn.
+void blobShadowChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    // white backgrounds, then the fans over them
+    const auto fans = [&](uint32_t fb, bool shadows) {
+        ps2x::native::Scene::setShadows(shadows);
+        GSDrawState s = drawState(fb, 100);
+        s.context.test = 0;
+        s.prim.iip = true;
+        GSPrimitiveBatch bg{};
+        bg.state = s;
+        bg.state.prim.type = GS_PRIM_SPRITE;
+        bg.vertexCount = 2;
+        bg.vertices[0] = gsVertex({0, 0, 0, 255, 255, 255, 128});
+        bg.vertices[1] = gsVertex({256, 192, 0, 255, 255, 255, 128});
+        b.Submit(bg);
+        const auto fan = [&](float cx, uint8_t rgb, uint8_t rimAlpha) {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = GS_PRIM_TRIFAN;
+            p.state.prim.abe = true;
+            p.state.context.alpha = 0x44;   // (Cs - Cd) * As + Cd
+            p.vertexCount = 3;
+            p.vertices[0] = gsVertex({cx, 96, 0, rgb, rgb, rgb, 100});
+            p.vertices[1] = gsVertex({cx - 30, 80, 0, rgb, rgb, rgb, rimAlpha});
+            p.vertices[2] = gsVertex({cx + 30, 80, 0, rgb, rgb, rgb, rimAlpha});
+            b.Submit(p);
+        };
+        fan(50, 0, 0);      // the game's blob shadow
+        fan(130, 90, 0);    // coloured: not a shadow
+        fan(210, 0, 100);   // no transparent rim: not a shadow
+    };
+    fans(0, true);
+    fans(50, false);
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto dark = [&](uint32_t page, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return (w & 0xFFu) < 250u;
+    };
+    const auto darkIn = [&](uint32_t page, uint32_t x0, uint32_t x1) {
+        uint32_t n = 0;
+        for (uint32_t y = 80; y < 96; ++y)
+            for (uint32_t x = x0; x < x1; ++x) n += dark(page, x, y);
+        return n;
+    };
+    const uint32_t blobOn = darkIn(0, 20, 80), blobOff = darkIn(50, 20, 80);
+    const uint32_t colourOn = darkIn(0, 100, 160), rimOn = darkIn(0, 180, 240);
+    std::printf("blob shadows: SHADOWS on %u dark pixels, off %u; coloured fan %u, fan without a clear rim %u\n",
+                blobOn, blobOff, colourOn, rimOn);
+    CHECK(blobOn == 0u);
+    CHECK(blobOff > 100u);
+    CHECK(colourOn > 100u);
+    CHECK(rimOn > 100u);
+    ps2x::native::Scene::setShadows(false);
+}
 } // namespace
 
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
@@ -1115,6 +1182,7 @@ int main()
         occlusionChecks();
         bounceChecks();
         lineChecks();
+        blobShadowChecks();
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

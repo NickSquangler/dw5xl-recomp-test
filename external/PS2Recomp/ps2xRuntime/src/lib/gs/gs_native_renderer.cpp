@@ -1164,6 +1164,28 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const bool zWrite = !c.zbuf.zmask;
     if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(R::RefuseZFormat, __LINE__);
     if (zte && ztst == 0u) return Add::Ok; // never passes: nothing to draw
+    // Issue 103 (owner 2026-12-15: "if dynamic shadows are on, that shadow circle shouldn't be drawn"): the game's own
+    // round shadow under each character is an untextured triangle fan in black whose alpha fades from the centre to 0
+    // at the rim, alpha-blended over the ground (rec4: 168 fan triangles a frame, centre alpha 0x60-0x80). With SHADOWS
+    // on the shadow map darkens the ground under the characters instead, so these are left out
+    // (PS2X_KEEP_BLOB_SHADOWS=1 keeps them).
+    if (!mesh && s.prim.type == GS_PRIM_TRIFAN && !s.prim.tme && s.prim.abe && (c.alpha & 0xFFu) == 0x44u &&
+        native::Scene::shadows() && !keepBlobShadows())
+    {
+        bool black = true, rim = false;
+        for (size_t i = 0; i < count && black; ++i)
+            for (uint32_t q = 0; q < prims[i].vertexCount; ++q)
+            {
+                const GSVertex &v = prims[i].vertices[q];
+                black = black && v.r == 0 && v.g == 0 && v.b == 0;
+                rim = rim || v.a == 0;
+            }
+        if (black && rim)
+        {
+            ++native::counters().blobShadowsSkipped;
+            return Add::Ok;
+        }
+    }
 
     // Phase 2 shadows: a new frame makes the last frame's casters this frame's shadow casters. A frame starts where
     // the game clears the whole scene picture (an untextured, unblended sprite over the scene buffer's scissor), in
@@ -2198,6 +2220,12 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
         }
     m_shownFbp = ~0u;
     return {};
+}
+
+bool NativeRenderer::keepBlobShadows()
+{
+    static const bool keep = [] { const char *v = std::getenv("PS2X_KEEP_BLOB_SHADOWS"); return v && *v == '1'; }();
+    return keep;
 }
 
 bool NativeRenderer::showCopySource()
