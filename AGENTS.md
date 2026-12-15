@@ -70,6 +70,7 @@ Ghidra, PCSX2, record/replay, pitfalls): "Reference" at the end of this file. Hi
    4x from its save state, a timed minute and a short untimed tail; the Opening at 1x). About 5.5 minutes after a
    compile, seconds for the same program again. Run an old game test only for the area you are changing
    (`run.py area <name>`; `run.py area` lists the groups) or when the user asks, and before a release.
+   In the Linux cloud run `ctest -E 'setup_build|state_archive|vu1_lift'` (owner 2026-12-15: the first two fail on Linux only and pass in the Windows CI; vu1_lift needs the PAL disc's SLES_538.60, which the owner does not have).
    CI (owner 2026-12-15): Windows build and tests only (`.github/workflows/build.yml`, pushes to main and `ci/**`, no game data); push a work branch as `ci/<name>` (with the owner's yes) to have it built.
    **No full tier any more (owner 2026-11-03: too long, too many tests).** After fixing at least three specs,
    recommend a standard-tier run and ask the user directly before running it. Never start a tier without the user's
