@@ -51,6 +51,8 @@ if(PS2X_ENABLE_VULKAN_GS)
         src/lib/gs/gs_texture_replace.cpp src/lib/gs/gs_texture_png.cpp src/lib/gs/gs_texture_dds.cpp
         src/lib/gs/gs_texture_mips.cpp src/lib/gs/gs_texture_pack.cpp)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
+    # Issue 101 M3: SMAA's area and search tables (smaa/AreaTex.h, smaa/SearchTex.h; MIT, shipped with Granite)
+    target_include_directories(ps2_runtime PRIVATE "${PS2X_PARALLEL_GS_SOURCE_DIR}/Granite/tools")
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_VULKAN_GS=1)
 
     # Issue 101 A3.2: the SDL3 window that Vulkan presents to (PS2X_WINDOW=sdl). SDL3 is zlib-licensed.

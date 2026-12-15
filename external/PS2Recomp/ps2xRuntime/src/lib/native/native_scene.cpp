@@ -218,6 +218,9 @@ namespace ps2x::native
     {
         g_filter.store(n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0, std::memory_order_relaxed);
     }
+    namespace { std::atomic<int> g_antiAliasing{0}; }
+    int Scene::antiAliasing() { return g_antiAliasing.load(std::memory_order_relaxed); }
+    void Scene::setAntiAliasing(int mode) { g_antiAliasing.store(mode == 1 ? 1 : 0, std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}, g_props{true}; }
     bool Scene::nativeProps() { return g_props.load(std::memory_order_relaxed); }
     void Scene::setNativeProps(bool on) { g_props.store(on, std::memory_order_relaxed); }

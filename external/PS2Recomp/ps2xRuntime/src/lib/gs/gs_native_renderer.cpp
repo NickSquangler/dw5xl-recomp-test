@@ -21,6 +21,9 @@
 namespace
 {
 #include "../native/native_shaders.inc"
+// Issue 101 M3: SMAA's precomputed tables (Jimenez et al., MIT; Granite/tools/smaa)
+#include "smaa/AreaTex.h"
+#include "smaa/SearchTex.h"
 
 using namespace Vulkan;
 
@@ -145,6 +148,26 @@ ResourceLayout effectsLayout()
     l.push_constant_size = sizeof(ApplyPush);
     return l;
 }
+// Issue 101 M3: the SMAA passes (native_smaa_*.vert/.frag): the picture's metrics as push constants, a full-picture
+// triangle without vertex data, and `samplers` combined image samplers in the fragment shader
+constexpr uint32_t kSmaaPush = 16;
+ResourceLayout smaaVertexLayout()
+{
+    ResourceLayout l{};
+    l.push_constant_size = kSmaaPush;
+    return l;
+}
+ResourceLayout smaaFragmentLayout(uint32_t samplers)
+{
+    ResourceLayout l{};
+    l.sets[0].sampled_image_mask = (1u << samplers) - 1u;
+    l.sets[0].fp_mask = (1u << samplers) - 1u;
+    for (uint32_t i = 0; i < samplers; ++i) l.sets[0].meta[i].array_size = 1;
+    l.output_mask = 1u;
+    l.push_constant_size = kSmaaPush;
+    return l;
+}
+
 ResourceLayout shadowVertexLayout()
 {
     ResourceLayout l{};
@@ -271,6 +294,8 @@ struct NativeRenderer::Impl
     Device &device;
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr;
     Program *texDecode = nullptr;   // issue 103 step 3
+    Program *smaaEdge = nullptr, *smaaWeight = nullptr, *smaaBlend = nullptr;   // issue 101 M3
+    ImageHandle smaaArea, smaaSearch, smaaEdges, smaaWeights;
     ImageHandle shadowMap;
     BufferHandle scratch;
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
@@ -597,6 +622,16 @@ struct NativeRenderer::Impl
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
+        {
+            const ResourceLayout sv = smaaVertexLayout(), f1 = smaaFragmentLayout(1), f2 = smaaFragmentLayout(2),
+                                 f3 = smaaFragmentLayout(3);
+            smaaEdge = device.request_program(device.request_shader(k_native_smaa_edge_vert, sizeof(k_native_smaa_edge_vert), &sv),
+                                              device.request_shader(k_native_smaa_edge_frag, sizeof(k_native_smaa_edge_frag), &f1));
+            smaaWeight = device.request_program(device.request_shader(k_native_smaa_weight_vert, sizeof(k_native_smaa_weight_vert), &sv),
+                                                device.request_shader(k_native_smaa_weight_frag, sizeof(k_native_smaa_weight_frag), &f3));
+            smaaBlend = device.request_program(device.request_shader(k_native_smaa_blend_vert, sizeof(k_native_smaa_blend_vert), &sv),
+                                               device.request_shader(k_native_smaa_blend_frag, sizeof(k_native_smaa_blend_frag), &f2));
+        }
         ImageCreateInfo sinfo{};
         sinfo.width = kShadowSize;
         sinfo.height = kShadowSize;
@@ -646,6 +681,67 @@ struct NativeRenderer::Impl
             r.image = hd;
         }
         return hd;
+    }
+
+    // Issue 101 M3: SMAA over a picture (Granite's three passes: edges from luma, blending weights, neighbourhood
+    // blending), at the picture's own resolution. The result goes to the picture's copy image, then back into the
+    // picture; alpha and every pixel without blending weights keep their exact values (native_smaa_blend.frag).
+    void smaa(CommandBuffer &cmd, Surface &s)
+    {
+        if (!smaaArea)
+        {
+            ImageInitialData area{areaTexBytes, 0, 0}, search{searchTexBytes, 0, 0};
+            smaaArea = device.create_image(ImageCreateInfo::immutable_2d_image(AREATEX_WIDTH, AREATEX_HEIGHT, VK_FORMAT_R8G8_UNORM), &area);
+            smaaSearch = device.create_image(ImageCreateInfo::immutable_2d_image(SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, VK_FORMAT_R8_UNORM), &search);
+        }
+        const auto target = [&](ImageHandle &image, VkFormat format) {
+            if (image && image->get_width() == s.W && image->get_height() == s.H) return;
+            ImageCreateInfo info{};
+            info.width = s.W;
+            info.height = s.H;
+            info.format = format;
+            info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            image = device.create_image(info);
+        };
+        target(smaaEdges, VK_FORMAT_R8G8_UNORM);
+        target(smaaWeights, VK_FORMAT_R8G8B8A8_UNORM);
+        // (the edge and weight images have the picture's size: the shaders' coordinates are fractions of it)
+        const float metrics[4] = {1.0f / float(s.W), 1.0f / float(s.H), float(s.W), float(s.H)};
+        const auto pass = [&](const ImageView &out, Program *program, bool clear, const std::initializer_list<std::pair<const ImageView *, StockSampler>> &inputs) {
+            RenderPassInfo rp;
+            rp.num_color_attachments = 1;
+            rp.color_attachments[0] = &out;
+            rp.store_attachments = 1u;
+            if (clear) rp.clear_attachments = 1u;
+            else rp.load_attachments = 0u;
+            rp.render_area = {{0, 0}, {s.W, s.H}};
+            cmd.begin_render_pass(rp);
+            cmd.set_opaque_state();
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_program(program);
+            cmd.set_cull_mode(VK_CULL_MODE_NONE);
+            cmd.set_depth_test(false, false);
+            cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            cmd.set_viewport({0.0f, 0.0f, float(s.W), float(s.H), 0.0f, 1.0f});
+            cmd.set_scissor({{0, 0}, {s.W, s.H}});
+            uint32_t binding = 0;
+            for (const auto &[view, sampler] : inputs) cmd.set_texture(0, binding++, *view, sampler);
+            cmd.push_constants(metrics, 0, sizeof(metrics));
+            cmd.draw(3);
+            cmd.end_render_pass();
+            barrierAll(cmd);
+        };
+        barrierAll(cmd);
+        pass(smaaEdges->get_view(), smaaEdge, true, {{&s.color->get_view(), StockSampler::LinearClamp}});
+        pass(smaaWeights->get_view(), smaaWeight, true,
+             {{&smaaEdges->get_view(), StockSampler::LinearClamp}, {&smaaArea->get_view(), StockSampler::LinearClamp},
+              {&smaaSearch->get_view(), StockSampler::LinearClamp}});
+        pass(s.copy->get_view(), smaaBlend, false,
+             {{&s.color->get_view(), StockSampler::LinearClamp}, {&smaaWeights->get_view(), StockSampler::LinearClamp}});
+        cmd.copy_image(*s.color, *s.copy);
+        barrierAll(cmd);
     }
 
     void ensureTargets(uint32_t w, uint32_t h, VkDeviceSize scratchBytes)
@@ -1699,6 +1795,19 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_writeBackPages |= m_dirtyPages & texPages;   // only the pictures this texture lies under
         return Add::Flush;
     }
+    // Issue 101 M3, the scene-done hook: the HUD starts at the first draw in 2D (texels addressed as such, FST) that
+    // changes the colour of a buffer drawn into in 3D since its scene passes last ran, other than by adding light
+    // (Cs * As + Cd: the battle's glows, drawn as 2D sprites among the scene's last effects, rec4). The scene before
+    // it is drawn, then the scene passes (SMAA) run at the start of the HUD's group, then the HUD is drawn over the
+    // result, sharp. Menus (2D only) never reach it.
+    const auto sceneBuffer = std::find(m_sceneBuffers.begin(), m_sceneBuffers.end(), c.frame.fbp);
+    const bool adds = s.prim.abe && (c.alpha & 3u) == 0u && ((c.alpha >> 2) & 3u) == 2u && ((c.alpha >> 6) & 3u) == 1u;
+    if (s.prim.fst && d.blend.writeColor && !adds && sceneBuffer != m_sceneBuffers.end() && sceneDonePasses())
+    {
+        if (!m_draws.empty()) return Add::Flush;
+        m_sceneBuffers.erase(sceneBuffer);
+        m_sceneDoneFbp = c.frame.fbp;
+    }
 
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
     if (!m_draws.empty() && !(target == m_target))
@@ -1734,6 +1843,10 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
+    // Issue 101 M3: 3D (a decoded mesh, or triangles with perspective texture coordinates) changing the colour
+    if ((mesh || (!quad && !s.prim.fst)) && d.blend.writeColor &&
+        std::find(m_sceneBuffers.begin(), m_sceneBuffers.end(), c.frame.fbp) == m_sceneBuffers.end())
+        m_sceneBuffers.push_back(c.frame.fbp);
     m_texPages |= texPages;
     noteCopy(c.frame.fbp, sprite && readsPicture && !readsOwnPicture && !zWrite ? pictureSource : ~0u, pictureSpan);
     if (readsOwnPicture) m_copyTarget = true;
@@ -1803,9 +1916,11 @@ void NativeRenderer::collectGpuTimes()
             continue;
         }
         const uint64_t load = ns(m, 0, 1), shadow = ns(m, 2, 3), before = ns(m, 1, 4), draws = ns(m, 4, 5);
+        const uint64_t aa = ns(m, 6, 7);   // issue 101 M3: SMAA (before the draws, so inside "before")
         n.gpuNs[0] += load;
         n.gpuNs[1] += shadow;
-        n.gpuNs[2] += before > shadow ? before - shadow : 0;   // ground effects (occlusion, bounce light, shadows on the ground), copies
+        n.gpuNs[2] += before > shadow + aa ? before - shadow - aa : 0;   // ground effects (occlusion, bounce light, shadows on the ground), copies
+        n.gpuAaNs += aa;
         n.gpuNs[3] += draws;
         ++n.gpuGroups;
         m_gpuMarks.pop_front();
@@ -2045,6 +2160,15 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cs.pending = false;
         }
 
+        // Issue 101 M3, the scene-done hook: passes over the finished 3D scene, before this group's draws (the HUD)
+        if (m_sceneDoneFbp == t.fbp && native::Scene::antiAliasing() == 1)
+        {
+            if (gpuTimes()) marks.t[6] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            impl.smaa(cmd, s);
+            if (gpuTimes()) marks.t[7] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            ++native::counters().aaPasses;
+        }
+
         if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
         {
             cmd.copy_image(*s.copy, *s.color);
@@ -2182,6 +2306,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->hdIndex.clear();
     m_impl->endGroup();   // issue 103 step 3
     m_copyTarget = false;
+    m_sceneDoneFbp = ~0u;
     if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM (the queue is empty now)
     {
         const std::bitset<512> pages = m_writeBackPages;
@@ -2220,6 +2345,11 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
         }
     m_shownFbp = ~0u;
     return {};
+}
+
+bool NativeRenderer::sceneDonePasses()
+{
+    return native::Scene::antiAliasing() == 1;   // issue 101 M3: SMAA (other passes over the finished scene: add here)
 }
 
 bool NativeRenderer::keepBlobShadows()

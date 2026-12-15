@@ -358,6 +358,8 @@ void install(PS2Runtime &runtime)
         ps2x::native::Scene::setResolution(text == "1080p" ? 1 : text == "1440p" ? 2 : text == "4k" ? 3 : text == "ps2" ? 4 : 0);
     if (ps2x::settings::loadText("texture_filter", text))   // issue 101 M2: off, 2x, 4x, 8x, 16x
         ps2x::native::Scene::setTextureFilter(text == "off" ? 0 : std::atoi(text.c_str()));
+    if (ps2x::settings::loadText("anti_aliasing", text))   // issue 101 M3: off, smaa
+        ps2x::native::Scene::setAntiAliasing(text == "smaa" ? 1 : 0);
     runtime.setPictureShape(kShapes[g_aspect.load()]);
 }
 } // namespace

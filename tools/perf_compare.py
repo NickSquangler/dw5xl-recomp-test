@@ -157,6 +157,7 @@ def summary(run, lo, hi, battle):
         ("  effects ms per second", mean([g["s_effects"] for g in gpu if "s_effects" in g])),
         ("  draws ms per second", mean([g["s_draws"] for g in gpu if "s_draws" in g])),
         ("  write-back ms per second", mean([g["s_writeBack"] for g in gpu if "s_writeBack" in g])),
+        ("  SMAA ms per frame", mean([g["f_smaa"] for g in gpu if "f_smaa" in g])),   # issue 101 M3
         ("groups per second", rate(path, stats, "groups")),
         ("draw calls per second", rate(path, stats, "drawCalls")),
         ("pictures loaded per second", rate(path, stats, "pictureLoads")),

@@ -951,6 +951,129 @@ void blobShadowChecks()
     CHECK(rimOn > 100u);
     ps2x::native::Scene::setShadows(false);
 }
+
+// Issue 101 M3 (SMAA): a white 3D triangle (STQ, so the 3D scene) with long shallow edges on black, then the HUD:
+// a 2D (FST) box and a 2D triangle; before the HUD an additive 2D sprite (an effect of the scene, not the HUD's
+// start). The native picture is drawn at paraLLEl-GS's sample grid (at least 2x2 per PS2
+// pixel) and averaged when written back, so with it OFF an edge pixel holds one of the 4-sample steps (0, 1/4, 1/2,
+// 3/4, 1). With ANTI-ALIASING SMAA the 3D edges get values between those steps (long gradients along the stair
+// steps), only next to the edges; the HUD drawn after the scene, alpha, and a buffer with only 2D draws (a menu) stay
+// exactly as with it OFF. OFF is also checked against the same draws with the HUD in a group of its own (the split
+// that SMAA makes changes no pixel by itself).
+void smaaChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fbOff = 0, fbOn = 50, fbSplit = 100, fb2D = 150, fb2DOff = 250;   // (Z at page 200, unused)
+    const auto frame = [&](uint32_t fb, int aa, bool split, bool scene3D) {
+        ps2x::native::Scene::setAntiAliasing(aa);
+        GSDrawState s = drawState(fb, 200);
+        s.context.test = 0;   // no Z
+        s.prim.iip = true;
+        const auto submit = [&](GSPrimType type, bool fst, std::initializer_list<StripVertex> v) {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = type;
+            p.state.prim.fst = fst;
+            p.vertexCount = uint8_t(v.size());
+            size_t i = 0;
+            for (const StripVertex &x : v) p.vertices[i++] = gsVertex(x);
+            b.Submit(p);
+        };
+        submit(GS_PRIM_SPRITE, false, {{0, 0, 0, 0, 0, 0, 128}, {256, 192, 0, 0, 0, 0, 128}});   // the background
+        // the scene: shallow edges (long stair steps), 3D (STQ) or, for the menu buffer, 2D (FST)
+        submit(GS_PRIM_TRIANGLE, !scene3D, {{20, 20, 0, 255, 255, 255, 128}, {240, 60, 0, 255, 255, 255, 128},
+                                            {20, 170, 0, 255, 255, 255, 128}});
+        // an effect of the scene in 2D: an additive (Cs * As + Cd) FST sprite, as the battle's glows before the HUD
+        {
+            GSDrawState e = s;
+            s.prim.abe = true;
+            s.context.alpha = 0u | (2u << 2) | (0u << 4) | (1u << 6);
+            submit(GS_PRIM_SPRITE, true, {{200, 100, 0, 64, 64, 64, 128}, {216, 116, 0, 64, 64, 64, 128}});
+            s = e;
+        }
+        if (split) b.Flush();
+        // the HUD over it (2D): a box and a triangle, away from the scene's edges
+        submit(GS_PRIM_SPRITE, true, {{200, 150, 0, 255, 255, 255, 128}, {240, 180, 0, 255, 255, 255, 128}});
+        submit(GS_PRIM_TRIANGLE, true, {{120, 160, 0, 255, 255, 255, 128}, {195, 166, 0, 255, 255, 255, 128},
+                                        {120, 190, 0, 255, 255, 255, 128}});
+    };
+    const uint64_t passesBefore = ps2x::native::counters().aaPasses.load();
+    frame(fbOff, 0, false, true);
+    frame(fbSplit, 0, true, true);
+    frame(fb2DOff, 0, false, false);
+    b.Flush();
+    const uint64_t passesOff = ps2x::native::counters().aaPasses.load();
+    frame(fbOn, 1, false, true);
+    frame(fb2D, 1, false, false);
+    b.Flush();
+    ps2x::native::Scene::setAntiAliasing(0);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto px = [&](uint32_t page, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    // a red value more than 8 away from every 4-sample step
+    const auto between = [](uint32_t w) {
+        const int r = int(w & 0xFFu);
+        for (int step : {0, 64, 128, 191, 255})
+            if (std::abs(r - step) <= 8) return false;
+        return true;
+    };
+    // the OFF picture's edges: pixels with a 4-neighbour of another value
+    const auto nearEdge = [&](int x, int y) {
+        for (int dy = -2; dy <= 2; ++dy)
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                const int ex = x + dx, ey = y + dy;
+                if (ex < 1 || ey < 1 || ex > 254 || ey > 190) continue;
+                const uint32_t c = px(fbOff, ex, ey) & 0xFFFFFFu;
+                if ((px(fbOff, ex + 1, ey) & 0xFFFFFFu) != c || (px(fbOff, ex, ey + 1) & 0xFFFFFFu) != c) return true;
+            }
+        return false;
+    };
+    uint32_t splitDiff = 0, offBetween = 0, onBetween = 0, onChanged = 0, onFar = 0, hudChanged = 0, alphaChanged = 0,
+             menuChanged = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const uint32_t off = px(fbOff, x, y), on = px(fbOn, x, y);
+            splitDiff += off != px(fbSplit, x, y);
+            offBetween += between(off);
+            onBetween += between(on);
+            menuChanged += px(fb2D, x, y) != px(fb2DOff, x, y);
+            alphaChanged += (on >> 24) != (off >> 24);
+            if (on != off)
+            {
+                ++onChanged;
+                if (y >= 145 && x >= 115) ++hudChanged;   // the HUD's area (the scene's edge there ends at x 70)
+                else if (!nearEdge(x, y)) ++onFar;
+            }
+        }
+    const uint64_t passes = ps2x::native::counters().aaPasses.load();
+    std::printf("smaa: OFF vs OFF with the HUD in its own group: %u pixels differ; values between the 4-sample steps: "
+                "OFF %u, SMAA %u; SMAA changed %u pixels (far from an edge %u, in the HUD %u, alpha %u); 2D-only buffer "
+                "changed %u; passes OFF %llu, SMAA %llu\n",
+                splitDiff, offBetween, onBetween, onChanged, onFar, hudChanged, alphaChanged, menuChanged,
+                (unsigned long long)(passesOff - passesBefore), (unsigned long long)(passes - passesOff));
+    CHECK(splitDiff == 0u);
+    CHECK(offBetween == 0u);
+    CHECK(onBetween >= 100u);       // both long edges smoothed
+    CHECK(onFar == 0u);
+    CHECK(hudChanged == 0u);
+    CHECK(alphaChanged == 0u);
+    CHECK(menuChanged == 0u);
+    CHECK(passesOff == passesBefore);
+    CHECK(passes - passesOff == 1u);   // once, before the HUD (not at the additive effect); not for the 2D-only buffer
+}
 } // namespace
 
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
@@ -1183,7 +1306,8 @@ int main()
         bounceChecks();
         lineChecks();
         blobShadowChecks();
-        specularChecks();   // last: it points the textures folder at a temporary one
+        smaaChecks();
+        specularChecks();  // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();
         ps2x::gs::NativeRenderer::setTextureCache(false);

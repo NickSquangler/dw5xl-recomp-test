@@ -124,6 +124,13 @@ private:
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
     std::bitset<512> m_writeBackPages;   // a draw reads VRAM under such pictures: those written back at the next flush
     bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
+    // Issue 101 M3: the hook after the 3D scene, before the HUD (SMAA; shareable with other passes over the finished
+    // scene). m_sceneBuffers: buffers drawn into in 3D since their scene passes last ran; m_sceneDoneFbp: the buffer
+    // whose scene is complete, its passes run at the next group's start (before its draws: the HUD), ~0u none.
+    // sceneDonePasses(): whether any pass wants the hook (no extra group when none does).
+    std::vector<uint32_t> m_sceneBuffers;
+    uint32_t m_sceneDoneFbp = ~0u;
+    static bool sceneDonePasses();
     float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
     uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen
     uint32_t m_shownFbp = ~0u;                // the buffer whose picture the window shows
@@ -138,7 +145,7 @@ private:
     // DW5XL-DEBUG issue 103 (perf): GPU timestamps of each group's passes, read when the GPU has them
     struct GpuMarks
     {
-        Vulkan::QueryPoolHandle t[6];   // start, after load, shadow map start/end, draws start/end
+        Vulkan::QueryPoolHandle t[8];   // start, after load, shadow map start/end, draws start/end, SMAA start/end
         float period = 1.0f;            // ns per tick
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
     };
