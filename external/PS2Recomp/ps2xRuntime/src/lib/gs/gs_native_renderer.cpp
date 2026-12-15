@@ -1153,6 +1153,33 @@ bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
     return (pages & reads).any();
 }
 
+// Issue 101 (sharper 2D): sprites drawn texel-aligned above PS2 resolution (flag 27, native_draw.frag): FST
+// sprites whose texels map exactly 1:1 onto PS2 pixels in both directions (the strip copies of a picture, HUD,
+// fonts at their size). Bilinear ones only when their coordinates fall on texel centres (the GS reads single texels
+// there too). PS2X_SPRITE_ALIGN=0 turns it off (A/B).
+static bool spriteAligned(const GSPrimitiveBatch *prims, size_t count, bool linear)
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_SPRITE_ALIGN"); return !(v && *v == '0'); }();
+    if (!on || !count) return false;
+    const GSDrawState &s = prims[0].state;
+    if (s.prim.type != GS_PRIM_SPRITE || !s.prim.tme || !s.prim.fst) return false;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const GSVertex &a = prims[i].vertices[0], &b = prims[i].vertices[1];
+        const double dx = double(b.x) - double(a.x), dy = double(b.y) - double(a.y);
+        const double du = (double(b.u) - double(a.u)) / 16.0, dv = (double(b.v) - double(a.v)) / 16.0;
+        if (dx == 0.0 || dy == 0.0 || std::abs(du - dx) > 1e-4 || std::abs(dv - dy) > 1e-4) return false;
+        if (linear)
+        {
+            // u - x and v - y (the same at every pixel) must end in half a texel: whole after the offset
+            const double fu = double(a.u) / 16.0 - (double(a.x) - s.context.xyoffset.ofx / 16.0) - 0.5;
+            const double fv = double(a.v) / 16.0 - (double(a.y) - s.context.xyoffset.ofy / 16.0) - 0.5;
+            if (std::abs(fu - std::round(fu)) > 1e-4 || std::abs(fv - std::round(fv)) > 1e-4) return false;
+        }
+    }
+    return true;
+}
+
 NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
                                              const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
 {
@@ -1598,6 +1625,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // pass, the world drawn after it (flag 19) as the ground does.
     const bool shadowsOn = mesh && native::Scene::shadows();
     if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (character ? 0u : 1u << 19);
+    if ((flags & 1u) && !(flags & (1u << 24)) && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
     st.flags = flags;
     st.alphaRef = aref;
     st.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;

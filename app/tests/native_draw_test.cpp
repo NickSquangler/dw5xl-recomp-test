@@ -1631,6 +1631,267 @@ void pipelineChecks()
     std::filesystem::remove_all(cacheDir, ec);
 }
 
+// Issue 101 (sharper 2D): sprites whose texels map 1:1 onto PS2 pixels, drawn above PS2 resolution. The GS samples
+// a pixel at its corner, so with coordinates at texel centres (x0 + 0.5 ...) pixel x0 + i reads texel i exactly.
+// Above PS2 resolution each high-resolution pixel must read the texel under its centre, the texels lying exactly
+// over the PS2 pixels the GS gives them: a picture copied 1:1 is copied exactly (no shift, no repeated columns at a
+// strip's region clamp: the owner's vertical seams), and a texture's PS2 texel stays one crisp block.
+struct ShownPicture
+{
+    uint32_t w = 0, h = 0, stride = 0;
+    std::vector<uint8_t> px;
+    uint32_t rgb(uint32_t x, uint32_t y) const
+    {
+        uint32_t v;
+        std::memcpy(&v, px.data() + size_t(y) * stride + size_t(x) * 4u, 4);
+        return v & 0xFFFFFFu;
+    }
+};
+// The displayed buffer's picture as the window gets it (256x192 PS2 pixels, the native renderer's picture)
+ShownPicture showBuffer(GSVulkanBackend &b, uint32_t fbp)
+{
+    GSPresentationRequest r{};
+    r.pmode = 1;                                         // circuit 1
+    r.dispfb1 = uint64_t(fbp) | (4ull << 9);             // FBW 4 (256), CT32
+    r.display1 = (255ull << 32) | (191ull << 44);        // DW 255, DH 191, MAGH = MAGV = 0
+    const PresentationFrame f = b.Present(r);
+    ShownPicture p;
+    if (!f || f.pixels.empty()) return p;
+    p.w = f.width; p.h = f.height; p.stride = f.strideBytes ? f.strideBytes : f.width * 4u;
+    p.px = f.pixels;
+    return p;
+}
+
+// k: the RESOLUTION setting's high-resolution pixels per PS2 pixel (window picture of 256 k x 192 k); hd: also a 4x HD
+// replacement on a 1:1 sprite (its texels must land the same way)
+void spriteAlignChecks(float k, bool hd = false)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "dw5xl_native_align_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const uint32_t hudPage = 420u, hdPage = 430u;   // 64x64 CT32 textures
+    const auto hudTexel = [](uint32_t x, uint32_t y) { return 0x80000000u | ((x * 4u) & 0xFFu) | (((y * 4u) & 0xFFu) << 8) | (200u << 16); };
+    if (hd)
+    {
+        const fs::path folder = root / "NATIVE-DRAW-TESTELF" / "replacements";
+        fs::create_directories(folder, ec);
+#ifdef _WIN32
+        _putenv_s("PS2X_TEXTURES", root.string().c_str());
+        _putenv_s("PS2X_TEXTURE_PACK", "0");
+#else
+        setenv("PS2X_TEXTURES", root.string().c_str(), 1);
+        setenv("PS2X_TEXTURE_PACK", "0", 1);
+#endif
+        auto namer = ps2x::gs::GSTextureReplacer::createForTest();
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = hdPage * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        namer->memory().beginTransfer(c);
+        std::vector<uint32_t> img(64 * 64, 0x80102030u);
+        namer->memory().upload(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+        ps2x::gs::TextureName n;
+        CHECK(namer->name(specTex0(hdPage), 0, n));
+        std::vector<uint32_t> map(256 * 256);   // 4 HD texels per PS2 texel, every one different
+        for (uint32_t y = 0; y < 256; ++y)
+            for (uint32_t x = 0; x < 256; ++x) map[y * 256 + x] = 0xFF000000u | x | (y << 8) | (7u << 16);
+        CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 256, 256));
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    const int resolutionBefore = ps2x::native::Scene::resolution();
+    ps2x::native::Scene::setResolution(0);                    // NATIVE: the window's picture size
+    ps2x::native::Scene::setWindowPicture(256.0f * k, 192.0f * k);
+    const auto restore = [&] {
+        ps2x::native::Scene::setResolution(resolutionBefore);
+        ps2x::native::Scene::setWindowPicture(0.0f, 0.0f);
+        if (!hd) return;
+#ifdef _WIN32
+        _putenv_s("PS2X_TEXTURES", "");
+#else
+        unsetenv("PS2X_TEXTURES");
+        unsetenv("PS2X_TEXTURE_PACK");
+#endif
+        fs::remove_all(root, ec);
+    };
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP sprite alignment: %s\n", e.what()); restore(); return; }
+    for (uint32_t page : {hudPage, hdPage})
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        std::vector<uint32_t> img(64 * 64, 0x80102030u);
+        if (page == hudPage)
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x) img[y * 64 + x] = hudTexel(x, y);
+        b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+    }
+    const uint32_t fbS = 0, fbD = 24, fbH = 48;   // the source picture, its copy, the HUD sprites (24 pages each)
+    GSDrawState base = drawState(fbS, 300);
+    base.context.test = 0;                          // no Z
+    base.context.zbuf.zmask = true;
+    {
+        // the window's size reaches the renderer with a picture shown once it exists (made by its first draw; a
+        // picture covers the rows drawn into it: the whole display)
+        GSPrimitiveBatch p{};
+        p.state = base;
+        p.state.context.frame.fbp = 72;
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({0.f, 0.f, 0, 0, 0, 0, 128});
+        p.vertices[1] = gsVertex({256.f, 192.f, 0, 0, 0, 0, 128});
+        b.Submit(p);
+        (void)showBuffer(b, 72);
+    }
+    // 1. the source: a colour ramp in every 64x64 cell (red across, green down), so that high-resolution columns and
+    //    rows differ inside a PS2 pixel (Gouraud colour is taken at each high-resolution pixel)
+    for (uint32_t cy = 0; cy < 3; ++cy)
+        for (uint32_t cx = 0; cx < 4; ++cx)
+        {
+            const float x0 = float(cx * 64u), y0 = float(cy * 64u);
+            const uint8_t blue = uint8_t((40u * (cy * 4u + cx)) & 0xFFu);
+            const StripVertex q[4] = {{x0, y0, 0, 0, 0, blue, 128}, {x0 + 64.f, y0, 0, 255, 0, blue, 128},
+                                      {x0, y0 + 64.f, 0, 0, 255, blue, 128}, {x0 + 64.f, y0 + 64.f, 0, 255, 255, blue, 128}};
+            const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+            for (auto &t : tris)
+            {
+                GSPrimitiveBatch p{};
+                p.state = base;
+                p.state.prim.type = GS_PRIM_TRIANGLE;
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(q[t[i]]);
+                b.Submit(p);
+            }
+        }
+    // 2. the copy, as DW5 presents its battle frame: strips 64 pixels wide, coordinates x0 + 0.5 .. x0 + 64.5,
+    //    REGION_CLAMP x0 .. x0 + 63 (and the whole texture down)
+    for (uint32_t i = 0; i < 4; ++i)
+    {
+        GSPrimitiveBatch p{};
+        p.state = base;
+        p.state.context.frame.fbp = fbD;
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.state.prim.iip = false;
+        p.state.prim.tme = true;
+        p.state.prim.fst = true;
+        p.state.context.tex0.tbp0 = fbS * 32u; p.state.context.tex0.tbw = 4; p.state.context.tex0.psm = 0;
+        p.state.context.tex0.tw = 8; p.state.context.tex0.th = 8; p.state.context.tex0.tcc = 1; p.state.context.tex0.tfx = 1;
+        p.state.textureWidth = 256; p.state.textureHeight = 256;
+        const uint64_t x0 = 64u * i;
+        p.state.context.clamp = 2ull | (1ull << 2) | (x0 << 4) | ((x0 + 63u) << 14);
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({float(x0), 0.f, 0, 128, 128, 128, 128});
+        p.vertices[1] = gsVertex({float(x0 + 64u), 192.f, 0, 128, 128, 128, 128});
+        p.vertices[0].u = uint16_t((x0 * 2u + 1u) * 8u); p.vertices[0].v = 8;
+        p.vertices[1].u = uint16_t((x0 * 2u + 129u) * 8u); p.vertices[1].v = uint16_t(385u * 8u);
+        b.Submit(p);
+    }
+    // 3. HUD-style sprites with an ordinary texture, 64x64 at (x0, y0): coordinates at texel centres (nearest, then
+    //    bilinear, which the GS then reads as single texels too), at texel corners (nearest), and the HD-replaced one
+    struct Hud { float x0, y0; uint32_t page; bool bilinear; uint32_t start; };   // start: u, v at x0, y0 (1/16 texels)
+    const Hud huds[4] = {{8, 8, hudPage, false, 8}, {96, 8, hudPage, true, 8}, {184, 8, hudPage, false, 0}, {8, 100, hdPage, false, 8}};
+    const auto drawHuds = [&] {
+        {
+            GSPrimitiveBatch p{};   // the HUD buffer cleared (its picture then covers the whole display)
+            p.state = base;
+            p.state.context.frame.fbp = fbH;
+            p.state.prim.type = GS_PRIM_SPRITE;
+            p.vertexCount = 2;
+            p.vertices[0] = gsVertex({0.f, 0.f, 0, 0, 0, 0, 128});
+            p.vertices[1] = gsVertex({256.f, 192.f, 0, 0, 0, 0, 128});
+            b.Submit(p);
+        }
+        for (const Hud &h : huds)
+        {
+            if (h.page == hdPage && !hd) continue;
+            GSPrimitiveBatch p{};
+            p.state = base;
+            p.state.context.frame.fbp = fbH;
+            p.state.prim.type = GS_PRIM_SPRITE;
+            p.state.prim.iip = false;
+            p.state.prim.tme = true;
+            p.state.prim.fst = true;
+            p.state.context.tex0.tbp0 = h.page * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1; p.state.context.tex0.tfx = 0;
+            p.state.context.tex1 = h.bilinear ? (1ull << 5) | (1ull << 6) : 0;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 2;
+            p.vertices[0] = gsVertex({h.x0, h.y0, 0, 128, 128, 128, 128});
+            p.vertices[1] = gsVertex({h.x0 + 64.f, h.y0 + 64.f, 0, 128, 128, 128, 128});
+            p.vertices[0].u = uint16_t(h.start); p.vertices[0].v = uint16_t(h.start);
+            p.vertices[1].u = uint16_t(h.start + 1024u); p.vertices[1].v = uint16_t(h.start + 1024u);
+            b.Submit(p);
+        }
+        b.Flush();
+    };
+    drawHuds();
+    const ShownPicture src = showBuffer(b, fbS), dst = showBuffer(b, fbD);
+    ShownPicture hud = showBuffer(b, fbH);
+    // the HD replacement is read in the background: draw until it shows (its texels have blue 7)
+    for (int tries = 0; hd && tries < 300 && hud.w && (hud.rgb(uint32_t(9 * k), uint32_t(101 * k)) >> 16) != 7u; ++tries)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        drawHuds();
+        hud = showBuffer(b, fbH);
+    }
+    const uint32_t W = uint32_t(std::ceil(256.0f * k)), H = uint32_t(std::ceil(192.0f * k));
+    std::printf("sprite alignment at %.2fx: pictures %ux%u, %ux%u, %ux%u (expected %ux%u)\n", k, src.w, src.h, dst.w,
+                dst.h, hud.w, hud.h, W, H);
+    CHECK(src.w == W && src.h == H && dst.w == W && dst.h == H && hud.w == W && hud.h == H);
+    if (src.w != W || dst.w != W || hud.w != W || src.h != H || dst.h != H || hud.h != H) { restore(); return; }
+    // the copy: every high-resolution pixel as in the source; and columns equal to their right neighbour over the
+    // whole height (the seam) where the source has none
+    uint32_t copyOff = 0, repeats = 0, sourceRepeats = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) copyOff += src.rgb(x, y) != dst.rgb(x, y);
+    for (uint32_t x = 0; x + 1 < W; ++x)
+    {
+        bool same = true, sameSrc = true;
+        for (uint32_t y = 0; y < H && (same || sameSrc); ++y)
+        {
+            same = same && dst.rgb(x, y) == dst.rgb(x + 1, y);
+            sameSrc = sameSrc && src.rgb(x, y) == src.rgb(x + 1, y);
+        }
+        repeats += same && !sameSrc;
+        sourceRepeats += sameSrc;
+    }
+    // the HUD sprites: each high-resolution pixel shows the texel under its centre (texel i over PS2 pixel x0 + i)
+    uint32_t hudOff[4] = {}, hudPixels[4] = {};
+    for (int s = 0; s < 4; ++s)
+    {
+        const Hud &h = huds[s];
+        if (h.page == hdPage && !hd) continue;
+        for (uint32_t y = uint32_t(std::ceil(h.y0 * k)); y < uint32_t(std::ceil((h.y0 + 64.f) * k)); ++y)
+            for (uint32_t x = uint32_t(std::ceil(h.x0 * k)); x < uint32_t(std::ceil((h.x0 + 64.f) * k)); ++x)
+            {
+                const double u = (x + 0.5) / k - h.x0, v = (y + 0.5) / k - h.y0;   // in PS2 texels
+                uint32_t expect;
+                if (h.page == hdPage)
+                    expect = (uint32_t(std::floor(u * 4.0)) & 0xFFu) | ((uint32_t(std::floor(v * 4.0)) & 0xFFu) << 8) | (7u << 16);
+                else
+                    expect = hudTexel(uint32_t(std::floor(u)), uint32_t(std::floor(v))) & 0xFFFFFFu;
+                ++hudPixels[s];
+                hudOff[s] += hud.rgb(x, y) != expect;
+            }
+    }
+    std::printf("  copy: %u of %u pixels differ from the source, %u repeated columns (source %u); HUD sprites off: "
+                "centred nearest %u, centred bilinear %u, corner nearest %u, HD %u (of %u each)\n", copyOff, W * H,
+                repeats, sourceRepeats, hudOff[0], hudOff[1], hudOff[2], hudOff[3], hudPixels[0]);
+    CHECK(copyOff == 0u);
+    CHECK(repeats == 0u);
+    CHECK(hudPixels[0] > 0u && hudOff[0] == 0u);
+    CHECK(hudOff[1] == 0u);
+    CHECK(hudOff[2] == 0u);
+    if (hd) CHECK(hudPixels[3] > 0u && hudOff[3] == 0u);
+    restore();
+}
+
 // The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
 // Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
 bool vulkanAvailable()
@@ -1643,8 +1904,10 @@ int main()
 {
 #ifdef _WIN32
     _putenv_s("PS2X_NATIVE_SCENE", "2");
+    _putenv_s("PS2X_GS_SYNCREADBACK", "1");   // pictures read back at once (the sprite alignment checks show them)
 #else
     setenv("PS2X_NATIVE_SCENE", "2", 1);
+    setenv("PS2X_GS_SYNCREADBACK", "1", 1);
 #endif
     // Issue 101 M2: these cases compare the native renderer with the PS2 path, so texture filtering is OFF (as the
     // PS2); filtering changes perspective-textured pixels on purpose and is checked by replaying a recorded frame.
@@ -1701,6 +1964,9 @@ int main()
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();
         ps2x::gs::NativeRenderer::setTextureCache(false);
+        spriteAlignChecks(4.0f, true);   // issue 101 (sharper 2D): 1:1 sprites above PS2 resolution
+        spriteAlignChecks(3.75f);        // (1440p's 3.75 high-resolution pixels per PS2 pixel)
+        spriteAlignChecks(2.0f);         // (the least: paraLLEl-GS's 2x2 sample grid, which the pictures never go below)
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
