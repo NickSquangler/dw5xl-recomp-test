@@ -14,9 +14,10 @@ namespace dw5xl::pcsettings {
 // real-time shadows), OCCLUSION (ON, OFF: ambient occlusion), BOUNCE LIGHT (ON, OFF: screen-space global
 // illumination), WORLD (ON, OFF: the terrain and buildings drawn by that renderer too, issue 101 phase 3),
 // FILTERING (OFF, 2x, 4x, 8x, 16x: that renderer's texture filtering, mip levels and anisotropic, issue 101 M2),
-// SPECULAR (ON, OFF: highlights on characters' textures that have a shine map; needs SHADING), DEFAULT (its page only). Values are indices into those lists.
+// SPECULAR (ON, OFF: highlights on characters' textures that have a shine map; needs SHADING), DRAW DISTANCE (NORMAL, FAR:
+// the game draws its near layer farther, issue 101 M4, dw5xl_draw_distance.h), DEFAULT (its page only). Values are indices into those lists.
 enum Row { RowVsync, RowScale, RowAntiAliasing, RowDisplay, RowShowFps, RowAspect, RowFov, RowUpscaler, RowC1Speed, RowRunSpeed,
-           RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowWorld, RowFilter, RowSpecular, RowDefault };
+           RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowWorld, RowFilter, RowSpecular, RowDrawDistance, RowDefault };
 constexpr int kRows = RowDefault + 1, kLabelRows = RowDefault, kFovValues = 11, kFovDefault = 4;
 constexpr int kC1Values = 21, kC1Default = 5, kRunValues = 11, kRunDefault = 4;   // 125 %, 120 %
 inline int speedPercent(int index) { return 100 + index * 5; }
@@ -24,7 +25,7 @@ enum Page { PageMenu, PageGraphics, PageDisplay, PageGameplay, PageRenderer };
 constexpr int kPageRows = 8, kMenuChoices = 4;
 // A page lists its rows up to DEFAULT; the rest repeats DEFAULT and is not shown.
 // RENDERER: the fork's native renderer (issue 101)
-constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowFilter, RowUpscaler, RowFov, RowDefault, RowDefault, RowDefault},
+constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowFilter, RowUpscaler, RowFov, RowDrawDistance, RowDefault, RowDefault},
                                                  {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault, RowDefault, RowDefault},
                                                  {RowC1Speed, RowRunSpeed, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
                                                  {RowNewRenderer, RowLighting, RowSpecular, RowShadows, RowOcclusion, RowBounce, RowWorld, RowDefault}};
@@ -34,12 +35,12 @@ constexpr int pageRows(int page)
     while (n < kPageRows && kPages[page - 1][n] != RowDefault) ++n;
     return n + 1;
 }
-static_assert(pageRows(PageGraphics) == 6 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 3 &&
+static_assert(pageRows(PageGraphics) == 7 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 3 &&
               pageRows(PageRenderer) == 8);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
-                c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0; };   // the new renderer OFF until it is verified
+                c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 0, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0, drawDistance = 0; };   // the new renderer OFF until it is verified
 // Options: opened from the game's Options menu (the game runs the screen). InPlay: opened with Esc or Back held
 // during play; the game is paused and its input blocked, the window thread runs the screen.
 enum class Mode { Closed, Options, InPlay };
