@@ -206,7 +206,7 @@ namespace ps2x::native
             const float f = float(std::atof(v));
             return f >= 0.0f && f <= 8.0f ? f : fallback;
         }
-        std::atomic<float> g_aoStrength{envStrength("PS2X_AO_STRENGTH", 0.6f)}, g_giStrength{envStrength("PS2X_GI_STRENGTH", 0.6f)};
+        std::atomic<float> g_aoStrength{envStrength("PS2X_AO_STRENGTH", 1.2f)}, g_giStrength{envStrength("PS2X_GI_STRENGTH", 4.0f)};
     }
     float Scene::aoStrength() { return g_aoStrength.load(std::memory_order_relaxed); }
     float Scene::giStrength() { return g_giStrength.load(std::memory_order_relaxed); }

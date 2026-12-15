@@ -2471,7 +2471,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     ap.ofy = s.ky > 1.0f ? std::floor(fx.ofy) : fx.ofy;   // as the draws placed it
     ap.fx = fx.camera[0]; ap.fy = fx.camera[1]; ap.cx = fx.camera[2]; ap.cy = fx.camera[3];
     ap.za = fx.camera[4]; ap.zb = fx.camera[5];
-    // ambient occlusion: a radius of about a sixth of a soldier's height, strength 0.6 by default (at most 60 % darker)
+    // ambient occlusion: a radius of about a sixth of a soldier's height, strength 1.2 by default
     ap.aoRadius = 30.0f;
     ap.aoStrength = native::Scene::aoStrength();
     // one bounce of light from what is up to about half a soldier's height away
