@@ -70,6 +70,9 @@ public:
 
     // PS2X_NATIVE_POSITIONS=ps2: positions from the PS2 output instead of the 3D mesh (A/B checks).
     static bool usePs2Positions();
+    // Issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE; tests switch it)
+    static bool textureCache();
+    static void setTextureCache(bool on);
 
     struct Stats
     {

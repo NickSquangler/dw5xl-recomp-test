@@ -818,6 +818,13 @@ namespace ps2x_dev
                                      (unsigned long long)n.shownScanout.load(), (unsigned long long)n.shownCpu.load(),
                                      (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load());
                     }
+                    // issue 103 step 3: the texture cache (cumulative; PS2X_TEXTURE_CACHE=1)
+                    if (n.texHits.load() + n.texMisses.load() + n.texStale.load())
+                        std::fprintf(stderr, "[native:texcache] hits=%llu new=%llu changed=%llu decodes=%llu evicted=%llu images=%llu mb=%.1f\n",
+                                     (unsigned long long)n.texHits.load(), (unsigned long long)n.texMisses.load(),
+                                     (unsigned long long)n.texStale.load(), (unsigned long long)n.texDecodes.load(),
+                                     (unsigned long long)n.texEvicted.load(), (unsigned long long)n.texEntries.load(),
+                                     double(n.texBytes.load()) / 1048576.0);
             }
             statsStart = now;
             statsTick = tick;

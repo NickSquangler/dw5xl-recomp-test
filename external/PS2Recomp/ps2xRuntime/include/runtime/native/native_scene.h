@@ -121,6 +121,11 @@ namespace ps2x::native
         // A2 step 2: shadow maps whose casters were moved by the camera's motion (found), or not (no shared piece of
         // ground, pieces disagreeing, a transform that does not invert)
         std::atomic<uint64_t> shadowMotion[4] = {};
+        // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
+        // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
+        // bytes); evicted: dropped to stay under the memory budget
+        std::atomic<uint64_t> texHits{0}, texMisses{0}, texStale{0}, texDecodes{0}, texEvicted{0};
+        std::atomic<uint64_t> texEntries{0}, texBytes{0};
         std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
