@@ -82,7 +82,7 @@ int main(int argc, char **argv)
     if (argc < 5)
     {
         std::fprintf(stderr, "usage: %s <rec> <cpu|vulkan> <outdir> <tick>[,<tick>...] [--fb fbp,fbw,w,h] "
-                             "[--native] [--filter 0|2|4|8|16] [--effect-view ao|gi|depth|normal] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
+                             "[--native] [--filter 0|2|4|8|16] [--effect-view ao|gi|depth|normal] [--ao-strength x] [--gi-strength x] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
         return 2;
     }
     try
@@ -169,6 +169,12 @@ int main(int argc, char **argv)
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
+            else if ((arg == "--ao-strength" || arg == "--gi-strength") && i + 1 < argc)   // issue 105 (A3): samples
+            {
+                const float v = float(std::atof(argv[++i]));
+                if (arg == "--ao-strength") ps2x::native::Scene::setEffectStrength(v, ps2x::native::Scene::giStrength());
+                else ps2x::native::Scene::setEffectStrength(ps2x::native::Scene::aoStrength(), v);
+            }
             else if (arg == "--effect-view" && i + 1 < argc)   // DW5XL-DEBUG issue 105 (A1): as PS2X_EFFECT_VIEW
             {
                 const std::string name = argv[++i];
@@ -434,6 +440,12 @@ int main(int argc, char **argv)
                             std::printf("  gpu: load %.3f ms, shadow map %.3f ms, effects %.3f ms, draws %.3f ms, write-back %.3f ms (%llu groups)\n",
                                         n.gpuNs[0].load() / 1e6, n.gpuNs[1].load() / 1e6, n.gpuNs[2].load() / 1e6,
                                         n.gpuNs[3].load() / 1e6, n.gpuNs[4].load() / 1e6, (unsigned long long)n.gpuGroups.load());
+                        // issue 105 (A2): occlusion and bounce light, and where they ran
+                        if (n.gpuGroups.load() || n.effectsAt[0].load() + n.effectsAt[1].load() + n.effectsAt[2].load() + n.effectsAt[3].load())
+                            std::printf("  effects: occlusion %.3f ms, bounce light %.3f ms; ran at hud/read/frame end/write-back %llu/%llu/%llu/%llu\n",
+                                        n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
+                                        (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
+                                        (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
                         if (const uint64_t looked = n.texHits.load() + n.texMisses.load() + n.texStale.load())
                             // issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE=1)
                             std::printf("  texture cache: hits %llu (%.1f %%), new %llu, changed %llu, decodes %llu, "

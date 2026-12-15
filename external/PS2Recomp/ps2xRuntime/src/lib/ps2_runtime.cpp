@@ -832,14 +832,25 @@ namespace ps2x_dev
                         s_gpuFrames += frames; s_gpuGroups += groups;
                         const uint64_t perFrame = frames ? frames : std::max<uint64_t>(1, tick - s_gpuTick);
                         s_gpuTick = tick;
+                        // issue 105 (A2): occlusion and bounce light apart (ms/s and ms per frame), and where they ran
+                        static uint64_t s_aoNs = 0, s_giNs = 0, s_fxAt[ps2x::native::Counters::EffectsAtCount] = {};
+                        const uint64_t aoNs = n.gpuAoNs.load() - s_aoNs, giNs = n.gpuGiNs.load() - s_giNs;
+                        s_aoNs += aoNs; s_giNs += giNs; total += aoNs + giNs;
+                        uint64_t fxAt[ps2x::native::Counters::EffectsAtCount];
+                        for (uint32_t i = 0; i < ps2x::native::Counters::EffectsAtCount; ++i) { fxAt[i] = n.effectsAt[i].load() - s_fxAt[i]; s_fxAt[i] += fxAt[i]; }
                         if (groups)
                             std::fprintf(stderr, "[native:gpu] tick=%llu ms/s total=%.2f load=%.2f shadowMap=%.2f effects=%.2f draws=%.2f "
-                                         "writeBack=%.2f ms/frame total=%.3f draws=%.3f per=%s frames=%llu groups=%llu\n",
+                                         "writeBack=%.2f occlusion=%.2f bounce=%.2f ms/frame total=%.3f draws=%.3f occlusion=%.3f bounce=%.3f "
+                                         "per=%s frames=%llu groups=%llu effectsAt hud/read/frameEnd/writeBack=%llu/%llu/%llu/%llu\n",
                                          static_cast<unsigned long long>(tick), total / 1e6 / secs, ns[0] / 1e6 / secs,
                                          ns[1] / 1e6 / secs, ns[2] / 1e6 / secs, ns[3] / 1e6 / secs, ns[4] / 1e6 / secs,
+                                         aoNs / 1e6 / secs, giNs / 1e6 / secs,
                                          total / 1e6 / double(perFrame), ns[3] / 1e6 / double(perFrame),
+                                         aoNs / 1e6 / double(perFrame), giNs / 1e6 / double(perFrame),
                                          frames ? "game-frame" : "field", static_cast<unsigned long long>(perFrame),
-                                         static_cast<unsigned long long>(groups));
+                                         static_cast<unsigned long long>(groups),
+                                         static_cast<unsigned long long>(fxAt[0]), static_cast<unsigned long long>(fxAt[1]),
+                                         static_cast<unsigned long long>(fxAt[2]), static_cast<unsigned long long>(fxAt[3]));
                     }
                     {
                         // issue 103 A2: pictures written back to VRAM in this window, by who asked (per second), and

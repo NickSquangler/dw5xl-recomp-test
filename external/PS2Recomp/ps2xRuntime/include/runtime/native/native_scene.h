@@ -143,6 +143,10 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
+        // Issue 105 (A2): GPU time of occlusion and bounce light (ns, totals; no longer in gpuNs[2]), and where the
+        // passes ran: at the HUD, before a draw reading the scene, at the next frame's start, at a write-back
+        enum EffectsAt : uint32_t { EffectsAtHud = 0, EffectsAtRead, EffectsAtFrameEnd, EffectsAtWriteBack, EffectsAtCount };
+        std::atomic<uint64_t> gpuAoNs{0}, gpuGiNs{0}, effectsAt[EffectsAtCount] = {};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -213,6 +217,12 @@ namespace ps2x::native
         static void setEffectView(EffectView view);
         static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal; anything else: Off
         static const char *effectViewName(EffectView view);
+        // Issue 105 (A3): the strengths of occlusion (how much darker an enclosed pixel gets, default 0.6) and bounce
+        // light (how much gathered light is added, default 0.6); PS2X_AO_STRENGTH / PS2X_GI_STRENGTH, dw5xl_gsrender
+        // --ao-strength / --gi-strength (sample pictures for the owner's pick)
+        static float aoStrength();
+        static float giStrength();
+        static void setEffectStrength(float ao, float gi);
         // Issue 101 M2: texture filtering of the native renderer: 0 as the PS2 (the game's filter, level 0 of HD
         // textures), else the game's and the HD textures' mip levels, trilinear, up to this many anisotropic taps
         // (2, 4, 8, 16; default 8)

@@ -191,6 +191,24 @@ namespace ps2x::native
     namespace { std::atomic<int> g_effectView{int(Scene::parseEffectView(std::getenv("PS2X_EFFECT_VIEW")))}; }
     Scene::EffectView Scene::effectView() { return EffectView(g_effectView.load(std::memory_order_relaxed)); }
     void Scene::setEffectView(EffectView view) { g_effectView.store(int(view), std::memory_order_relaxed); }
+    namespace
+    {
+        float envStrength(const char *name, float fallback)
+        {
+            const char *v = std::getenv(name);
+            if (!v || !*v) return fallback;
+            const float f = float(std::atof(v));
+            return f >= 0.0f && f <= 8.0f ? f : fallback;
+        }
+        std::atomic<float> g_aoStrength{envStrength("PS2X_AO_STRENGTH", 0.6f)}, g_giStrength{envStrength("PS2X_GI_STRENGTH", 0.6f)};
+    }
+    float Scene::aoStrength() { return g_aoStrength.load(std::memory_order_relaxed); }
+    float Scene::giStrength() { return g_giStrength.load(std::memory_order_relaxed); }
+    void Scene::setEffectStrength(float ao, float gi)
+    {
+        g_aoStrength.store(std::clamp(ao, 0.0f, 8.0f), std::memory_order_relaxed);
+        g_giStrength.store(std::clamp(gi, 0.0f, 8.0f), std::memory_order_relaxed);
+    }
     namespace { std::atomic<int> g_resolution{0}; std::atomic<float> g_windowW{0.0f}, g_windowH{0.0f}; }
     int Scene::resolution() { return g_resolution.load(std::memory_order_relaxed); }
     void Scene::setResolution(int mode) { g_resolution.store(mode >= 0 && mode <= 4 ? mode : 0, std::memory_order_relaxed); }

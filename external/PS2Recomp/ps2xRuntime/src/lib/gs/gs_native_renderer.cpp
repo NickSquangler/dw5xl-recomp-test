@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "gs_native_renderer.h"
+#include "gs_scene_phase.h"
 #include "gs_texture_replace.h"
 #include "runtime/native/native_scene.h"
 
@@ -1255,6 +1256,14 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Issue 103 step 1: a collected frame starts at its first draw and has no other start inside it
     const bool newFrame = m_collected ? m_collectedStart
                                       : clearsScene || (fieldChanged && (!m_sceneClears || mesh->field >= m_frameField + 4u));
+    // issue 105 (A2): the last frame's occlusion and bounce light, if nothing ran them (no HUD, no read)
+    if (newFrame && m_fx.armed)
+    {
+        m_fx.alone = true;
+        m_fx.reason = native::Counters::EffectsAtFrameEnd;
+        native::counters().endReason = 1u;
+        return Add::Flush;
+    }
     if (newFrame && !m_draws.empty())
     {
         // the previous frame's queued draws use its shadow map: drawn before the new frame replaces it
@@ -1308,7 +1317,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         // DW5XL-DEBUG issue 105: an effect view runs the passes whatever their settings
         const bool view = native::Scene::effectView() != native::Scene::EffectView::Off;
         const bool ao = native::Scene::ambientOcclusion() || view, gi = native::Scene::globalIllumination() || view;
-        if (!m_draws.empty() && (shadows || ao || gi))
+        // (issue 105 A2: occlusion and bounce light run later, after the whole 3D scene: only shadows need the group
+        // to end here)
+        if (!m_draws.empty() && shadows)
         {
             native::counters().endReason = 1u;
             return Add::Flush;
@@ -1317,6 +1328,25 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (m_sceneFbp != c.frame.fbp) m_sceneClears = false;   // another scene buffer: not yet seen cleared
         m_sceneFbp = c.frame.fbp;
         buildShadowFrame(c, *mesh, shadows, ao, gi);
+        // issue 105 (A2): armed with this frame's camera; the ground pass keeps the shadows only
+        if ((ao || gi) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
+        {
+            m_fx = {};
+            m_fx.armed = true;
+            m_fx.fbp = c.frame.fbp; m_fx.fbw = c.frame.fbw; m_fx.fpsm = c.frame.psm;
+            m_fx.ao = ao; m_fx.gi = gi;
+            m_fx.view = int(native::Scene::effectView());
+            m_fx.ofx = c.xyoffset.ofx / 16.0f;
+            m_fx.ofy = c.xyoffset.ofy / 16.0f;
+            m_fx.frame[0] = c.scissor.x0; m_fx.frame[1] = c.scissor.y0;
+            m_fx.frame[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
+            m_fx.frame[3] = c.scissor.y1;
+            const float cam[6] = {mesh->camera.fx, mesh->camera.fy, mesh->camera.cx, mesh->camera.cy, mesh->camera.za, mesh->camera.zb};
+            std::memcpy(m_fx.camera, cam, sizeof(cam));
+        }
+        m_shadow.ao = m_shadow.gi = false;
+        m_shadow.view = 0;
+        if (!shadows) m_shadow.groundPending = false;
         std::memcpy(m_light, mesh->light, sizeof(m_light));
     }
 
@@ -1338,6 +1368,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     uint32_t flags = 0;
     std::bitset<512> texPages;
     bool readsPicture = false, readsOwnPicture = false;
+    uint32_t readPictureFbp = ~0u;   // issue 105: the picture's buffer
     uint32_t pictureSource = ~0u;   // issue 103: the picture a copy sprite reads, and its texel span
     double pictureSpan[4] = {};
     if (s.prim.tme)
@@ -1414,6 +1445,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         {
             readsPicture = true;
             readsOwnPicture = c.frame.fbp == pic->fbp;
+            readPictureFbp = pic->fbp;
             d.texture = readsOwnPicture ? pic->copy : pic->color;
             flags |= (1u << 20) | (1u << 25);
             st.hdRect[0] = 0.0f; st.hdRect[1] = 0.0f; st.hdRect[2] = float(pic->pw); st.hdRect[3] = float(pic->ph);
@@ -1729,6 +1761,32 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                              std::min(hi[0], d.scissor[2]), std::min(hi[1], d.scissor[3])};
     if (rect[0] > rect[2] || rect[1] > rect[3]) return Add::Ok;   // off screen: nothing to draw
 
+    // Issue 105 (A2): the 3D scene of the armed frame is over: its occlusion and bounce light run now. At the HUD's
+    // first draw into it (gs_scene_phase.h): at the start of that draw's group, so the HUD goes over them; at a draw
+    // (into another buffer) that reads its picture, e.g. the present copy: on their own, before it.
+    if (m_fx.armed && !m_fx.atGroupStart)
+    {
+        const bool writesColor = d.blend.writeColor || d.alphaPass;
+        const bool intoScene = c.frame.fbp == m_fx.fbp && c.frame.fbw == m_fx.fbw && fpsm == m_fx.fpsm;
+        if (intoScene && startsHud(s, d.blend.writeColor))
+        {
+            if (!m_draws.empty())
+            {
+                native::counters().endReason = 1u;
+                return Add::Flush;
+            }
+            m_fx.atGroupStart = true;
+            m_fx.reason = native::Counters::EffectsAtHud;
+        }
+        else if (!intoScene && readPictureFbp == m_fx.fbp && writesColor)
+        {
+            m_fx.alone = true;
+            m_fx.reason = native::Counters::EffectsAtRead;
+            native::counters().endReason = 1u;
+            return Add::Flush;
+        }
+    }
+
     // Does it read, as a texture, pixels the queued draws write (frame-buffer effects)? Then those come first.
     if (!m_draws.empty() && (m_writtenPages & texPages).any())
     {
@@ -1870,9 +1928,24 @@ void NativeRenderer::collectGpuTimes()
         const GpuMarks &m = m_gpuMarks.front();
         bool ready = true;
         for (const auto &t : m.t) ready = ready && (!t || t->is_signalled());
+        for (const auto &t : m.fx) ready = ready && (!t || t->is_signalled());
         if (!ready)
         {
             if (m_gpuMarks.size() < 4096) break;   // never resolved (no frame context change): drop the oldest
+            m_gpuMarks.pop_front();
+            continue;
+        }
+        // issue 105 (A2): occlusion and bounce light (in a group: part of its time before the draws)
+        const auto fxNs = [&](int a, int b) -> uint64_t {
+            if (!m.fx[a] || !m.fx[b]) return 0;
+            const uint64_t ta = m.fx[a]->get_timestamp_ticks(), tb = m.fx[b]->get_timestamp_ticks();
+            return tb > ta ? uint64_t(double(tb - ta) * double(m.period)) : 0;
+        };
+        const uint64_t giNs = fxNs(0, 1), aoNs = fxNs(2, 3);
+        n.gpuGiNs += giNs;
+        n.gpuAoNs += aoNs;
+        if (m.effectsOnly)
+        {
             m_gpuMarks.pop_front();
             continue;
         }
@@ -1885,7 +1958,7 @@ void NativeRenderer::collectGpuTimes()
         const uint64_t load = ns(m, 0, 1), shadow = ns(m, 2, 3), before = ns(m, 1, 4), draws = ns(m, 4, 5);
         n.gpuNs[0] += load;
         n.gpuNs[1] += shadow;
-        n.gpuNs[2] += before > shadow ? before - shadow : 0;   // ground effects (occlusion, bounce light, shadows on the ground), copies
+        n.gpuNs[2] += before > shadow + giNs + aoNs ? before - shadow - giNs - aoNs : 0;   // shadows on the ground, copies (issue 105: occlusion and bounce light apart)
         n.gpuNs[3] += draws;
         ++n.gpuGroups;
         m_gpuMarks.pop_front();
@@ -1963,6 +2036,149 @@ void NativeRenderer::collectViewStats(bool wait)
     }
 }
 
+// Issue 105 (A2): is this picture (an Impl::Surface) the armed frame's scene?
+bool NativeRenderer::effectsSurface(const void *surface) const
+{
+    const auto &s = *static_cast<const Impl::Surface *>(surface);
+    return m_fx.armed && s.fbp == m_fx.fbp && s.fbw == m_fx.fbw && s.fpsm == m_fx.fpsm && s.color && s.valid;
+}
+
+// Issue 105 (A2): occlusion and bounce light over the armed frame's finished 3D scene (its picture and the picture's
+// own depth: the native draws' continuous Z; VRAM's Z only where the picture was loaded from VRAM), once. With an
+// effect view (PS2X_EFFECT_VIEW) the picture gets one pass's own result instead (A1).
+void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks *group)
+{
+    const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
+    Impl::Surface &s = *static_cast<Impl::Surface *>(surface);
+    Impl &impl = *m_impl;
+    CommandBuffer &cmd = *pass.cmd;
+    const EffectsFrame fx = m_fx;
+    m_fx = {};
+    ++native::counters().effectsAt[std::min<uint32_t>(fx.reason, native::Counters::EffectsAtCount - 1u)];
+    if (!s.color || !s.depth) return;
+    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
+    ApplyPush ap{};
+    ap.size[0] = s.W; ap.size[1] = s.H;
+    ap.kx = s.kx; ap.ky = s.ky;
+    ap.ofx = fx.ofx;
+    ap.ofy = s.ky > 1.0f ? std::floor(fx.ofy) : fx.ofy;   // as the draws placed it
+    ap.fx = fx.camera[0]; ap.fy = fx.camera[1]; ap.cx = fx.camera[2]; ap.cy = fx.camera[3];
+    ap.za = fx.camera[4]; ap.zb = fx.camera[5];
+    // ambient occlusion: a radius of about a sixth of a soldier's height, strength 0.6 by default (at most 60 % darker)
+    ap.aoRadius = 30.0f;
+    ap.aoStrength = native::Scene::aoStrength();
+    // one bounce of light from what is up to about half a soldier's height away
+    ap.giRadius = 80.0f;
+    ap.giStrength = native::Scene::giStrength();
+    ShadowBlock block{};   // bound (the layout's), not read by these passes
+    const uint32_t gx = (s.W + 7u) / 8u, gy = (s.H + 7u) / 8u;
+    const auto effect = [&](Program *program) {
+        cmd.set_program(program);
+        cmd.enable_subgroup_size_control(false);
+        cmd.set_subgroup_size_log2(false, 0, 0);
+        cmd.set_specialization_constant_mask(0);
+        cmd.set_storage_texture(0, 0, s.color->get_view());
+        cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
+        std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+        cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+        cmd.set_storage_buffer(0, 4, *impl.scratch);
+        cmd.set_storage_buffer(0, 5, *impl.viewStats);
+        cmd.push_constants(&ap, 0, sizeof(ap));
+        cmd.dispatch(gx, gy, 1u);
+        Impl::barrierAll(cmd);
+    };
+    Impl::barrierAll(cmd);
+    GpuMarks own{};
+    GpuMarks *marks = group ? group : gpuTimes() ? &own : nullptr;
+    const auto mark = [&](int i) {
+        if (marks) marks->fx[i] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+    };
+    if (fx.view != 0)
+    {
+        // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the picture gets one pass's own result instead of the
+        // passes: counters cleared (minima at their largest), occlusion measured, the bounce light gathered, then
+        // the view written; the counters are copied out and printed when the GPU has them ([effect:view])
+        cmd.fill_buffer(*impl.viewStats, 0u);
+        cmd.fill_buffer(*impl.viewStats, 0x7F800000u, VDepthMin * 4u, 4u);   // +infinity
+        cmd.fill_buffer(*impl.viewStats, ~0u, VZMin * 4u, 4u);
+        Impl::barrierAll(cmd);
+        ap.view = uint32_t(fx.view);
+        ap.viewStep = 0;
+        effect(impl.ao);
+        ap.giStep = 0;
+        effect(impl.gi);
+        ap.viewStep = 1;
+        if (fx.view == int(native::Scene::EffectView::Bounce))
+        {
+            ap.giStep = 1;
+            effect(impl.gi);
+        }
+        else
+            effect(impl.ao);
+        BufferCreateInfo rinfo{};
+        rinfo.size = VCount * 4u;
+        rinfo.domain = BufferDomain::CachedHost;
+        rinfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        ViewReadback rb;
+        rb.buffer = impl.device.create_buffer(rinfo);
+        cmd.copy_buffer(*rb.buffer, *impl.viewStats);
+        cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        rb.done = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        rb.view = fx.view;
+        rb.width = s.W; rb.height = s.H; rb.kx = s.kx; rb.ky = s.ky;
+        rb.frame = m_viewFrames++;
+        m_viewReadbacks.push_back(std::move(rb));
+        return;
+    }
+    if (fx.gi)
+    {
+        // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
+        mark(0);
+        ap.giStep = 0;
+        effect(impl.gi);
+        ap.giStep = 1;
+        effect(impl.gi);
+        mark(1);
+        ++m_stats.giFrames;
+    }
+    if (fx.ao)
+    {
+        // ambient occlusion, from the depth
+        mark(2);
+        effect(impl.ao);
+        mark(3);
+        ++m_stats.aoFrames;
+    }
+    if (marks == &own)
+    {
+        own.effectsOnly = true;
+        own.period = cmd.get_device().get_gpu_properties().limits.timestampPeriod;
+        m_gpuMarks.push_back(std::move(own));
+    }
+}
+
+// Issue 105 (A2): the passes on their own (a draw reads the scene picture, the next frame starts): on the picture as
+// it is, in a pass of its own
+void NativeRenderer::runEffectsAlone(ParallelGS::GSInterface &gs)
+{
+    m_fx.alone = false;
+    Impl::Surface *found = nullptr;
+    for (Impl::Surface &c : m_impl->surfaces)
+        if (effectsSurface(&c)) found = &c;
+    if (!found)
+    {
+        m_fx = {};   // the picture is gone (written back and dropped): nothing to run on
+        return;
+    }
+    Impl::Surface &s = *found;
+    gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
+                   [&](const ParallelGS::GSInterface::NativePass &pass) {
+        runEffects(&pass, &s, nullptr);
+        s.dirty = true;
+    });
+    updateDirtyPages();
+}
+
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
@@ -1970,6 +2186,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {
+        if (m_fx.alone) runEffectsAlone(gs);   // issue 105 (A2)
         writeBackAsked(gs);   // a draw waits for a picture to reach VRAM
         return;
     }
@@ -1986,6 +2203,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     {
         m_rect[0] = std::min(m_rect[0], m_shadow.frame[0]); m_rect[1] = std::min(m_rect[1], m_shadow.frame[1]);
         m_rect[2] = std::max(m_rect[2], m_shadow.frame[2]); m_rect[3] = std::max(m_rect[3], m_shadow.frame[3]);
+    }
+    // issue 105 (A2): while the scene's effects are to come, its picture covers the whole scene (as the ground pass)
+    if (m_fx.armed && t.fbp == m_fx.fbp && t.fbw == m_fx.fbw && t.fpsm == m_fx.fpsm && m_fx.frame[0] <= m_fx.frame[2] &&
+        m_fx.frame[1] <= m_fx.frame[3])
+    {
+        m_rect[0] = std::min(m_rect[0], m_fx.frame[0]); m_rect[1] = std::min(m_rect[1], m_fx.frame[1]);
+        m_rect[2] = std::max(m_rect[2], m_fx.frame[2]); m_rect[3] = std::max(m_rect[3], m_fx.frame[3]);
     }
     const uint32_t x0 = uint32_t(m_rect[0]), y0 = uint32_t(m_rect[1]);
     const uint32_t w = uint32_t(m_rect[2] - m_rect[0] + 1), h = uint32_t(m_rect[3] - m_rect[1] + 1);
@@ -2061,7 +2285,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         if (!s.valid) impl.loadSurface(cmd, pass, s);
         if (gpuTimes()) marks.t[1] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 
-        // A1: the effect passes over the picture as it is so far this frame (the ground, walls), at its own resolution
+        // A1: the ground's shadows over the picture as it is so far this frame (the ground, walls), at its own resolution
         ApplyPush ap{};
         ap.size[0] = s.W; ap.size[1] = s.H;
         ap.kx = s.kx; ap.ky = s.ky;
@@ -2069,12 +2293,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         ap.ofy = s.ky > 1.0f ? std::floor(m_shadow.ofy) : m_shadow.ofy;   // as the draws placed it
         ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
         ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
-        // ambient occlusion: a radius of about a sixth of a soldier's height, at most 60 % darker
-        ap.aoRadius = 30.0f;
-        ap.aoStrength = 0.6f;
-        // one bounce of light from what is up to about half a soldier's height away
-        ap.giRadius = 80.0f;
-        ap.giStrength = 0.6f;
+        // (occlusion and bounce light: runEffects, issue 105 A2)
         const uint32_t gx = (s.W + 7u) / 8u, gy = (s.H + 7u) / 8u;
         const auto effect = [&](Program *program) {
             computeState(program);
@@ -2089,61 +2308,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             fullBarrier();
         };
         if (ground) impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
-        const bool viewing = ground && m_shadow.view != 0;
-        if (viewing)
-        {
-            // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the picture gets one pass's own result instead of the
-            // passes: counters cleared (minima at their largest), occlusion measured, the bounce light gathered, then
-            // the view written; the counters are copied out and printed when the GPU has them ([effect:view])
-            cmd.fill_buffer(*impl.viewStats, 0u);
-            cmd.fill_buffer(*impl.viewStats, 0x7F800000u, VDepthMin * 4u, 4u);   // +infinity
-            cmd.fill_buffer(*impl.viewStats, ~0u, VZMin * 4u, 4u);
-            fullBarrier();
-            ap.view = uint32_t(m_shadow.view);
-            ap.viewStep = 0;
-            effect(impl.ao);
-            ap.giStep = 0;
-            effect(impl.gi);
-            ap.viewStep = 1;
-            if (m_shadow.view == int(native::Scene::EffectView::Bounce))
-            {
-                ap.giStep = 1;
-                effect(impl.gi);
-            }
-            else
-                effect(impl.ao);
-            ap.view = 0;
-            ap.viewStep = 0;
-            ap.giStep = 0;
-            BufferCreateInfo rinfo{};
-            rinfo.size = VCount * 4u;
-            rinfo.domain = BufferDomain::CachedHost;
-            rinfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            ViewReadback rb;
-            rb.buffer = impl.device.create_buffer(rinfo);
-            cmd.copy_buffer(*rb.buffer, *impl.viewStats);
-            cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-            rb.done = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-            rb.view = m_shadow.view;
-            rb.width = s.W; rb.height = s.H; rb.kx = s.kx; rb.ky = s.ky;
-            rb.frame = m_viewFrames++;
-            m_viewReadbacks.push_back(std::move(rb));
-        }
-        if (ground && m_shadow.gi && !viewing)
-        {
-            // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
-            ap.giStep = 0;
-            effect(impl.gi);
-            ap.giStep = 1;
-            effect(impl.gi);
-            ++m_stats.giFrames;
-        }
-        if (ground && m_shadow.ao && !viewing)
-        {
-            // ambient occlusion, from the depth (before the shadows: they darken it further)
-            effect(impl.ao);
-            ++m_stats.aoFrames;
-        }
+        // issue 105 (A2): the HUD's group: occlusion and bounce light over the finished 3D scene first
+        if (m_fx.atGroupStart && t.fbp == m_fx.fbp && t.fbw == m_fx.fbw && t.fpsm == m_fx.fpsm)
+            runEffects(&pass, &s, gpuTimes() ? &marks : nullptr);
         if (ground && m_shadow.valid)
         {
             // 0a. the shadow map: last frame's casters near the characters seen from the light
@@ -2175,9 +2342,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.end_render_pass();
             fullBarrier();
             if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-            // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map (not under an
-            // effect view, issue 105: the picture shows that pass alone)
-            if (!viewing) effect(impl.shadowApply);
+            // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map
+            effect(impl.shadowApply);
             ++m_stats.shadowFrames;
             {
                 auto &n = native::counters();
@@ -2357,6 +2523,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->hdIndex.clear();
     m_impl->endGroup();   // issue 103 step 3
     m_copyTarget = false;
+    if (m_fx.alone) runEffectsAlone(gs);   // issue 105 (A2): after the queue, before the draw that asked
     writeBackAsked(gs);   // a draw waits for a picture to reach VRAM (the queue is empty now)
 }
 
@@ -2462,7 +2629,14 @@ void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown, uint
     {
         if (!s.dirty || (keepShown && s.fbp == m_shownFbp)) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s, reason); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) {
+            if (effectsSurface(&s))   // issue 105 (A2): the scene is read: its occlusion and bounce light first
+            {
+                m_fx.reason = native::Counters::EffectsAtWriteBack;
+                runEffects(&pass, &s, nullptr);
+            }
+            storeTimed(&pass, &s, reason);
+        });
     }
     updateDirtyPages();
 }
@@ -2483,7 +2657,14 @@ void NativeRenderer::writeBackOverlapping(ParallelGS::GSInterface &gs, const std
         if (!s.dirty || !(s.pages & pages).any()) continue;
         if (keep && s.fbp == keep->fbp && s.fbw == keep->fbw && s.fpsm == keep->fpsm) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s, reason); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) {
+            if (effectsSurface(&s))   // issue 105 (A2): the scene is read: its occlusion and bounce light first
+            {
+                m_fx.reason = native::Counters::EffectsAtWriteBack;
+                runEffects(&pass, &s, nullptr);
+            }
+            storeTimed(&pass, &s, reason);
+        });
         any = true;
     }
     if (any) updateDirtyPages();

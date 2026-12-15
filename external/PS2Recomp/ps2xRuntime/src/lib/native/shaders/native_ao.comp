@@ -115,7 +115,7 @@ void main()
 		occluded += behind ? range : 0.0;
 		hits += behind ? 1u : 0u;
 	}
-	float ao = 1.0 - registers.ao_strength * occluded / float(kCount);
+	float ao = max(1.0 - registers.ao_strength * occluded / float(kCount), 0.0);   // (strengths above 1: issue 105 samples)
 	if (count)
 	{
 		atomicAdd(stats.v[kAoSamples], samples);
