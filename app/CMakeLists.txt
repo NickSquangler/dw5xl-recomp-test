@@ -442,7 +442,7 @@ if(DW5XL_BUILD_TESTS)
         add_test(NAME texture_pack COMMAND dw5xl_texture_pack_test)
         # Issue 101 A3.2: the SDL3 window (key mapping; a Vulkan swapchain on SDL's offscreen driver)
         if(TARGET SDL3::SDL3-static)
-            add_executable(dw5xl_host_window_test tests/host_window_test.cpp)
+            add_executable(dw5xl_host_window_test tests/host_window_test.cpp tests/empty_function_table.cpp)
             # raylib first, as for the game: raylib's CloseWindow/ShowCursor must win over user32's (llvm-mingw)
             target_link_libraries(dw5xl_host_window_test PRIVATE raylib ps2_runtime SDL3::SDL3-static)
             target_include_directories(dw5xl_host_window_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/host"
