@@ -82,7 +82,7 @@ int main(int argc, char **argv)
     if (argc < 5)
     {
         std::fprintf(stderr, "usage: %s <rec> <cpu|vulkan> <outdir> <tick>[,<tick>...] [--fb fbp,fbw,w,h] "
-                             "[--native] [--filter 0|2|4|8|16] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
+                             "[--native] [--filter 0|2|4|8|16] [--effect-view ao|gi|depth|normal] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
         return 2;
     }
     try
@@ -169,6 +169,14 @@ int main(int argc, char **argv)
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
+            else if (arg == "--effect-view" && i + 1 < argc)   // DW5XL-DEBUG issue 105 (A1): as PS2X_EFFECT_VIEW
+            {
+                const std::string name = argv[++i];
+                const auto view = ps2x::native::Scene::parseEffectView(name.c_str());
+                if (view == ps2x::native::Scene::EffectView::Off && name != "off")
+                    throw std::runtime_error("--effect-view: ao|gi|depth|normal|off");
+                ps2x::native::Scene::setEffectView(view);
+            }
             else
                 throw std::runtime_error("unknown option " + arg);
         }
