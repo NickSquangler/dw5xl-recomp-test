@@ -1209,6 +1209,14 @@ void pipelineChecks()
     std::filesystem::remove_all(cacheDir, ec);
 }
 
+// The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
+// Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
+bool vulkanAvailable()
+{
+    try { GSVulkanBackend probe; return true; }
+    catch (const std::exception &e) { std::printf("SKIP Vulkan part: %s\n", e.what()); return false; }
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -1226,7 +1234,7 @@ int main()
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);
-    if (vulkanChecks(false, false))
+    if (vulkanAvailable() && vulkanChecks(false, false))
     {
         vulkanChecks(true, false);
         vulkanChecks(true, true);
