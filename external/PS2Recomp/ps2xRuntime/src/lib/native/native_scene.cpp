@@ -390,6 +390,18 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_perPixel{true}; }
     bool Scene::perPixelLighting() { return g_perPixel.load(std::memory_order_relaxed); }
     void Scene::setPerPixelLighting(bool on) { g_perPixel.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_specular{true}; }
+    bool Scene::specular() { return g_specular.load(std::memory_order_relaxed); }
+    void Scene::setSpecular(bool on) { g_specular.store(on, std::memory_order_relaxed); }
+    float Scene::specularMax()
+    {
+        static const float value = [] {
+            const char *v = std::getenv("PS2X_SPECULAR_MAX");
+            const float f = (v && *v) ? float(std::atof(v)) : 0.35f;
+            return std::clamp(f, 0.0f, 1.0f);
+        }();
+        return value;
+    }
     namespace { std::atomic<bool> g_shadows{true}; }
     bool Scene::shadows() { return g_shadows.load(std::memory_order_relaxed); }
     void Scene::setShadows(bool on) { g_shadows.store(on, std::memory_order_relaxed); }

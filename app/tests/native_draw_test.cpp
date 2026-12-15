@@ -10,9 +10,14 @@
 #include "ps2_runtime.h"
 #include "gs/gs_record_format.h"
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
+#include "gs/gs_texture_png.h"
+#include "gs/gs_texture_replace.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -677,6 +682,184 @@ void lineChecks()
 }
 } // namespace
 
+// Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
+// shine map. The light is placed so that at one pixel the half vector is the normal (N.H = 1): there the highlight
+// must add specularMax * map * N.L * light colour / 128 (within 1); a map of 0, SPECULAR off, or a light behind the
+// surface (N.L = 0, as in a shadow) must leave the frame exactly as without a map.
+struct SpecFrame { bool specular; uint32_t texPage; float light[3]; };
+uint64_t specTex0(uint32_t page)   // TEX0 as the renderer names it (tex0Bits): CT32 64x64, TCC, modulate
+{
+    return uint64_t(page * 32u) | (1ull << 14) | (6ull << 26) | (6ull << 30) | (1ull << 34);
+}
+void specularChecks()
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "dw5xl_native_specular_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path folder = root / "NATIVE-DRAW-TESTELF" / "replacements";   // the serial made from the test's elf name
+    fs::create_directories(folder, ec);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", root.string().c_str());
+    _putenv_s("PS2X_TEXTURE_PACK", "0");
+#else
+    setenv("PS2X_TEXTURES", root.string().c_str(), 1);
+    setenv("PS2X_TEXTURE_PACK", "0", 1);
+#endif
+    // frame slot k: frame buffer at page 24 k, Z at 170 + 24 k (256x192: 24 pages each; slots 0-6); textures above
+    const uint32_t texPages[2] = {400u, 410u};   // texture 0: a full shine map; texture 1: a map of 0
+    const uint32_t texels[2] = {0x80808080u, 0x7F808080u};   // grey 128 (alpha differs: two names)
+    {
+        auto namer = ps2x::gs::GSTextureReplacer::createForTest();
+        for (int t = 0; t < 2; ++t)
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = texPages[t] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            namer->memory().beginTransfer(c);
+            std::vector<uint32_t> img(64 * 64, texels[t]);
+            namer->memory().upload(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+            ps2x::gs::TextureName n;
+            CHECK(namer->name(specTex0(texPages[t]), 0, n));
+            n.shine = true;
+            std::vector<uint32_t> map(4 * 4, t == 0 ? 0xFFFFFFFFu : 0xFF000000u);
+            CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 4, 4));
+        }
+    }
+    ps2x::native::Scene::setPerPixelLighting(true);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP specular: %s\n", e.what()); return; }
+    for (int t = 0; t < 2; ++t)
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = texPages[t] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        std::vector<uint32_t> img(64 * 64, texels[t]);
+        b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+    }
+    // the pixel where N.H = 1: (70, 58), inside the strip's first triangle; its view position on that triangle
+    const auto v = strip();
+    const auto mesh0 = meshFor(v);
+    const float px = 70.5f / 1000.0f, py = 58.5f / 1000.0f;
+    const auto &A = mesh0->vertices[0].pos, &B = mesh0->vertices[1].pos, &C = mesh0->vertices[2].pos;
+    const double ab[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]}, ac[3] = {C[0] - A[0], C[1] - A[1], C[2] - A[2]};
+    const double np[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]};
+    const double tRay = (np[0] * A[0] + np[1] * A[1] + np[2] * A[2]) / (np[0] * px + np[1] * py + np[2]);
+    const double pos[3] = {px * tRay, py * tRay, tRay};
+    const double r = std::sqrt(pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]);
+    const float toward[3] = {float(pos[0] / r), float(pos[1] / r), float(-pos[2] / r)};   // L + V along N = (0, 0, -1)
+    const float nl = float(pos[2] / r);
+    const float lightColor[3] = {100.0f, 80.0f, 60.0f};
+    const auto drawFrame = [&](uint32_t slot, const SpecFrame &f) {
+        ps2x::native::Scene::setSpecular(f.specular);
+        auto m = std::make_shared<ps2x::native::Batch>(*meshFor(v));
+        for (int k = 0; k < 3; ++k)
+        {
+            m->light[k] = f.light[k];
+            m->lightColor[k] = lightColor[k];
+            m->ambient[k] = 50.0f;
+            m->maxColor[k] = 255.0f;
+        }
+        for (auto &mv : m->vertices) { mv.normal[0] = 0.0f; mv.normal[1] = 0.0f; mv.normal[2] = -1.0f; }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        const uint16_t ends[] = {2, 4, 5, 6};
+        for (uint16_t e : ends)
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.tme = true;
+            p.state.context.tex0.tbp0 = f.texPage * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i)
+            {
+                p.vertices[size_t(i)] = gsVertex(v[e - 2 + i]);
+                p.vertices[size_t(i)].s = v[e - 2 + i].px / 160.0f;
+                p.vertices[size_t(i)].t = v[e - 2 + i].py / 96.0f;
+            }
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    // the shine maps are read in the background: draw until both are on the GPU (each lookup asks again)
+    const SpecFrame warm[2] = {{true, texPages[0], {toward[0], toward[1], toward[2]}}, {true, texPages[1], {toward[0], toward[1], toward[2]}}};
+    uint64_t found[2] = {0, 0};
+    for (int tries = 0; tries < 300 && !(found[0] && found[0] == found[1]); ++tries)
+    {
+        for (int t = 0; t < 2; ++t)
+        {
+            const uint64_t before = ps2x::native::counters().shineDraws.load();
+            drawFrame(6, warm[t]);
+            found[t] = ps2x::native::counters().shineDraws.load() - before;
+        }
+        if (!(found[0] && found[0] == found[1])) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(found[0] && found[0] == found[1]);   // both textures' draws found their maps
+    const SpecFrame frames[6] = {
+        {false, texPages[0], {toward[0], toward[1], toward[2]}},   // 0: SPECULAR off
+        {true, texPages[0], {toward[0], toward[1], toward[2]}},    // 1: on, full map
+        {false, texPages[1], {toward[0], toward[1], toward[2]}},   // 2: off, the other texture
+        {true, texPages[1], {toward[0], toward[1], toward[2]}},    // 3: on, map of 0
+        {false, texPages[0], {0.0f, 0.0f, 1.0f}},                  // 4: off, light behind the surface
+        {true, texPages[0], {0.0f, 0.0f, 1.0f}},                   // 5: on, light behind the surface
+    };
+    for (uint32_t i = 0; i < 6; ++i) drawFrame(i, frames[i]);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t slot, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    uint32_t brighter = 0, darker = 0, map0Diff = 0, behindDiff = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const uint32_t off = word(0, x, y), on = word(1, x, y);
+            for (int c = 0; c < 24; c += 8)
+            {
+                const int d = int((on >> c) & 0xFF) - int((off >> c) & 0xFF);
+                brighter += d > 0;
+                darker += d < 0;
+            }
+            map0Diff += word(2, x, y) != word(3, x, y);
+            behindDiff += word(4, x, y) != word(5, x, y);
+        }
+    const uint32_t off = word(0, 70, 58), on = word(1, 70, 58);
+    int worst = 0;
+    for (int k = 0; k < 3; ++k)
+    {
+        const float base = float((off >> (8 * k)) & 0xFF);
+        const float expect = std::floor(std::min(base + ps2x::native::Scene::specularMax() * 255.0f * nl * lightColor[k] / 128.0f, 255.0f));
+        worst = std::max(worst, std::abs(int((on >> (8 * k)) & 0xFF) - int(expect)));
+    }
+    std::printf("specular: %u channels brighter, %u darker; at N.H = 1: off %06x on %06x (N.L %.3f, off by %d); map 0: %u "
+                "pixels changed; light behind: %u\n", brighter, darker, off & 0xFFFFFFu, on & 0xFFFFFFu, nl, worst,
+                map0Diff, behindDiff);
+    CHECK(brighter > 1000u && darker == 0u);
+    CHECK(worst <= 1);
+    CHECK(map0Diff == 0u);
+    CHECK(behindDiff == 0u);
+    ps2x::native::Scene::setSpecular(true);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", "");
+#else
+    unsetenv("PS2X_TEXTURES");
+    unsetenv("PS2X_TEXTURE_PACK");
+#endif
+    fs::remove_all(root, ec);
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -712,6 +895,7 @@ int main()
         occlusionChecks();
         bounceChecks();
         lineChecks();
+        specularChecks();   // last: it points the textures folder at a temporary one
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
