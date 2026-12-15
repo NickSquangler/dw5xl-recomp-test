@@ -362,6 +362,8 @@ int main(int argc, char **argv)
             {
                 GSPresentationRequest request{};
                 in.get(request);
+                // issue 103 A1: recordings before 2026-12-15 have a padding byte where the stamp as of the last record is
+                if (request.fieldTargetAtRecord != 0 && request.fieldTargetAtRecord != 1) request.fieldTargetAtRecord = -1;
                 lastTick = request.vsyncTick;
                 shownFbp = uint32_t((request.pmode & 1u) ? request.dispfb1 & 0x1FFu : request.dispfb2 & 0x1FFu);
                 if (!initialized)
@@ -440,10 +442,13 @@ int main(int argc, char **argv)
                             std::printf("  game blob shadows left out: %llu triangles\n", (unsigned long long)n.blobShadowsSkipped.load());
                         // Issue 103 step 1: frames drawn whole by the frame queue
                         std::printf("  frames: game frames %llu, collected %llu, split read/display/other %llu/%llu/%llu, stops %llu, "
+                                    "pictures ahead %llu, picture waits %llu, record waits %llu, "
                                     "shadows from this frame %llu, world from record %llu/%llu\n",
                                     (unsigned long long)gameFrames, (unsigned long long)n.framesCollected.load(),
                                     (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
                                     (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
+                                    (unsigned long long)n.picturesAhead.load(), (unsigned long long)n.pictureWaits.load(),
+                                    (unsigned long long)n.recordWaits.load(),
                                     (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
                                     (unsigned long long)n.worldNotFromRecord.load());
                     }

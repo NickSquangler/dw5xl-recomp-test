@@ -795,6 +795,7 @@ namespace ps2x_dev
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
                                  "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu blobShadowsSkipped=%llu "
                                  "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
+                                 "picturesAhead=%llu pictureWaits=%llu recordWaits=%llu "
                                  "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
@@ -815,7 +816,9 @@ namespace ps2x_dev
                                  (unsigned long long)n.framesCollected.load(),
                                  (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
                                  (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
-                                 (unsigned long long)n.collectedCalls.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
+                                 (unsigned long long)n.collectedCalls.load(),
+                                 (unsigned long long)n.picturesAhead.load(), (unsigned long long)n.pictureWaits.load(),
+                                 (unsigned long long)n.recordWaits.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
                                  (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
 
