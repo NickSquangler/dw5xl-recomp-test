@@ -1088,6 +1088,178 @@ void blobShadowChecks()
     CHECK(rimOn > 100u);
     ps2x::native::Scene::setShadows(false);
 }
+
+// Issue 101 M3 step 2 (TAA): frames of a grey 3D background (an STQ sprite), a white 3D triangle with long shallow
+// edges and a 2D (FST) HUD box. With ANTI-ALIASING TAA:
+// - a still scene converges: after 24 frames its edges are closer to the triangle's true coverage of each pixel than
+//   the OFF picture's (mean difference over the pixels near its edges, each at the pixel placement that suits it best:
+//   the test's pictures are drawn at 2x2 per PS2 pixel and averaged, so OFF is smoothed already),
+//   one frame differs from the one before by at most a sixteenth of the edge's contrast (the blend factor) plus
+//   rounding, and away from the edges (more than 2 pixels) and in the HUD the picture is exactly the OFF one;
+// - an edge moving 3 pixels a frame (no motion known: the clamp alone) leaves no trail: more than 2 pixels from the
+//   OFF picture's edges the picture equals the OFF one within 2;
+// - alpha is never changed; one resolve per frame, before the HUD. OFF draws exactly the same picture before and
+//   after TAA was on, and runs no resolve.
+void taaChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fbOffFirst = 0, fbOff = 50, fbStill = 100, fbMove = 150, fbMoveOff = 200;
+    const float tri[3][2] = {{20, 20}, {120, 60}, {20, 170}};
+    const auto frame = [&](uint32_t fb, int aa, float dx) {
+        ps2x::native::Scene::setAntiAliasing(aa);
+        GSDrawState s = drawState(fb, 300);
+        s.context.test = 0;   // no Z
+        s.prim.iip = true;
+        const auto submit = [&](GSPrimType type, bool fst, std::initializer_list<StripVertex> v) {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = type;
+            p.state.prim.fst = fst;
+            p.vertexCount = uint8_t(v.size());
+            size_t i = 0;
+            for (const StripVertex &x : v) p.vertices[i++] = gsVertex(x);
+            b.Submit(p);
+        };
+        submit(GS_PRIM_SPRITE, false, {{0, 0, 0, 40, 40, 40, 128}, {256, 192, 0, 40, 40, 40, 128}});
+        submit(GS_PRIM_TRIANGLE, false, {{tri[0][0] + dx, tri[0][1], 0, 255, 255, 255, 128},
+                                         {tri[1][0] + dx, tri[1][1], 0, 255, 255, 255, 128},
+                                         {tri[2][0] + dx, tri[2][1], 0, 255, 255, 255, 128}});
+        submit(GS_PRIM_SPRITE, true, {{200, 150, 0, 255, 200, 0, 128}, {240, 180, 0, 255, 200, 0, 128}});   // the HUD
+        b.Flush();
+    };
+    std::vector<uint8_t> mem;
+    const auto picture = [&](uint32_t page) {
+        b.SnapshotVram(mem);
+        std::vector<uint32_t> out(256u * 192u);
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+                std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return out;
+    };
+    const auto channelDiff = [](uint32_t a, uint32_t c) {
+        int d = 0;
+        for (int k = 0; k < 24; k += 8) d = std::max(d, std::abs(int((a >> k) & 0xFFu) - int((c >> k) & 0xFFu)));
+        return d;
+    };
+    // within 2 pixels (either way) of a pixel whose right or lower neighbour differs in the given picture
+    const auto nearEdge = [](const std::vector<uint32_t> &p, int x, int y) {
+        for (int ey = std::max(0, y - 2); ey <= std::min(190, y + 2); ++ey)
+            for (int ex = std::max(0, x - 2); ex <= std::min(254, x + 2); ++ex)
+            {
+                const uint32_t c = p[size_t(ey) * 256u + size_t(ex)] & 0xFFFFFFu;
+                if ((p[size_t(ey) * 256u + size_t(ex) + 1u] & 0xFFFFFFu) != c || (p[size_t(ey + 1) * 256u + size_t(ex)] & 0xFFFFFFu) != c)
+                    return true;
+            }
+        return false;
+    };
+    auto &n = ps2x::native::counters();
+
+    const uint64_t passes0 = n.taaPasses.load();
+    frame(fbOffFirst, 0, 0.0f);   // OFF before TAA was ever on
+    const std::vector<uint32_t> offFirst = picture(fbOffFirst);
+    // a still scene, 24 frames
+    const uint64_t passes1 = n.taaPasses.load();
+    std::vector<uint32_t> stillBefore;
+    for (int f = 0; f < 24; ++f)
+    {
+        frame(fbStill, 2, 0.0f);
+        if (f == 22) stillBefore = picture(fbStill);
+    }
+    const std::vector<uint32_t> still = picture(fbStill);
+    const uint64_t passesStill = n.taaPasses.load() - passes1;
+    // a moving edge, 16 frames of 3 pixels
+    for (int f = 0; f < 16; ++f) frame(fbMove, 2, float(3 * f));
+    const std::vector<uint32_t> moving = picture(fbMove);
+    // OFF after TAA was on: the still frame and the moving one's last frame
+    const uint64_t passes2 = n.taaPasses.load();
+    frame(fbOff, 0, 0.0f);
+    frame(fbOff, 0, 0.0f);
+    frame(fbMoveOff, 0, 45.0f);
+    const uint64_t passesOff = (n.taaPasses.load() - passes2) + (passes1 - passes0);
+    const std::vector<uint32_t> off = picture(fbOff), moveOff = picture(fbMoveOff);
+
+    // the triangle's true coverage of the pixel box centred at (x + ox, y + oy) (16 x 16 points), as 40 .. 255
+    const auto inside = [&](float px, float py) {
+        float sgn = 0.0f;
+        for (int k = 0; k < 3; ++k)
+        {
+            const float *a = tri[k], *c = tri[(k + 1) % 3];
+            const float e = (c[0] - a[0]) * (py - a[1]) - (c[1] - a[1]) * (px - a[0]);
+            if (e != 0.0f && sgn != 0.0f && (e > 0.0f) != (sgn > 0.0f)) return false;
+            if (e != 0.0f) sgn = e;
+        }
+        return true;
+    };
+    const auto ideal = [&](int x, int y, float ox, float oy) {
+        int hits = 0;
+        for (int j = 0; j < 16; ++j)
+            for (int i = 0; i < 16; ++i)
+                hits += inside(float(x) + ox - 0.5f + (float(i) + 0.5f) / 16.0f, float(y) + oy - 0.5f + (float(j) + 0.5f) / 16.0f);
+        return 40.0f + 215.0f * float(hits) / 256.0f;
+    };
+    std::vector<std::pair<int, int>> edge;   // the triangle's edge pixels (near an OFF edge, not the HUD's)
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 150; ++x)
+            if (nearEdge(off, x, y)) edge.emplace_back(x, y);
+    // each picture at the pixel placement (eighths of a pixel) that suits it best
+    const auto coverageError = [&](const std::vector<uint32_t> &p, double &bestOx, double &bestOy) {
+        double best = 1e30;
+        for (int oy = -4; oy <= 4; ++oy)
+            for (int ox = -4; ox <= 4; ++ox)
+            {
+                double e = 0.0;
+                for (const auto &[x, y] : edge) e += std::fabs(double(p[size_t(y) * 256u + size_t(x)] & 0xFFu) - ideal(x, y, ox / 8.0f, oy / 8.0f));
+                e /= double(std::max<size_t>(edge.size(), 1));
+                if (e < best) { best = e; bestOx = ox / 8.0; bestOy = oy / 8.0; }
+            }
+        return best;
+    };
+    double offOx = 0, offOy = 0, taaOx = 0, taaOy = 0;
+    const double offError = coverageError(off, offOx, offOy), taaError = coverageError(still, taaOx, taaOy);
+
+    uint32_t offChanged = 0, stillFar = 0, stillHud = 0, alphaChanged = 0, moveFar = 0;
+    int stillStep = 0, moveFarMax = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const size_t i = size_t(y) * 256u + size_t(x);
+            offChanged += off[i] != offFirst[i];
+            stillStep = std::max(stillStep, channelDiff(still[i], stillBefore[i]));
+            alphaChanged += (still[i] >> 24) != (off[i] >> 24) || (moving[i] >> 24) != (moveOff[i] >> 24);
+            const bool hud = x >= 200 && x < 240 && y >= 150 && y < 180;
+            if (hud) stillHud += still[i] != off[i];
+            else if (!nearEdge(off, x, y)) stillFar += still[i] != off[i];
+            if (!nearEdge(moveOff, x, y))
+            {
+                const int d = channelDiff(moving[i], moveOff[i]);
+                moveFarMax = std::max(moveFarMax, d);
+                moveFar += d > 2;
+            }
+        }
+    std::printf("taa: OFF before and after TAA differs at %u pixels; still scene: edge pixels %zu, mean difference from the true "
+                "coverage OFF %.2f (pixel placement %.3f, %.3f), TAA %.2f (%.3f, %.3f); largest change in the last frame %d, changed far "
+                "from an edge %u, HUD pixels changed %u; moving edge: pixels more than 2 from an edge off by more than 2: %u "
+                "(largest %d); alpha changed %u; resolves still %llu, OFF %llu\n",
+                offChanged, edge.size(), offError, offOx, offOy, taaError, taaOx, taaOy, stillStep, stillFar, stillHud, moveFar, moveFarMax,
+                alphaChanged, (unsigned long long)passesStill, (unsigned long long)passesOff);
+    CHECK(offChanged == 0u);
+    CHECK(edge.size() >= 200u);
+    CHECK(taaError < offError);            // smoother: nearer the true coverage than without TAA
+    CHECK(stillStep <= 215 / 16 + 3);      // converged: a sixteenth of the contrast (255 - 40) and rounding
+    CHECK(stillFar == 0u);
+    CHECK(stillHud == 0u);
+    CHECK(moveFar == 0u);
+    CHECK(alphaChanged == 0u);
+    CHECK(passesStill == 24u);
+    CHECK(passesOff == 0u);
+}
 } // namespace
 
 // Issue 103 A2: every picture written back to VRAM is counted by who asked for it (one synthetic case each). A
@@ -1524,6 +1696,7 @@ int main()
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
         pipelineChecks();   // issue 103 (A4)
+        taaChecks();
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

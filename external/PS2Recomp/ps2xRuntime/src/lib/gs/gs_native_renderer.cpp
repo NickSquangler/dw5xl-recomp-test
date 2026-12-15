@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "gs_native_renderer.h"
+#include "gs_native_taa.h"
 #include "gs_texture_replace.h"
 #include "runtime/native/native_scene.h"
 
@@ -273,11 +274,12 @@ struct NativeRenderer::Draw
     bool passPart = true;         // false: ATST NEVER, nothing passes the alpha test
     uint8_t failMode = 0;         // what failing pixels still write: 0 nothing (KEEP), 1 FB_ONLY, 2 ZB_ONLY, 3 RGB_ONLY
     int32_t scissor[4];           // x0, y0, x1, y1 inclusive
+    bool jitter = false;          // issue 101 M3 step 2: a 3D draw into a TAA buffer, shifted by the frame's jitter
 
     bool sameRun(const Draw &o) const
     {
         const uint8_t a = samplerKind(), b = o.samplerKind();
-        return (a == b || a == 255u || b == 255u) && blend.blend == o.blend.blend &&
+        return (a == b || a == 255u || b == 255u) && jitter == o.jitter && blend.blend == o.blend.blend &&
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
@@ -711,7 +713,8 @@ struct NativeRenderer::Impl
     }
 };
 
-NativeRenderer::NativeRenderer(Vulkan::Device &device) : m_impl(std::make_unique<Impl>(device)) {}
+NativeRenderer::NativeRenderer(Vulkan::Device &device)
+    : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)) {}
 NativeRenderer::~NativeRenderer()
 {
     if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
@@ -1239,7 +1242,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (m_recordsThisFrame++ == 0 && !m_frameBuilt) ++native::counters().recordsBeforeCharacters;
     }
     bool clearsScene = false;
-    if (sprite && !s.prim.tme && !s.prim.abe && c.frame.fbp == m_sceneFbp)
+    if (sprite && !s.prim.tme && !s.prim.abe)
     {
         const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
         for (size_t i = 0; i < count && !clearsScene; ++i)
@@ -1251,6 +1254,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                           std::max(a.x, b.x) - ofx > float(c.scissor.x1) && std::max(a.y, b.y) - ofy > float(c.scissor.y1);
         }
     }
+    // (issue 101 M3 step 2: a clear of any buffer starts that buffer's next TAA frame)
+    const bool clearsBuffer = clearsScene;
+    clearsScene = clearsScene && c.frame.fbp == m_sceneFbp;
     const bool fieldChanged = mesh && mesh->field != m_field;
     // Issue 103 step 1: a collected frame starts at its first draw and has no other start inside it
     const bool newFrame = m_collected ? m_collectedStart
@@ -1292,6 +1298,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
+        for (auto &[fbp, state] : m_taaState)   // issue 101 M3 step 2: each TAA buffer resolves once per frame
+            if (state == TaaResolved) state = TaaNone;
     }
     if (mesh && mesh->kind == native::Kind::Terrain && mesh->modelKey && m_pieces.size() < 4096u &&
         (m_pieces.empty() || m_pieces.back().key != mesh->modelKey))
@@ -1794,6 +1802,15 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
         if (m_target.zbp == ~0u) m_target = target;
     }
+    // Issue 101 M3 step 2: TAA (jitter, the resolve before the HUD)
+    bool taaResolveHere = false;
+    taaAdd(mesh, s, d, clearsBuffer, taaResolveHere);
+    if (taaResolveHere && !m_draws.empty())
+    {
+        native::counters().endReason = 4u;
+        return Add::Flush;   // the scene so far is drawn first; the resolve starts the HUD's group
+    }
+    if (taaResolveHere) taaStartResolve(c.frame.fbp);
     if (m_draws.empty())
     {
         m_target = target;
@@ -1906,6 +1923,113 @@ void NativeRenderer::storeTimed(const void *nativePass, void *surface, uint32_t 
     m_gpuMarks.push_back(std::move(marks));
 }
 
+namespace
+{
+// Issue 101 M3 step 2: the inverse of a 3x4 affine transform (rows); false when it does not invert
+bool invertAffine(const float m[3][4], float out[3][4])
+{
+    const double a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0], h = m[2][1],
+                 i = m[2][2];
+    const double A = e * i - f * h, B = f * g - d * i, C = d * h - e * g;
+    const double det = a * A + b * B + c * C;
+    const double scale = std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(d) + std::fabs(e) + std::fabs(f) +
+                         std::fabs(g) + std::fabs(h) + std::fabs(i);
+    if (!(std::fabs(det) > 1e-12 * scale * scale * scale)) return false;
+    const double r[3][3] = {{A / det, (c * h - b * i) / det, (b * f - c * e) / det},
+                            {B / det, (a * i - c * g) / det, (c * d - a * f) / det},
+                            {C / det, (b * g - a * h) / det, (a * e - b * d) / det}};
+    for (int row = 0; row < 3; ++row)
+    {
+        for (int col = 0; col < 3; ++col) out[row][col] = float(r[row][col]);
+        out[row][3] = float(-(r[row][0] * m[0][3] + r[row][1] * m[1][3] + r[row][2] * m[2][3]));
+    }
+    return true;
+}
+} // namespace
+
+void NativeRenderer::taaAdd(const native::Batch *mesh, const GSDrawState &s, Draw &d, bool clears, bool &resolveHere)
+{
+    resolveHere = false;
+    if (native::Scene::antiAliasing() != 2)
+    {
+        if (m_taaWasOn)   // switched off: the histories go (switched on again later, every buffer starts again)
+        {
+            m_taa->reset();
+            m_taaState.clear();
+            m_taaCameraFbp = ~0u;
+            m_taaWasOn = false;
+        }
+        return;
+    }
+    m_taaWasOn = true;
+    const GSContext &c = s.context;
+    const uint32_t fbp = c.frame.fbp;
+    const bool colour = d.blend.writeColor;
+    uint8_t &state = m_taaState[fbp];
+    if (clears && state == TaaResolved) state = TaaNone;   // the buffer's next frame
+    if (!mesh && s.prim.fst)   // 2D (texel coordinates): the HUD, text, copies; never jittered
+    {
+        resolveHere = colour && state == Taa3D;
+        return;
+    }
+    // 3D after this frame's resolve (DW5: additive effects between a 2D glow and the HUD) is drawn as it is: it
+    // would not reach the history, so a jitter would only make it shimmer
+    if (state == TaaResolved) return;
+    if (colour) state = Taa3D;
+    d.jitter = m_taa->active(fbp);
+    if (mesh && m_taaCameraFbp == ~0u && mesh->camera.fx != 0.0f && mesh->camera.fy != 0.0f && mesh->camera.zb != 0.0f)
+    {
+        // the camera of this frame's 3D (its first decoded batch), with the offset its vertices were placed with
+        const float ofx = c.xyoffset.ofx / 16.0f;
+        const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
+        const float cam[8] = {mesh->camera.fx, mesh->camera.fy, mesh->camera.cx, mesh->camera.cy, mesh->camera.za,
+                              mesh->camera.zb, ofx, ofy};
+        std::memcpy(m_taaCamera, cam, sizeof(cam));
+        m_taaCameraFbp = fbp;
+    }
+}
+
+void NativeRenderer::taaStartResolve(uint32_t fbp)
+{
+    auto &n = native::counters();
+    m_taaState[fbp] = TaaResolved;
+    m_taaResolveFbp = fbp;
+    m_taaResolveCameraValid = m_taaCameraFbp == fbp;
+    std::memcpy(m_taaResolveCamera, m_taaCamera, sizeof(m_taaCamera));
+    m_taaCameraFbp = ~0u;
+    // the camera's motion from this frame back to the last one: the game's records (a frame collected whole by the
+    // frame queue), else pieces of ground seen in both frames (A2 step 2), else unknown
+    m_taaMotionKnown = false;
+    if (m_taaResolveCameraValid)
+    {
+        float inverse[3][4];
+        if (m_collected && m_worldValid && m_previousWorldValid && invertAffine(m_worldToView, inverse))
+        {
+            // view now -> world -> view before
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 4; ++col)
+                {
+                    float v = col == 3 ? m_previousWorldToView[r][3] : 0.0f;
+                    for (int k = 0; k < 3; ++k) v += m_previousWorldToView[r][k] * inverse[k][col];
+                    m_taaMotion[r][col] = v;
+                }
+            m_taaMotionKnown = true;
+            ++n.taaMotion[0];
+        }
+        else
+        {
+            float beforeToNow[3][4];
+            if (native::frameMotion(m_piecesBefore, m_pieces, beforeToNow) == native::MotionResult::Found &&
+                invertAffine(beforeToNow, m_taaMotion))
+            {
+                m_taaMotionKnown = true;
+                ++n.taaMotion[1];
+            }
+        }
+    }
+    if (!m_taaMotionKnown) ++n.taaMotion[2];
+}
+
 // DW5XL-DEBUG issue 105 (A1): prints the effect view's counters of the frames the GPU has finished (wait: all of them,
 // after the device is idle). One line per frame for the first 8 frames, then every 50th.
 void NativeRenderer::collectViewStats(bool wait)
@@ -1966,6 +2090,7 @@ void NativeRenderer::collectViewStats(bool wait)
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
+    if (NativeTaa::gpuTimes()) m_taa->collectGpuTimes();
     if (!m_viewReadbacks.empty()) collectViewStats(false);
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
@@ -2188,6 +2313,22 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
+        // Issue 101 M3 step 2 (TAA): the frame's 3D is drawn; blended with its history before the HUD's draws. A group
+        // that reads its own picture (DW5's mid-frame Z reset reads the scene) keeps the depth before it for the resolve.
+        if (m_taaResolveFbp == t.fbp)
+        {
+            NativeTaa::Camera cam;
+            cam.valid = m_taaResolveCameraValid;
+            cam.fx = m_taaResolveCamera[0]; cam.fy = m_taaResolveCamera[1]; cam.cx = m_taaResolveCamera[2];
+            cam.cy = m_taaResolveCamera[3]; cam.za = m_taaResolveCamera[4]; cam.zb = m_taaResolveCamera[5];
+            cam.ofx = m_taaResolveCamera[6]; cam.ofy = m_taaResolveCamera[7];
+            m_taa->resolve(cmd, t.fbp, s.color, s.copy, s.depth, s.kx, s.ky, cam, m_taaMotionKnown ? m_taaMotion : nullptr);
+        }
+        else if (m_copyTarget && m_taa->active(t.fbp) && native::Scene::antiAliasing() == 2)
+            m_taa->saveDepth(cmd, t.fbp, s.depth);
+        float jitterX = 0.0f, jitterY = 0.0f;   // (read after the resolve: this group's 3D belongs to the next frame)
+        if (m_taa->active(t.fbp)) NativeTaa::jitter(m_taa->phase(t.fbp), jitterX, jitterY);
+
         // issue 103: a buffer filled only by copies of another picture keeps that picture, as it is now
         if (auto it = m_copies.find(t.fbp); it != m_copies.end())
         {
@@ -2318,6 +2459,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 DrawPush push{};
                 push.offset[0] = 0.5f / kx;
                 push.offset[1] = 0.5f / ky;
+                if (d.jitter)   // issue 101 M3 step 2: TAA's sub-pixel shift (picture pixels)
+                {
+                    push.offset[0] += jitterX / kx;
+                    push.offset[1] += jitterY / ky;
+                }
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
@@ -2348,6 +2494,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         s.dirty = true;
     });
     native::counters().drawCalls += m_stats.drawCalls - callsBefore;
+    m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
     m_states.clear();

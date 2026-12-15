@@ -847,6 +847,20 @@ namespace ps2x_dev
                                          frames ? "game-frame" : "field", static_cast<unsigned long long>(perFrame),
                                          static_cast<unsigned long long>(groups));
                     }
+                    if (const uint64_t passes = n.taaPasses.load())
+                    {
+                        // issue 101 M3 step 2: TAA resolves in this window, their GPU time (ms per second, part of
+                        // effects) and the camera motion each used (cumulative)
+                        static uint64_t s_taaPasses = 0, s_taaNs = 0;
+                        const uint64_t newPasses = passes - s_taaPasses, ns = n.gpuTaaNs.load() - s_taaNs;
+                        s_taaPasses = passes; s_taaNs += ns;
+                        std::fprintf(stderr, "[native:taa] tick=%llu resolves=%llu gpu=%.2f ms/s total=%llu noHistory=%llu "
+                                     "motion record/ground/none=%llu/%llu/%llu depthSaves=%llu\n",
+                                     static_cast<unsigned long long>(tick), (unsigned long long)newPasses, ns / 1e6 / secs,
+                                     (unsigned long long)passes, (unsigned long long)n.taaNoHistory.load(),
+                                     (unsigned long long)n.taaMotion[0].load(), (unsigned long long)n.taaMotion[1].load(),
+                                     (unsigned long long)n.taaMotion[2].load(), (unsigned long long)n.taaDepthSaves.load());
+                    }
                     {
                         // issue 103 A2: pictures written back to VRAM in this window, by who asked (per second), and
                         // the totals since start

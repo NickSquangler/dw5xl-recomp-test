@@ -150,6 +150,11 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
+        // Issue 101 M3 step 2 (TAA): resolves (one per game frame in battle, before the HUD), those without a usable
+        // history (first frame, a new picture size, reprojected off the picture), the camera motion each used (0 the
+        // game's records (frame queue), 1 pieces of ground seen in both frames, 2 none: the history taken where it is),
+        // depth saved before the game's mid-frame Z reset, and the resolve's GPU time (ns; part of the effects share)
+        std::atomic<uint64_t> taaPasses{0}, taaNoHistory{0}, taaMotion[3] = {}, taaDepthSaves{0}, gpuTaaNs{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -241,6 +246,11 @@ namespace ps2x::native
         static bool popGameFrame(GameFrame &frame);
         static int textureFilter();
         static void setTextureFilter(int maxAnisotropy);
+        // Issue 101 M3: ANTI-ALIASING of the native renderer's pictures, over the 3D scene before the HUD (see
+        // NativeRenderer): 0 off (the picture as drawn), 1 SMAA, 2 TAA (temporal: jittered 3D draws blended with the
+        // earlier frames, gs_native_taa.h); default off
+        static int antiAliasing();
+        static void setAntiAliasing(int mode);
         // Issue 101 M1: RESOLUTION of the native renderer's pictures: 0 NATIVE (the window's picture area, in screen
         // pixels; the default), 1 1080p, 2 1440p, 3 4K (2160 lines), 4 PS2 (the game's own size)
         static int resolution();
