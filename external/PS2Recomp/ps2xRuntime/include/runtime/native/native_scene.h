@@ -123,6 +123,10 @@ namespace ps2x::native
         // times collecting stopped for lack of records, and the calls held
         std::atomic<uint64_t> framesCollected{0}, splitByRead{0}, splitByDisplay{0}, splitOther{0}, collectStops{0};
         std::atomic<uint64_t> collectedCalls{0};
+        // Issue 103 A1 (RT64-style queue): pictures shown while held calls wrote their pages (the window kept the
+        // last finished picture), pictures that waited for a handed-over frame's writes to the shown buffer, and
+        // records that waited for the render thread to finish the previous frame
+        std::atomic<uint64_t> picturesAhead{0}, pictureWaits{0}, recordWaits{0};
         // shadow maps made from the drawn frame's own casters (collected frames; the others use the last frame's,
         // moved by shadowMotion); collected frames whose record gave a rigid world-to-view with the batches'
         // projection, or not; and whether a piece of ground was drawn in world coordinates (diagnostic)

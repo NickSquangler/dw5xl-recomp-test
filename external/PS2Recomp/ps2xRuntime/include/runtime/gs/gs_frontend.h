@@ -331,6 +331,7 @@ private:
     // (a copy; issue 009 v4.2: flipped when the copy itself is placed half a line off, kept by a blended copy pass);
     // 0 = not known (never drawn, or written by a transfer).
     std::array<uint8_t, 512> m_pictureTarget{};
+    std::array<uint8_t, 512> m_pictureTargetAtRecord{};   // issue 103 A1: m_pictureTarget at the last frame record
     DisplayRegs m_lastFieldReadRegs{};
     bool m_hasLastFieldRead = false;
     // Output scale/AA change, reset or a loaded save state: the next field is read even without a GS write.
