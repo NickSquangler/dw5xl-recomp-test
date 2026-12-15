@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "runtime/native/native_scene.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -775,6 +776,16 @@ namespace ps2x_dev
                          static_cast<double>(tick - statsTick) / secs,
                          static_cast<double>(statsFlips) / secs);
             {
+                // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and
+                // since start; a long one is a hitch on the thread that drew (renderer/window), not on "other"
+                const ps2x::vkpipe::Report last = ps2x::vkpipe::window();
+                const ps2x::vkpipe::Counts lastAll = last.all();
+                if (lastAll.built || lastAll.notBuilt)
+                    std::fprintf(stderr, "[native:pipelines] tick=%llu last %.2fs: %s | since start: %s\n",
+                                 static_cast<unsigned long long>(tick), secs, ps2x::vkpipe::format(last).c_str(),
+                                 ps2x::vkpipe::format(ps2x::vkpipe::totals()).c_str());
+            }
+            {
                 // DW5XL-DEBUG issue 101: how far native drawing gets (totals since start)
                 auto &n = ps2x::native::counters();
                 if (ps2x::native::Scene::enabled())
@@ -784,6 +795,7 @@ namespace ps2x_dev
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
                                  "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu blobShadowsSkipped=%llu "
                                  "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
+                                 "picturesAhead=%llu pictureWaits=%llu recordWaits=%llu "
                                  "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
@@ -804,7 +816,9 @@ namespace ps2x_dev
                                  (unsigned long long)n.framesCollected.load(),
                                  (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
                                  (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
-                                 (unsigned long long)n.collectedCalls.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
+                                 (unsigned long long)n.collectedCalls.load(),
+                                 (unsigned long long)n.picturesAhead.load(), (unsigned long long)n.pictureWaits.load(),
+                                 (unsigned long long)n.recordWaits.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
                                  (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
 
@@ -826,6 +840,27 @@ namespace ps2x_dev
                                          total / 1e6 / double(perFrame), ns[3] / 1e6 / double(perFrame),
                                          frames ? "game-frame" : "field", static_cast<unsigned long long>(perFrame),
                                          static_cast<unsigned long long>(groups));
+                    }
+                    {
+                        // issue 103 A2: pictures written back to VRAM in this window, by who asked (per second), and
+                        // the totals since start
+                        static uint64_t s_wb[ps2x::native::Counters::WbCount] = {};
+                        std::string rates, totals;
+                        for (uint32_t r = 0; r < ps2x::native::Counters::WbCount; ++r)
+                        {
+                            const uint64_t k = n.writeBacks[r].load();
+                            if (!k) continue;
+                            char buf[96];
+                            std::snprintf(buf, sizeof(buf), "%s%s=%.1f", rates.empty() ? "" : ",",
+                                          ps2x::native::kWriteBackNames[r], double(k - s_wb[r]) / secs);
+                            rates += buf;
+                            totals += std::string(totals.empty() ? "" : ",") + ps2x::native::kWriteBackNames[r] + "=" +
+                                      std::to_string(k);
+                            s_wb[r] = k;
+                        }
+                        if (!totals.empty())
+                            std::fprintf(stderr, "[native:writeback] tick=%llu per-second={%s} total={%s}\n",
+                                         static_cast<unsigned long long>(tick), rates.c_str(), totals.c_str());
                     }
                     {
                         // issue 102 step 0: what still needs paraLLEl-GS (cumulative)
