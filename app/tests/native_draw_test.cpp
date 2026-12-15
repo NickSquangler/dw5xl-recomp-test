@@ -2675,6 +2675,12 @@ int main()
         bounceChecks();
         effectViewChecks();   // issue 105 (A1)
         effectsAfterSceneChecks();   // issue 105 (A2)
+        for (int aa : {1, 2})   // issue 101 M3: the same checks with SMAA and with TAA on (one HUD start for all of them)
+        {
+            ps2x::native::Scene::setAntiAliasing(aa);
+            effectsAfterSceneChecks();
+        }
+        ps2x::native::Scene::setAntiAliasing(0);
         lineChecks();
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
