@@ -613,7 +613,7 @@ void bounceChecks()
 // x 120..200, grey or red) drawn after it, then the HUD's first draw (a 2D sprite, FST, in a corner). The floor right
 // beside the character darkens (occlusion) or turns redder (bounce light from a red character); open floor stays.
 // Before the change the passes ran at the character's group start, before it was drawn: nothing beside it changed.
-// strength: the effect's strength (Scene::setEffectStrength), < 0: the default
+
 // red: a red character on a darker floor (the bounce light scene)
 std::vector<uint32_t> characterFrame(bool ao, bool gi, bool red, bool hud = true, float strength = -1.0f)
 {
@@ -741,6 +741,10 @@ void effectViewChecks()
             for (uint32_t x = x0; x <= x1; ++x) { ++all; good += pred(p[y * 256u + x]) ? 1u : 0u; }
         return std::pair<uint32_t, uint32_t>(good, all);
     };
+    // the views' expected values were set with strengths 0.6; the defaults are the owner's picks (1.2, 4), which saturate
+    // the gi view (x16) beside the red box, so this check names its strengths (criteria unchanged)
+    struct Restore { float a, g; ~Restore() { ps2x::native::Scene::setEffectStrength(a, g); } } restoreStrength{ps2x::native::Scene::aoStrength(), ps2x::native::Scene::giStrength()};
+    ps2x::native::Scene::setEffectStrength(0.6f, 0.6f);
     const std::vector<uint32_t> aoBefore = occlusionFrame(true), giBefore = occlusionFrame(true, true);
     if (aoBefore.empty() || giBefore.empty()) return;
     for (uint32_t zpsm : {1u, 2u})   // Z24 and the game's 16-bit Z (the same Z values fit both)

@@ -248,8 +248,8 @@ namespace ps2x::native
         static void setEffectView(EffectView view);
         static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal; anything else: Off
         static const char *effectViewName(EffectView view);
-        // Issue 105 (A3): the strengths of occlusion (how much darker an enclosed pixel gets, default 0.6) and bounce
-        // light (how much gathered light is added, default 0.6); PS2X_AO_STRENGTH / PS2X_GI_STRENGTH, dw5xl_gsrender
+        // Issue 105 (A3): the strengths of occlusion (how much darker an enclosed pixel gets, default 1.2) and bounce
+        // light (how much gathered light is added, default 4); PS2X_AO_STRENGTH / PS2X_GI_STRENGTH, dw5xl_gsrender
         // --ao-strength / --gi-strength (sample pictures for the owner's pick)
         static float aoStrength();
         static float giStrength();
