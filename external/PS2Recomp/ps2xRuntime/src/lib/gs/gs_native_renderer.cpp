@@ -622,6 +622,171 @@ void markPages(std::bitset<512> &pages, uint32_t base, uint32_t bw, uint32_t psm
 }
 } // namespace
 
+// DW5XL-DEBUG issue 103 step 4: the census of draws that read back what was drawn (see the header).
+namespace
+{
+int pictureReadTraceLevel()   // 1: draws that read back; 2: every draw too ([picread:draw])
+{
+    static const int level = [] { const char *v = std::getenv("PS2X_PICTURE_READ_TRACE"); return v && *v ? std::atoi(v) : 0; }();
+    return level;
+}
+bool pictureReadTrace() { return pictureReadTraceLevel() > 0; }
+const char *primName(GSPrimType t)
+{
+    switch (t)
+    {
+    case GS_PRIM_POINT: return "point";
+    case GS_PRIM_LINE: case GS_PRIM_LINESTRIP: return "line";
+    case GS_PRIM_TRIANGLE: return "tri";
+    case GS_PRIM_TRISTRIP: return "strip";
+    case GS_PRIM_TRIFAN: return "fan";
+    case GS_PRIM_SPRITE: return "sprite";
+    default: return "?";
+    }
+}
+} // namespace
+
+void NativeRenderer::traceDraw(const GSContext &c, const GSDrawState &s, const native::Batch *mesh,
+                               const GSPrimitiveBatch *prims, size_t count, const std::bitset<512> &texPages, bool readsPicture, const int32_t rect[4], bool writesColor,
+                               bool writesZ, uint32_t fpsm, uint32_t zpsm)
+{
+    if (!pictureReadTrace()) return;
+    const uint32_t index = ++m_traceDraws;
+    if (mesh)
+    {
+        m_traceLast3D = index;
+        if (mesh->kind == native::Kind::Character && !m_traceFirstCharacter) m_traceFirstCharacter = index;
+    }
+    // the texture coordinates the draw spans (texels) and its first vertex's Z and colour, for both lines
+    double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
+    if (s.prim.tme)
+        for (size_t i = 0; i < count; ++i)
+            for (uint32_t q = 0; q < prims[i].vertexCount; ++q)
+            {
+                const GSVertex &pv = prims[i].vertices[q];
+                const double u = s.prim.fst ? pv.u / 16.0 : pv.q > 0.0f ? double(pv.s) / pv.q * (1u << c.tex0.tw) : 0.0;
+                const double v = s.prim.fst ? pv.v / 16.0 : pv.q > 0.0f ? double(pv.t) / pv.q * (1u << c.tex0.th) : 0.0;
+                u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+            }
+    const GSVertex &first = prims[0].vertices[0];
+    if (pictureReadTraceLevel() >= 2)
+        std::fprintf(stderr, "[picread:draw] frame=%llu draw=%u kind=%d prim=%s n=%zu tme=%d tex=%u/%u/%02x fb=%u/%02x test=%llx z=%u "
+                     "abe=%d alpha=%llx rect=%d,%d-%d,%d\n",
+                     (unsigned long long)m_traceFrame, index, mesh ? int(mesh->kind) : -1, primName(s.prim.type), count,
+                     int(s.prim.tme), c.tex0.tbp0, c.tex0.tbw, unsigned(c.tex0.psm & 0x3Fu), c.frame.fbp * 32u, fpsm,
+                     (unsigned long long)c.test, writesZ ? c.zbuf.zbp * 32u : 0u, int(s.prim.abe),
+                     (unsigned long long)(c.alpha & 0xFFull) | ((unsigned long long)((c.alpha >> 32) & 0xFFu) << 8),
+                     rect[0], rect[1], rect[2], rect[3]);
+    if (s.prim.tme)
+    {
+        // which buffers drawn before does the texture lie on? (Z before colour: a Z read is the rarer, decisive case)
+        for (const TraceBuffer &b : m_traceBuffers)
+        {
+            if (!(b.pages & texPages).any()) continue;
+            const bool thisFrame = b.frame == m_traceFrame;
+            const uint32_t psm = c.tex0.psm & 0x3Fu, tw = 1u << c.tex0.tw, th = 1u << c.tex0.th;
+            const char *kind = b.z ? "z" : b.base == m_sceneFbp * 32u ? "scene" : "offscreen";
+            const bool full = rect[0] <= c.scissor.x0 && rect[1] <= c.scissor.y0 && rect[2] >= int32_t(c.scissor.x1) &&
+                              rect[3] >= int32_t(c.scissor.y1);
+            const char *where = !m_traceFirstCharacter ? "before-characters" : index > m_traceLast3D ? "after-3d" : "among-3d";
+            ++m_traceReads;
+            std::fprintf(stderr,
+                         "[picread] frame=%llu draw=%u buf=%s:%u/%u/%02x %s tex=%u/%u/%02x %ux%u exact=%d native=%d "
+                         "prim=%s n=%zu rect=%d,%d-%d,%d full=%d abe=%d alpha=%llx ate=%d/%u/%u fb=%u/%u/%02x z=%u writesScene=%d "
+                         "writesZ=%d where=%s mesh=%d test=%llx vz=%u rgba=%u,%u,%u,%u uv=%.1f,%.1f-%.1f,%.1f fbmsk=%x y=%.2f..%.2f ofy=%.2f\n",
+                         (unsigned long long)m_traceFrame, index, kind, b.base, b.fbw, b.psm, thisFrame ? "this-frame" : "earlier-frame",
+                         c.tex0.tbp0, c.tex0.tbw, psm, tw, th, int(c.tex0.tbp0 == b.base && c.tex0.tbw == b.fbw),
+                         int(readsPicture), primName(s.prim.type), count, rect[0], rect[1], rect[2], rect[3], int(full),
+                         int(s.prim.abe), (unsigned long long)(c.alpha & 0xFFull) | ((unsigned long long)((c.alpha >> 32) & 0xFFu) << 8),
+                         int(c.test & 1u), unsigned((c.test >> 1) & 7u), unsigned((c.test >> 4) & 0xFFu),
+                         c.frame.fbp * 32u, c.frame.fbw, fpsm, unsigned(writesZ ? c.zbuf.zbp : 0u),
+                         int(writesColor && c.frame.fbp == m_sceneFbp), int(writesZ), where, int(mesh != nullptr),
+                         (unsigned long long)c.test, unsigned(first.z), unsigned(first.r), unsigned(first.g), unsigned(first.b),
+                         unsigned(first.a), u0, v0, u1, v1, unsigned(c.frame.fbmsk), first.y,
+                         prims[0].vertexCount > 1 ? prims[0].vertices[prims[0].vertexCount - 1].y : first.y, c.xyoffset.ofy / 16.0);
+            break;   // one line per draw: the first buffer found
+        }
+    }
+    // this draw's own outputs become buffers that later draws may read
+    if (writesColor) traceNote(c.frame.fbp * 32u, c.frame.fbw, fpsm, false, rect, index);
+    if (writesZ) traceNote(c.zbuf.zbp * 32u, c.frame.fbw, zpsm, true, rect, index);
+}
+
+void NativeRenderer::traceNote(uint32_t base, uint32_t fbw, uint32_t psm, bool z, const int32_t rect[4], uint32_t index)
+{
+    TraceBuffer *found = nullptr;
+    for (TraceBuffer &b : m_traceBuffers)
+        if (b.base == base && b.fbw == fbw && b.psm == psm && b.z == z) found = &b;
+    if (!found)
+    {
+        m_traceBuffers.push_back({});
+        found = &m_traceBuffers.back();
+        found->base = base; found->fbw = fbw; found->psm = psm; found->z = z;
+    }
+    if (found->frame != m_traceFrame) { std::memcpy(found->rect, rect, sizeof(found->rect)); found->frame = m_traceFrame; }
+    else
+    {
+        found->rect[0] = std::min(found->rect[0], rect[0]); found->rect[1] = std::min(found->rect[1], rect[1]);
+        found->rect[2] = std::max(found->rect[2], rect[2]); found->rect[3] = std::max(found->rect[3], rect[3]);
+    }
+    found->lastDraw = index;
+    const uint32_t rw = uint32_t(rect[2] - rect[0] + 1), rh = uint32_t(rect[3] - rect[1] + 1);
+    markPages(found->pages, base, fbw, psm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+}
+
+void NativeRenderer::traceTransfer(const GSTransferCommand &command)
+{
+    if (!pictureReadTrace()) return;
+    if (command.direction == 2)
+    {
+        std::bitset<512> src;
+        markPages(src, command.bitbltbuf.sbp, command.bitbltbuf.sbw, command.bitbltbuf.spsm, command.trxpos.ssax,
+                  command.trxpos.ssay, command.trxreg.rrw, command.trxreg.rrh);
+        for (const TraceBuffer &b : m_traceBuffers)
+            if ((b.pages & src).any())
+            {
+                ++m_traceReads;
+                std::fprintf(stderr, "[picread:copy] frame=%llu after-draw=%u buf=%s:%u/%u/%02x %s src=%u/%u/%02x %u,%u dst=%u/%u/%02x %u,%u %ux%u\n",
+                             (unsigned long long)m_traceFrame, m_traceDraws, b.z ? "z" : b.base == m_sceneFbp * 32u ? "scene" : "offscreen",
+                             b.base, b.fbw, b.psm, b.frame == m_traceFrame ? "this-frame" : "earlier-frame",
+                             command.bitbltbuf.sbp, command.bitbltbuf.sbw, command.bitbltbuf.spsm, command.trxpos.ssax,
+                             command.trxpos.ssay, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm,
+                             command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+                break;
+            }
+    }
+    // the destination is no longer something drawn: drop those pages (a copy's destination is noted as drawn)
+    std::bitset<512> dst;
+    markPages(dst, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
+              command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+    for (TraceBuffer &b : m_traceBuffers) b.pages &= ~dst;
+    if (command.direction == 2)
+    {
+        const int32_t rect[4] = {int32_t(command.trxpos.dsax), int32_t(command.trxpos.dsay),
+                                 int32_t(command.trxpos.dsax + command.trxreg.rrw) - 1, int32_t(command.trxpos.dsay + command.trxreg.rrh) - 1};
+        if (command.trxreg.rrw && command.trxreg.rrh)
+            traceNote(command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, false, rect, m_traceDraws);
+    }
+}
+
+void NativeRenderer::traceFrameEnd()
+{
+    if (!pictureReadTrace()) return;
+    if (m_traceDraws)
+    {
+        std::fprintf(stderr, "[picread:frame] frame=%llu draws=%u firstCharacter=%u last3d=%u reads=%u scene=%u gameFrame=%llu\n",
+                     (unsigned long long)m_traceFrame, m_traceDraws, m_traceFirstCharacter, m_traceLast3D, m_traceReads,
+                     m_sceneFbp == ~0u ? 0u : m_sceneFbp * 32u, (unsigned long long)m_gameFrame.id);
+        for (const TraceBuffer &b : m_traceBuffers)
+            if (b.frame == m_traceFrame)
+                std::fprintf(stderr, "[picread:buffer] frame=%llu %s=%u/%u/%02x rect=%d,%d-%d,%d lastDraw=%u\n",
+                             (unsigned long long)m_traceFrame, b.z ? "z" : "color", b.base, b.fbw, b.psm, b.rect[0], b.rect[1],
+                             b.rect[2], b.rect[3], b.lastDraw);
+    }
+    ++m_traceFrame;
+    m_traceDraws = m_traceFirstCharacter = m_traceLast3D = m_traceReads = 0;
+}
+
 NativeRenderer::Add NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
 {
     if (!draw.mesh || draw.triangles.empty() || draw.meshIndex.size() != draw.triangles.size())
@@ -746,6 +911,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         (m_recordsThisFrame == 0 ? n.framesWithoutRecord : m_recordsThisFrame == 1 ? n.framesWithOneRecord
                                                                                    : n.framesWithMoreRecords)++;
         m_recordsThisFrame = 0;
+        traceFrameEnd();   // DW5XL-DEBUG issue 103 step 4
         m_frameField = m_field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
@@ -1157,6 +1323,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (character)
             for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
+    traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
     m_texPages |= texPages;
     if (readsOwnPicture) m_copyTarget = true;
     if (readsPicture) ++native::counters().pictureTextures;
@@ -1579,8 +1746,16 @@ void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
 
 void NativeRenderer::drawnElsewhere(const GSPrimitiveBatch &batch)
 {
-    if (m_impl->surfaces.empty()) return;
     const GSContext &c = batch.state.context;
+    if (pictureReadTrace())   // DW5XL-DEBUG issue 103 step 4: a draw paraLLEl-GS made counts as drawn too
+    {
+        const int32_t rect[4] = {int32_t(c.scissor.x0), int32_t(c.scissor.y0), int32_t(c.scissor.x1), int32_t(c.scissor.y1)};
+        if (!c.frame.fbmsk || c.frame.fbmsk != 0xFFFFFFFFu) traceNote(c.frame.fbp * 32u, c.frame.fbw, c.frame.psm, false, rect, m_traceDraws);
+        std::fprintf(stderr, "[picread:fallback] frame=%llu after-draw=%u fb=%u/%u/%02x tme=%d tex=%u/%u/%02x\n",
+                     (unsigned long long)m_traceFrame, m_traceDraws, c.frame.fbp * 32u, c.frame.fbw, unsigned(c.frame.psm),
+                     int(batch.state.prim.tme), c.tex0.tbp0, c.tex0.tbw, unsigned(c.tex0.psm));
+    }
+    if (m_impl->surfaces.empty()) return;
     const uint32_t w = uint32_t(std::max(0, int32_t(c.scissor.x1) - int32_t(c.scissor.x0) + 1));
     const uint32_t h = uint32_t(std::max(0, int32_t(c.scissor.y1) - int32_t(c.scissor.y0) + 1));
     std::bitset<512> pages;
@@ -1591,6 +1766,7 @@ void NativeRenderer::drawnElsewhere(const GSPrimitiveBatch &batch)
 
 void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command)
 {
+    traceTransfer(command);   // DW5XL-DEBUG issue 103 step 4
     std::bitset<512> pages;
     markPages(pages, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
               command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
