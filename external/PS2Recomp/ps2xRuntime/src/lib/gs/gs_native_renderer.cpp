@@ -757,7 +757,6 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
         ++native::counters().shadowMotion[size_t(found)];
         if (found == native::MotionResult::Found)
         {
-            float far = 0.0f;
             for (size_t i = 0; i + 4 <= m_shadowCasters.size(); i += 4)
             {
                 float *p = &m_shadowCasters[i];
@@ -766,8 +765,8 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
             }
             // the reach follows: the farthest character moved with the camera too (its depth changes by the
             // camera's move along the view direction at most)
-            far = m_shadowCharactersFar + std::fabs(motion[2][3]);
-            m_shadowCharactersFar = far;
+            // (no local named "far": windows.h defines far and near as macros)
+            m_shadowCharactersFar += std::fabs(motion[2][3]);
         }
     }
     // Phase 3: the casters near the characters (up to half as far again as the farthest of them) make the map, so

@@ -469,13 +469,13 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
                 oldSubmit(b, p);
             }
         }
-        const std::vector<StripVertex> small = {{240.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
+        const std::vector<StripVertex> smallQuad = {{240.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
                                                 {240.f, 12.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
                                                 {247.f, 5.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false},
                                                 {247.f, 12.f, 900000u, 60, 200, 60, 128, 0, 0, 1, 255, false}};
         for (int part = 0; part < (building ? 2 : 1); ++part)
         {
-            const std::vector<StripVertex> &shape = part == 0 ? quad : small;
+            const std::vector<StripVertex> &shape = part == 0 ? quad : smallQuad;
             auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(shape));
             mesh->field = field;
             if (building && part == 0) mesh->kind = ps2x::native::Kind::Building;
