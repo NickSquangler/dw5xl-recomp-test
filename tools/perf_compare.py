@@ -13,7 +13,8 @@ Made for logs of perf-trace.cmd (PS2X_STATS, PS2X_PRESENT_STATS, PS2X_HUD_LOG, P
     [vu1-async:worker] windowMs=<ms> busyNs=<ns> ...            (belongs to the tick of the last line with a tick)
     [native:gpu] tick=<n> ms/s total=<x> ... ms/frame total=<x> draws=<x> ...
     [native:path] ... groups=<n> drawCalls=<n> pictureLoads=<n> pictureStores=<n> gameFrames=<n> ...   (totals)
---battle keeps the windows in which the game's battle frame records (gameFrames) went up. Values are the mean over
+--battle keeps the windows in which the game's battle frame records (gameFrames) went up. [hud] samples taken while
+the game was paused (vsync=0: PC SETTINGS, the states menu) are left out. Values are the mean over
 the selected samples unless named otherwise (p95: 95th percentile; worst: the largest). Timings measure the machine
 the run was on: compare runs from the same PC, settings and scene only.
 """
@@ -122,7 +123,8 @@ def rate(path_lines, stats_lines, key):
 
 def summary(run, lo, hi, battle):
     ranges = battle_ranges(run) if battle else None
-    hud = select(run["hud"], lo, hi, ranges)
+    # paused (PC SETTINGS, the states menu: no field passes, vsync=0) is not play: left out
+    hud = [h for h in select(run["hud"], lo, hi, ranges) if h.get("vsync", 1.0) > 0.0]
     pres = select(run["present"], lo, hi, ranges)
     vu1 = select(run["vu1"], lo, hi, ranges)
     gpu = select(run["gpu"], lo, hi, ranges)
