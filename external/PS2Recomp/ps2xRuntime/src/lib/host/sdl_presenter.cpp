@@ -3,6 +3,7 @@
 #include "wsi.hpp"
 #include "device.hpp"
 #include "../gs/gs_gpu_picture.h"
+#include "../gs/gs_vulkan_share.h"
 #include "../gs/vulkan_pipeline_cache.h"
 #include <map>
 #include <unordered_map>
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ps2x::host
@@ -86,7 +88,10 @@ struct SdlPresenter::Impl
     int presentMode = 0;   // host::PresentMode
     bool pipelineCache = false;
     ps2x::vulkan_cache::PeriodicSave cacheSave;
-    std::map<uint64_t, Vulkan::ImageHandle> imported;   // A3.3: the renderer's shared pictures, by id
+    // Issue 103 step 2: the window presents on the renderer's VkDevice (its own Granite device on the renderer's
+    // context); every queue call of both goes through queueLock
+    bool sharedDevice = false;
+    std::shared_ptr<std::mutex> queueLock;
     // A3.4: ImGui (overlays, PC SETTINGS, the F1 panel) drawn over the picture
     SDL_Window *window = nullptr;
     bool imguiReady = false, imguiFrame = false;
@@ -113,9 +118,48 @@ bool imguiEvent(const void *event)
     return ImGui::GetCurrentContext() && ImGui_ImplSDL3_ProcessEvent(static_cast<const SDL_Event *>(event));
 }
 
+// Issue 103 step 2: ImGui's Vulkan backend submits texture uploads and waits on the queue itself; on the renderer's
+// shared queue those calls take the same lock as Granite's submissions (Vulkan: queue access is externally synchronised)
+std::mutex *g_imguiQueueLock = nullptr;
+PFN_vkQueueSubmit g_queueSubmit = nullptr;
+PFN_vkQueueWaitIdle g_queueWaitIdle = nullptr;
+PFN_vkDeviceWaitIdle g_deviceWaitIdle = nullptr;
+VKAPI_ATTR VkResult VKAPI_CALL lockedQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence)
+{
+    std::lock_guard<std::mutex> lock(*g_imguiQueueLock);
+    return g_queueSubmit(queue, count, submits, fence);
+}
+VKAPI_ATTR VkResult VKAPI_CALL lockedQueueWaitIdle(VkQueue queue)
+{
+    std::lock_guard<std::mutex> lock(*g_imguiQueueLock);
+    return g_queueWaitIdle(queue);
+}
+VKAPI_ATTR VkResult VKAPI_CALL lockedDeviceWaitIdle(VkDevice device)
+{
+    std::lock_guard<std::mutex> lock(*g_imguiQueueLock);
+    return g_deviceWaitIdle(device);
+}
+
 PFN_vkVoidFunction imguiLoad(const char *name, void *instance)
 {
-    return vkGetInstanceProcAddr(static_cast<VkInstance>(instance), name);
+    const PFN_vkVoidFunction f = vkGetInstanceProcAddr(static_cast<VkInstance>(instance), name);
+    if (!g_imguiQueueLock || !f) return f;
+    if (std::strcmp(name, "vkQueueSubmit") == 0)
+    {
+        g_queueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(f);
+        return reinterpret_cast<PFN_vkVoidFunction>(&lockedQueueSubmit);
+    }
+    if (std::strcmp(name, "vkQueueWaitIdle") == 0)
+    {
+        g_queueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(f);
+        return reinterpret_cast<PFN_vkVoidFunction>(&lockedQueueWaitIdle);
+    }
+    if (std::strcmp(name, "vkDeviceWaitIdle") == 0)
+    {
+        g_deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(f);
+        return reinterpret_cast<PFN_vkVoidFunction>(&lockedDeviceWaitIdle);
+    }
+    return f;
 }
 
 void overlay_imguiSetup()
@@ -129,6 +173,7 @@ void overlay_imguiSetup()
     if (!ImGui::GetCurrentContext()) ImGui::CreateContext();
     ImGui::StyleColorsDark();
     ImGui_ImplSDL3_InitForVulkan(impl->window);
+    g_imguiQueueLock = impl->sharedDevice ? impl->queueLock.get() : nullptr;
     ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_1, imguiLoad, context.get_instance());
     ImGui_ImplVulkan_InitInfo init{};
     init.ApiVersion = VK_API_VERSION_1_1;
@@ -305,7 +350,24 @@ void applyPresentMode(Vulkan::WSI &wsi, int mode)
 const char *presentModeName(int mode) { return mode == 1 ? "off" : mode == 2 ? "fast" : "on"; }
 } // namespace
 
-bool SdlPresenter::init(SDL_Window *window, bool vsync)
+namespace
+{
+// Issue 103 step 2: can the renderer's device present to this window (its graphics queue, this surface)?
+bool canPresentOn(const GSVulkanShare &share, SDL_Window *window)
+{
+    const Vulkan::Context &context = *share.context;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (!SDL_Vulkan_CreateSurface(window, context.get_instance(), nullptr, &surface))
+        return false;
+    VkBool32 supported = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(context.get_gpu(), context.get_queue_info().family_indices[Vulkan::QUEUE_INDEX_GRAPHICS],
+                                         surface, &supported);
+    SDL_Vulkan_DestroySurface(context.get_instance(), surface, nullptr);
+    return supported == VK_TRUE;
+}
+} // namespace
+
+bool SdlPresenter::init(SDL_Window *window, bool vsync, std::shared_ptr<GSVulkanShare> share)
 {
     if (!Vulkan::Context::init_loader(nullptr)) return false;
     impl->platform.window = window;
@@ -314,12 +376,36 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
     impl->wsi.set_platform(&impl->platform);
     applyPresentMode(impl->wsi, impl->presentMode);
     impl->wsi.set_backbuffer_format(Vulkan::BackbufferFormat::UNORM);   // the picture is already in display colours
+    // Issue 103 step 2: on the renderer's device when it can present here (one VkDevice), else a device of its own
+    const char *why = "the renderer has no Vulkan device to share";
+    if (share && share->context && share->surfaces)
+    {
+        if (!canPresentOn(*share, window))
+            why = "the renderer's GPU cannot present to this window";
+        else if (!impl->wsi.init_from_existing_context(share->context) || !impl->wsi.init_device())
+            why = "the window's device on the renderer's context failed";
+        else
+        {
+            impl->sharedDevice = true;
+            impl->queueLock = share->queueLock;
+            auto lockRef = share->queueLock;
+            impl->wsi.get_device().set_queue_lock([lockRef] { lockRef->lock(); }, [lockRef] { lockRef->unlock(); });
+        }
+    }
     Vulkan::Context::SystemHandles handles{};
-    if (!impl->wsi.init_context_from_platform(1, handles) || !impl->wsi.init_device() || !impl->wsi.init_surface_swapchain())
+    if (!impl->sharedDevice && (!impl->wsi.init_context_from_platform(1, handles) || !impl->wsi.init_device()))
+    {
+        std::fprintf(stderr, "[window:sdl] Vulkan device could not be created\n");
+        return false;
+    }
+    impl->platform.vulkanSurface = false;   // the context's probe surface does not count: which swapchain is used
+    if (!impl->wsi.init_surface_swapchain())
     {
         std::fprintf(stderr, "[window:sdl] Vulkan swapchain could not be created\n");
         return false;
     }
+    std::fprintf(stderr, "[window:sdl] %s\n", impl->sharedDevice ? "one Vulkan device: the window presents on the renderer's device"
+                                                                 : (std::string("a Vulkan device of its own (") + why + ")").c_str());
     auto &device = impl->wsi.get_device();
     const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
     impl->pipelineCache = !(software && software[0] == '1');   // not for tests and tools on CPU drivers
@@ -343,44 +429,18 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
     return impl->program != nullptr;
 }
 
-void SdlPresenter::deviceIds(uint8_t deviceUuid[16], uint8_t driverUuid[16]) const
+uint64_t SdlPresenter::vulkanDevice() const
 {
-    const auto &features = impl->wsi.get_device().get_device_features();
-    std::memcpy(deviceUuid, features.vk11_props.deviceUUID, 16);
-    std::memcpy(driverUuid, features.vk11_props.driverUUID, 16);
-}
-
-bool SdlPresenter::canImport() const
-{
-    return impl->program && impl->wsi.get_device().get_device_features().supports_external;
+    return impl->sharedDevice ? reinterpret_cast<uint64_t>(impl->wsi.get_device().get_device()) : 0u;
 }
 
 bool SdlPresenter::receive(GpuSharedPicture &shared)
 {
+    // Issue 103 step 2: the picture is an image of the same VkDevice, written by the renderer's copy, which has
+    // finished (the caller saw its fence) and left it in TRANSFER_SRC_OPTIMAL; copied into the window's own image.
+    if (!impl->sharedDevice || !shared.image)
+        return false;
     auto &device = impl->wsi.get_device();
-    auto found = impl->imported.find(shared.id);
-    if (found == impl->imported.end())
-    {
-        Vulkan::ImageHandle image;
-        {
-            std::lock_guard<std::mutex> lock(shared.lock);
-            if (!shared.exported)
-                return false;   // imported before and dropped from the cache: no handle left
-            auto info = GpuSharedPicture::info(shared.width, shared.height);
-            info.external = shared.exported;
-            shared.exported = {};   // the import owns the handle now (Granite closes a by-reference handle)
-            image = device.create_image(info);
-        }
-        if (!image)
-        {
-            std::fprintf(stderr, "[window:sdl] could not import a picture (%ux%u)\n", shared.width, shared.height);
-            return false;
-        }
-        if (impl->imported.size() >= 8u)   // the renderer keeps at most a few: drop the oldest
-            impl->imported.erase(impl->imported.begin());
-        found = impl->imported.emplace(shared.id, std::move(image)).first;
-    }
-    const Vulkan::Image &source = *found->second;
     if (!impl->picture || impl->picture->get_width() != shared.width || impl->picture->get_height() != shared.height)
     {
         auto info = Vulkan::ImageCreateInfo::immutable_2d_image(shared.width, shared.height, VK_FORMAT_R8G8B8A8_UNORM);
@@ -389,19 +449,21 @@ bool SdlPresenter::receive(GpuSharedPicture &shared)
         impl->picture = device.create_image(info);
     }
     auto cmd = device.request_command_buffer();
-    // the renderer released it from its queue after its copy (finished: the caller saw its fence)
-    cmd->acquire_image_barrier(source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     cmd->image_barrier(*impl->picture, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    cmd->copy_image(*impl->picture, source, {0, 0, 0}, {0, 0, 0}, {shared.width, shared.height, 1},
-                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {shared.width, shared.height, 1};
+    device.get_device_table().vkCmdCopyImage(cmd->get_command_buffer(), shared.image->get_image(),
+                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, impl->picture->get_image(),
+                                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     cmd->image_barrier(*impl->picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     Vulkan::Fence fence;
     device.submit(cmd, &fence);
-    // The renderer may write this shared picture again once the window has its copy.
+    // The renderer may write this picture again once the window has its copy.
     fence->wait();
     return true;
 }

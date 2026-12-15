@@ -152,9 +152,10 @@ public:
     // maxField (issue 023 fix 2): reads of later fields stay for their own frame (UINT64_MAX = no limit).
     void latchHostPresentationFrame(uint64_t waitForField = UINT64_MAX, uint64_t maxField = UINT64_MAX);
     uint64_t hostPresentationGeneration() const;
-    // Issue 101 A3.3: see GSRasterBackend::SetGpuPictureReceiver; kept for a backend set later.
-    bool setGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, const uint8_t deviceUuid[16],
-                               const uint8_t driverUuid[16]);
+    // Issue 101 A3.3 / 103 step 2: see GSRasterBackend::SetGpuPictureReceiver; kept for a backend set later.
+    bool setGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, uint64_t windowDevice);
+    // Issue 103 step 2: the renderer's Vulkan context for the window (null: none to share)
+    std::shared_ptr<struct GSVulkanShare> vulkanShare();
     // outOnGpu (A3.3): the latched picture is on the GPU (outPixels stays empty)
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
@@ -290,7 +291,7 @@ private:
     bool m_hostPresentationOnGpu = false;
     uint64_t m_hostPresentationGeneration = 0;
     std::function<bool(struct GpuSharedPicture &)> m_gpuPictureReceiver;
-    uint8_t m_gpuPictureDevice[32] = {};
+    uint64_t m_gpuPictureDevice = 0;
     // Issue 023: field scanouts run on the GS side (false: the window reads at host time, e.g. the CPU renderer).
     std::atomic<bool> m_fieldScanouts{false};
     std::mutex m_fieldScanoutMutex;

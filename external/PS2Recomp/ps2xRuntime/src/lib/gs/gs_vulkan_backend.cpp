@@ -7,6 +7,7 @@
 #include "gs_texture_replace.h"
 #include "gs_native_renderer.h"
 #include "vulkan_pipeline_cache.h"
+#include "gs_vulkan_share.h"
 #include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -50,8 +51,66 @@ uint32_t transferBits(uint8_t psm)
 struct GSVulkanBackend::Impl
 {
     // Declaration order ensures interface dies before device before context.
-    Vulkan::Context context;
+    // Issue 103 step 2: the context is shared with the SDL window (gs_vulkan_share.h), so it is a handle: it lives as
+    // long as the renderer or the window still uses it.
+    bool surfaces = false;   // set by makeContext: the window can present on this device
+    Vulkan::ContextHandle contextHandle = makeContext(surfaces);
+    Vulkan::Context &context = *contextHandle;
+    std::shared_ptr<std::mutex> queueLock = std::make_shared<std::mutex>();
     Vulkan::Device device;
+
+    // Issue 103 step 2: the instance gets every surface extension the loader has and the device the swapchain, so
+    // the SDL window can present on this device (one VkDevice); without them (or PS2X_SHARED_DEVICE=0) as before.
+    // DW5XL-DEBUG: on a CPU Vulkan driver (tools and tests, PS2X_ALLOW_SOFTWARE_VULKAN=1) descriptor buffers and
+    // heaps stay off: Mesa's lavapipe 25.2 crashes graphics pipelines that use them (issue 101 work log).
+    static Vulkan::ContextHandle makeContext(bool &surfaces)
+    {
+        if (!Vulkan::Context::init_loader(nullptr))
+            throw std::runtime_error("Vulkan loader is unavailable");
+        const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
+        const bool plainDescriptors = software && software[0] == '1';
+        const Vulkan::ContextCreationFlags flags =
+            Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
+            (plainDescriptors ? 0 : Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
+                                    Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT);
+        std::vector<const char *> instanceExt;
+        const char *sharedEnv = std::getenv("PS2X_SHARED_DEVICE");
+        if (!(sharedEnv && sharedEnv[0] == '0'))
+        {
+            uint32_t count = 0;
+            vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+            std::vector<VkExtensionProperties> props(count);
+            vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
+            static const char *const kSurface[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface", "VK_KHR_xlib_surface",
+                                                   "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", "VK_EXT_headless_surface",
+                                                   "VK_EXT_metal_surface"};
+            bool hasSurface = false;
+            for (const char *name : kSurface)
+                for (const auto &p : props)
+                    if (std::strcmp(p.extensionName, name) == 0)
+                    {
+                        instanceExt.push_back(name);
+                        hasSurface = hasSurface || std::strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME) == 0;
+                    }
+            if (!hasSurface) instanceExt.clear();
+        }
+        static const char *const kSwapchain[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        auto handle = Util::make_handle<Vulkan::Context>();
+        handle->set_num_thread_indices(1);
+        surfaces = !instanceExt.empty() &&
+                   handle->init_instance_and_device(instanceExt.data(), uint32_t(instanceExt.size()), kSwapchain, 1,
+                                                    flags | Vulkan::CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT);
+        if (!surfaces)
+        {
+            if (!instanceExt.empty())
+                std::fprintf(stderr, "[gs:vulkan] no device with a swapchain: the window gets its own Vulkan device\n");
+            handle = Util::make_handle<Vulkan::Context>();
+            handle->set_num_thread_indices(1);
+            if (!handle->init_instance_and_device(nullptr, 0, nullptr, 0, flags))
+                throw std::runtime_error("Vulkan device creation failed");
+        }
+        return handle;
+    }
     ParallelGS::GSInterface gs;
     mutable std::mutex mutex;
     std::vector<uint8_t> snapshot = std::vector<uint8_t>(vramBytes);
@@ -162,19 +221,14 @@ struct GSVulkanBackend::Impl
 
     Impl()
     {
-        if (!Vulkan::Context::init_loader(nullptr))
-            throw std::runtime_error("Vulkan loader is unavailable");
-        context.set_num_thread_indices(1);
-        // DW5XL-DEBUG: on a CPU Vulkan driver (tools and tests, PS2X_ALLOW_SOFTWARE_VULKAN=1) descriptor buffers and
-        // heaps stay off: Mesa's lavapipe 25.2 crashes graphics pipelines that use them (issue 101 work log).
         const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
         const bool plainDescriptors = software && software[0] == '1';
-        if (!context.init_instance_and_device(nullptr, 0, nullptr, 0,
-            Vulkan::CONTEXT_CREATION_ENABLE_PUSH_DESCRIPTOR_BIT |
-            (plainDescriptors ? 0 : Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_HEAP_BIT |
-                                    Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT)))
-            throw std::runtime_error("Vulkan device creation failed");
         device.set_context(context);
+        // Issue 103 step 2: the window's device submits to the same queue: both go through this lock
+        {
+            auto lockRef = queueLock;
+            device.set_queue_lock([lockRef] { lockRef->lock(); }, [lockRef] { lockRef->unlock(); });
+        }
         if (!plainDescriptors)   // issue 101 (perf); not on CPU drivers (tests, tools)
         {
             ps2x::vulkan_cache::load(device, "vulkan-pipelines-renderer.bin");
@@ -649,21 +703,28 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     p.scanoutState.retired = std::move(reads);
     return updated;
 }
-bool GSVulkanBackend::SetGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver,
-                                            const uint8_t deviceUuid[16], const uint8_t driverUuid[16])
+bool GSVulkanBackend::SetGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver, uint64_t windowDevice)
 {
-    // Issue 101 A3.3: only between devices of the same GPU and driver, with exportable memory
+    // Issue 103 step 2: only when the window presents on this renderer's VkDevice (one device, VulkanShare)
     auto lock = m_impl->access(true, true); auto &p = *m_impl;
-    const auto &features = p.device.get_device_features();
-    const bool same = std::memcmp(features.vk11_props.deviceUUID, deviceUuid, 16) == 0 &&
-                      std::memcmp(features.vk11_props.driverUUID, driverUuid, 16) == 0;
-    const bool usable = receiver && same && features.supports_external;
+    const bool same = windowDevice != 0 && windowDevice == reinterpret_cast<uint64_t>(p.device.get_device());
+    const bool usable = receiver && same;
     p.scanoutState.gpuReceiver = usable ? std::move(receiver) : std::function<bool(GpuSharedPicture &)>{};
     p.scanoutState.gpuHandoff = usable;
-    std::fprintf(stderr, "[gs:vulkan] pictures to the window: %s\n",
-                 usable ? "on the GPU" : !same ? "from memory (the window's Vulkan device is another GPU or driver)"
-                                       : "from memory (no exportable memory)");
+    if (receiver || windowDevice)
+        std::fprintf(stderr, "[gs:vulkan] pictures to the window: %s\n",
+                     usable ? "on the GPU (one Vulkan device)" : "from memory (the window has its own Vulkan device)");
     return usable;
+}
+std::shared_ptr<GSVulkanShare> GSVulkanBackend::VulkanShare()
+{
+    auto &p = *m_impl;
+    if (!p.surfaces) return {};
+    auto share = std::make_shared<GSVulkanShare>();
+    share->context = p.contextHandle;
+    share->queueLock = p.queueLock;
+    share->surfaces = true;
+    return share;
 }
 bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {

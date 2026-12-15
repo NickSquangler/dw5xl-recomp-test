@@ -1691,8 +1691,7 @@ PS2Runtime::~PS2Runtime()
         if (ps2x::host::backend() == ps2x::host::Backend::Sdl)
         {
 #ifdef PS2X_HAS_SDL_WINDOW
-            static const uint8_t kNone[16] = {};
-            m_gs.setGpuPictureReceiver({}, kNone, kNone);   // A3.3: the window stops taking pictures first
+            m_gs.setGpuPictureReceiver({}, 0);   // A3.3: the window stops taking pictures first
             g_sdlPresenter.reset();
 #endif
             ps2x::host::closeSdlWindow();
@@ -2136,7 +2135,9 @@ bool PS2Runtime::initialize(const char *title)
                 {
                     ps2x::host::sdl::setPresentMode(vsyncMode);
                     g_sdlPresenter = std::make_unique<ps2x::host::SdlPresenter>();
-                    if (g_sdlPresenter->init(ps2x::host::sdl::window(), vsyncOn))
+                    // Issue 103 step 2: the window presents on the renderer's Vulkan device when it can (PS2X_SHARED_DEVICE=0:
+                    // a device of its own, pictures from memory)
+                    if (g_sdlPresenter->init(ps2x::host::sdl::window(), vsyncOn, m_gs.vulkanShare()))
                         g_sdlPresenter->setPresentMode(vsyncMode);
                     else
                     {
@@ -2149,17 +2150,15 @@ bool PS2Runtime::initialize(const char *title)
                     const char *gpuPresent = std::getenv("PS2X_GPU_PRESENT");
                     const char *weaveTrace = std::getenv("PS2X_WEAVE_TRACE");
                     const bool pixelsWanted = (gpuPresent && *gpuPresent == '0') || (weaveTrace && *weaveTrace && *weaveTrace != '0');
-                    if (g_sdlPresenter && !pixelsWanted && g_sdlPresenter->canImport())
+                    if (g_sdlPresenter && !pixelsWanted && g_sdlPresenter->vulkanDevice() != 0)
                     {
-                        uint8_t deviceUuid[16], driverUuid[16];
-                        g_sdlPresenter->deviceIds(deviceUuid, driverUuid);
                         ps2x::host::SdlPresenter *presenter = g_sdlPresenter.get();
                         m_gs.setGpuPictureReceiver([presenter](GpuSharedPicture &picture) { return presenter->receive(picture); },
-                                                   deviceUuid, driverUuid);
+                                                   g_sdlPresenter->vulkanDevice());
                     }
                     else if (g_sdlPresenter)
                         std::fprintf(stderr, "[window:sdl] pictures from memory (%s)\n",
-                                     pixelsWanted ? "PS2X_GPU_PRESENT=0 or PS2X_WEAVE_TRACE" : "the window's device cannot import memory");
+                                     pixelsWanted ? "PS2X_GPU_PRESENT=0 or PS2X_WEAVE_TRACE" : "the window has its own Vulkan device");
                 }
                 if (!sdlOpen)
                 {
@@ -4548,8 +4547,7 @@ void PS2Runtime::run()
     if (sdlWindow)
     {
 #ifdef PS2X_HAS_SDL_WINDOW
-        static const uint8_t kNone[16] = {};
-        m_gs.setGpuPictureReceiver({}, kNone, kNone);   // A3.3: the window stops taking pictures first
+        m_gs.setGpuPictureReceiver({}, 0);   // A3.3: the window stops taking pictures first
         g_sdlPresenter.reset();
 #endif
         ps2x::host::closeSdlWindow();

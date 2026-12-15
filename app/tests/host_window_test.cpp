@@ -6,6 +6,9 @@
 #include "sdl_presenter.h"
 #include "runtime/host_window.h"
 #include "gs_gpu_picture.h"
+#include "gs_vulkan_share.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "thread_id.hpp"
 #include "context.hpp"
 #include "device.hpp"
 #include "imgui.h"
@@ -14,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <map>
 #include <memory>
 #include <vector>
@@ -223,11 +228,26 @@ int present()
     std::printf("PASS present: 6 frames to a %dx%d swapchain (vsync on, off, fast)\n", w, h);
     return 0;
 }
-// The renderer's side on a device of its own: a shared picture filled with a pattern, released to the window, which
-// imports it, copies it and must read back the same pixels (twice: the second time the import is reused).
+// Issue 103 step 2: one Vulkan device. The renderer (GSVulkanBackend) makes the context; the window presents on it; a
+// second Granite device on the same context stands in for the renderer's writes: a picture filled with a pattern is
+// copied into the window's image and must read back the same, twice, while another thread keeps submitting to the
+// shared queue (the queue lock).
 int gpu()
 {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    std::unique_ptr<GSVulkanBackend> renderer;
+    try { renderer = std::make_unique<GSVulkanBackend>(); }
+    catch (const std::exception &error)
+    {
+        std::printf("SKIP gpu: no Vulkan renderer here (%s)\n", error.what());
+        return 77;
+    }
+    const std::shared_ptr<GSVulkanShare> share = renderer->VulkanShare();
+    if (!share)
+    {
+        std::printf("SKIP gpu: the renderer's device has no swapchain support here\n");
+        return 77;
+    }
     ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
     if (!ps2x::host::openSdlWindow("host_window_test", 640, 448, false))
     {
@@ -235,43 +255,49 @@ int gpu()
         return 77;
     }
     auto presenter = std::make_unique<ps2x::host::SdlPresenter>();
-    if (!presenter->init(ps2x::host::sdl::window(), true) || !presenter->canImport())
+    if (!presenter->init(ps2x::host::sdl::window(), true, share))
     {
         presenter.reset();
         ps2x::host::closeSdlWindow();
-        std::printf("SKIP gpu: no Vulkan surface or no importable memory here\n");
+        std::printf("SKIP gpu: no Vulkan surface here\n");
         return 77;
     }
     int failures = 0;
+    if (presenter->vulkanDevice() != reinterpret_cast<uint64_t>(share->context->get_device()))
     {
-        Vulkan::Context context;
-        Vulkan::Device device;
-        if (!Vulkan::Context::init_loader(nullptr) || !context.init_instance_and_device(nullptr, 0, nullptr, 0))
-        {
-            std::printf("FAIL gpu: no renderer device\n");
-            return 1;
-        }
-        device.set_context(context);
-        uint8_t dev[16], drv[16];
-        presenter->deviceIds(dev, drv);
-        if (std::memcmp(dev, device.get_device_features().vk11_props.deviceUUID, 16) != 0)
-        {
-            std::printf("FAIL gpu: the two devices are not the same GPU\n");
-            return 1;
-        }
+        std::printf("FAIL gpu: the window does not present on the renderer's device\n");
+        presenter.reset();
+        ps2x::host::closeSdlWindow();
+        return 1;
+    }
+    {
+        Vulkan::Device device;   // the renderer's side
+        device.set_context(*share->context);
+        auto lockRef = share->queueLock;
+        device.set_queue_lock([lockRef] { lockRef->lock(); }, [lockRef] { lockRef->unlock(); });
+        std::atomic<bool> stop{false};
+        std::atomic<int> submits{0};
+        Vulkan::Device busy;     // another thread on the same queue meanwhile (its own Granite device)
+        busy.set_context(*share->context);
+        busy.set_queue_lock([lockRef] { lockRef->lock(); }, [lockRef] { lockRef->unlock(); });
+        std::thread other([&] {
+            Util::register_thread_index(0);
+            while (!stop.load())
+            {
+                auto cmd = busy.request_command_buffer();
+                busy.submit(cmd);
+                busy.next_frame_context();
+                ++submits;
+            }
+            busy.wait_idle();
+        });
         const uint32_t w = 300, h = 200;
         GpuSharedPicture shared;
         shared.image = device.create_image(GpuSharedPicture::info(w, h));
-        shared.exported = shared.image ? shared.image->export_handle() : Vulkan::ExternalHandle{};
         shared.width = w;
         shared.height = h;
         shared.id = 1;
-        if (!shared.exported)
-        {
-            std::printf("FAIL gpu: memory not exported\n");
-            return 1;
-        }
-        for (int round = 0; round < 2; ++round)
+        for (int round = 0; round < 2 && shared.image; ++round)
         {
             std::vector<uint8_t> pattern(size_t(w) * h * 4);
             for (size_t i = 0; i < pattern.size(); i += 4)
@@ -286,9 +312,9 @@ int gpu()
             cmd->image_barrier(*shared.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
             std::memcpy(cmd->update_image(*shared.image), pattern.data(), pattern.size());
-            cmd->release_image_barrier(*shared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            cmd->image_barrier(*shared.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                               VK_ACCESS_2_TRANSFER_READ_BIT);
             Vulkan::Fence fence;
             device.submit(cmd, &fence);
             fence->wait();
@@ -311,23 +337,43 @@ int gpu()
             const float rect[4] = {0.0f, 0.0f, 640.0f, 448.0f};
             presenter->present(nullptr, 0, 0, w, h, rect, true);
         }
-        if (shared.exported)
+        if (!shared.image)
         {
-            std::printf("FAIL gpu: the import left the handle\n");
+            std::printf("FAIL gpu: no picture image\n");
             ++failures;
         }
+        stop = true;
+        other.join();
+        std::printf("other thread: %d submissions on the shared queue meanwhile\n", submits.load());
+        shared.image.reset();
         device.wait_idle();
     }
     presenter.reset();
     ps2x::host::closeSdlWindow();
-    std::printf("%s gpu: a %s picture reached the window's image on the GPU, twice\n", failures ? "FAIL" : "PASS", "300x200");
+    renderer.reset();
+    std::printf("%s gpu: one Vulkan device; a 300x200 picture reached the window's image on the GPU, twice\n",
+                failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
 // The overlays in the SDL window: ImGui on Vulkan (text, a box, a window, a picture) over the picture, for a few
 // frames, then shut down with the presenter.
-int overlay()
+int overlay(bool shared)
 {
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    // Issue 103 step 2: "overlay-shared" runs the overlays on the renderer's device (ImGui's own queue calls take the
+    // shared queue lock)
+    std::unique_ptr<GSVulkanBackend> renderer;
+    std::shared_ptr<GSVulkanShare> share;
+    if (shared)
+    {
+        try { renderer = std::make_unique<GSVulkanBackend>(); share = renderer->VulkanShare(); }
+        catch (const std::exception &) {}
+        if (!share)
+        {
+            std::printf("SKIP overlay: no shareable renderer device here\n");
+            return 77;
+        }
+    }
     ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
     if (!ps2x::host::openSdlWindow("host_window_test", 640, 448, false))
     {
@@ -335,7 +381,7 @@ int overlay()
         return 77;
     }
     auto presenter = std::make_unique<ps2x::host::SdlPresenter>();
-    if (!presenter->init(ps2x::host::sdl::window(), true))
+    if (!presenter->init(ps2x::host::sdl::window(), true, share) || (shared && !presenter->vulkanDevice()))
     {
         presenter.reset();
         ps2x::host::closeSdlWindow();
@@ -396,6 +442,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && std::strcmp(argv[1], "present") == 0) return present();
     if (argc > 1 && std::strcmp(argv[1], "gpu") == 0) return gpu();
-    if (argc > 1 && std::strcmp(argv[1], "overlay") == 0) return overlay();
+    if (argc > 1 && std::strcmp(argv[1], "overlay") == 0) return overlay(false);
+    if (argc > 1 && std::strcmp(argv[1], "overlay-shared") == 0) return overlay(true);
     return keys();
 }

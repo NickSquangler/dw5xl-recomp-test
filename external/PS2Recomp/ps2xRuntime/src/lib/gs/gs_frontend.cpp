@@ -2161,18 +2161,23 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     m_backend = std::move(backend);
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
     if (m_gpuPictureReceiver)
-        m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice, m_gpuPictureDevice + 16);
+        m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice);
 }
 
-bool GS::setGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver, const uint8_t deviceUuid[16],
-                               const uint8_t driverUuid[16])
+bool GS::setGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver, uint64_t windowDevice)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     m_gpuPictureReceiver = std::move(receiver);
-    std::memcpy(m_gpuPictureDevice, deviceUuid, 16);
-    std::memcpy(m_gpuPictureDevice + 16, driverUuid, 16);
-    return m_backend && m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice, m_gpuPictureDevice + 16);
+    m_gpuPictureDevice = windowDevice;
+    return m_backend && m_backend->SetGpuPictureReceiver(m_gpuPictureReceiver, m_gpuPictureDevice);
+}
+
+std::shared_ptr<GSVulkanShare> GS::vulkanShare()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->VulkanShare() : nullptr;
 }
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
