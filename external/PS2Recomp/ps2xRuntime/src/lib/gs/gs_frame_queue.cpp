@@ -230,11 +230,13 @@ public:
         return updated;
     }
 
-    bool SetGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, const uint8_t deviceUuid[16],
-                               const uint8_t driverUuid[16]) override
+    bool SetGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, uint64_t windowDevice) override
     {
-        return m_inner->SetGpuPictureReceiver(std::move(receiver), deviceUuid, driverUuid);
+        return m_inner->SetGpuPictureReceiver(std::move(receiver), windowDevice);
     }
+
+    // issue 103 step 2: the renderer's device for the window (one Vulkan device), through the queue
+    std::shared_ptr<struct GSVulkanShare> VulkanShare() override { return m_inner->VulkanShare(); }
 
     bool SubmitFieldScanout(const GSPresentationRequest &request) override
     {
