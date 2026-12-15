@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -234,6 +235,79 @@ int main()
         r->memory().beginTransfer(upload(0x1000, 2, 0x13, 0, 0, 32, 32));
         r->memory().upload(indices.data(), uint32_t(indices.size()));
         CHECK(r->name(t8, 0, again));
+    }
+
+    // issue 108 step 0, the shine census: character draws counted per image (palettes together), the texels of the
+    // first palette saved once, census.tsv most drawn first with whether a map serves the image
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path folder = fs::temp_directory_path(ec) / "dw5xl_shine_census_test";
+        fs::remove_all(folder, ec);
+        auto c = GSTextureReplacer::createForTest();
+        CHECK(!c->censusOn());
+        c->countCharacterDraw(t8, 0, 0);   // off: nothing counted, nothing written
+        CHECK(!c->writeCensus());
+        c->setCensusFolderForTest(folder);
+        fs::create_directories(folder, ec);
+        CHECK(c->censusOn());
+        c->memory().reset(blank.data());
+        c->memory().beginTransfer(upload(0x1000, 2, 0x13, 0, 0, 32, 32));
+        c->memory().upload(indices.data(), uint32_t(indices.size()));
+        c->memory().beginTransfer(upload(0x2000, 1, 0x00, 0, 0, 16, 16));
+        c->memory().upload(reinterpret_cast<const uint8_t *>(stored.data()), 256 * 4);
+        TextureName first;
+        CHECK(c->name(t8, 0, first));
+        for (int i = 0; i < 3; ++i) c->countCharacterDraw(t8, 0, 0);
+        stored[7] ^= 1u;   // another palette of the same image
+        c->memory().beginTransfer(upload(0x2000, 1, 0x00, 0, 0, 16, 16));
+        c->memory().upload(reinterpret_cast<const uint8_t *>(stored.data()), 256 * 4);
+        c->countCharacterDraw(t8, 0, 0);
+        // a second image (other texels), drawn once
+        std::vector<uint8_t> other(indices);
+        other[0] ^= 0x55;
+        c->memory().beginTransfer(upload(0x1400, 2, 0x13, 0, 0, 32, 32));
+        c->memory().upload(other.data(), uint32_t(other.size()));
+        TextureName second;
+        const uint64_t t8b = tex0(0x1400, 2, 0x13, 5, 5, 0x2000, 0x00);
+        CHECK(c->name(t8b, 0, second) && second.tex0Hash != first.tex0Hash);
+        c->countCharacterDraw(t8b, 0, 0);
+        const auto readAll = [&](const fs::path &p) {
+            std::string text;
+            if (std::FILE *f = std::fopen(p.string().c_str(), "rb"))
+            {
+                char buf[4096];
+                for (size_t got; (got = std::fread(buf, 1, sizeof(buf), f)) > 0;) text.append(buf, got);
+                std::fclose(f);
+            }
+            return text;
+        };
+        TextureName image = first;
+        image.clutHash = 0;
+        std::string imageName = GSTextureReplacer::fileName(image);
+        imageName.resize(imageName.size() - 4);
+        TextureName secondImage = second;
+        secondImage.clutHash = 0;
+        std::string secondName = GSTextureReplacer::fileName(secondImage);
+        secondName.resize(secondName.size() - 4);
+        CHECK(c->writeCensus());
+        std::string text = readAll(folder / "census.tsv");
+        const std::string line1 = "4\t2\tno\t" + imageName + "\t" + GSTextureReplacer::fileName(first) + "\n";
+        const std::string line2 = "1\t1\tno\t" + secondName + "\t" + GSTextureReplacer::fileName(second) + "\n";
+        CHECK(text.find("draws\tpalettes\tmap\timage\ttexels\n") != std::string::npos);
+        CHECK(text.find(line1) != std::string::npos && text.find(line2) != std::string::npos &&
+              text.find(line1) < text.find(line2));
+        // the texels: a 32 x 32 PNG of the first palette, under the texture's own name
+        CHECK(fs::file_size(folder / GSTextureReplacer::fileName(first), ec) > 8 && !ec);
+        // with the image's map (named without a palette) the census says so
+        TextureName map = image;
+        map.shine = true;
+        c->addFileForTest(map);
+        CHECK(c->writeCensus());
+        text = readAll(folder / "census.tsv");
+        CHECK(text.find("4\t2\tyes\t" + imageName + "\t") != std::string::npos);
+        c.reset();
+        fs::remove_all(folder, ec);
     }
 
     if (failures) return 1;

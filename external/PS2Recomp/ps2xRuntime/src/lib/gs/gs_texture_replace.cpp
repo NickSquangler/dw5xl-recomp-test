@@ -339,13 +339,22 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
     const bool dump = dumpEnv && *dumpEnv && *dumpEnv != '0';
     std::error_code ec;
     const bool replace = fs::is_directory(folder / "replacements", ec);
-    if (!dump && !replace)
+    const char *censusEnv = std::getenv("PS2X_SHINE_CENSUS");   // issue 108: a folder (relative: to the working folder)
+    const bool census = censusEnv && *censusEnv && std::strcmp(censusEnv, "0") != 0;
+    if (!dump && !replace && !census)
         return nullptr;
     std::unique_ptr<GSTextureReplacer> r(new GSTextureReplacer(folder / "replacements", folder / "dumps", dump));
     r->scan();
     std::fprintf(stderr, "[gs:textures] %s: %zu replacement textures%s\n", folder.string().c_str(), r->m_files.size(),
                  dump ? ", dumping new textures" : "");
-    if (!dump && r->m_files.empty())
+    if (census)
+    {
+        r->m_censusFolder = fs::path(censusEnv);
+        fs::create_directories(r->m_censusFolder, ec);
+        std::fprintf(stderr, "[native:shine] census of the characters' textures into %s\n",
+                     fs::absolute(r->m_censusFolder, ec).string().c_str());
+    }
+    if (!dump && r->m_files.empty() && !census)
         return nullptr;
     if (!r->m_files.empty())
     {
@@ -681,6 +690,84 @@ GSTextureReplacer::~GSTextureReplacer()
     m_packStop = true;
     if (m_packBuilder.joinable()) m_packBuilder.join();
     if (m_historyFile) std::fclose(m_historyFile);
+    if (censusOn() && writeCensus())
+        std::fprintf(stderr, "[native:shine] census: %zu images, %llu character draws (%llu not named) -> %s\n",
+                     m_census.size(), (unsigned long long)m_censusDraws, (unsigned long long)m_censusUnnamed,
+                     (m_censusFolder / "census.tsv").string().c_str());
+}
+
+void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp)
+{
+    if (m_censusFolder.empty()) return;
+    ++m_censusDraws;
+    // named again only when the texture's or the palette's memory changed (a hash over the texels per draw is slow)
+    const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+    const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
+                             m_memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
+    if (m_censusNames.size() > 8192) m_censusNames.clear();
+    CensusName &cn = m_censusNames[{tex0, texa, clamp}];
+    if (cn.version != version)
+    {
+        cn.version = version;
+        cn.ok = name(tex0, texa, cn.name, nullptr, clamp);
+    }
+    if (!cn.ok)
+    {
+        ++m_censusUnnamed;
+        return;
+    }
+    TextureName image = cn.name;
+    image.clutHash = 0;
+    CensusImage &ci = m_census[image];
+    if (ci.draws++ == 0)
+    {
+        ci.first = cn.name;
+        std::vector<uint32_t> rgba;
+        TextureName again;
+        uint32_t rx, ry, tw, th;
+        TextureRegion::fromClamp(tex0, clamp).rect(tex0, rx, ry, tw, th);
+        const auto path = m_censusFolder / fileName(cn.name);
+        std::error_code ec;
+        if (name(tex0, texa, again, &rgba, clamp) && !std::filesystem::exists(path, ec) &&
+            !savePngRgba8(path.string(), rgba.data(), int(tw), int(th)))
+            std::fprintf(stderr, "[native:shine] cannot write %s\n", path.string().c_str());
+    }
+    ci.palettes.insert(cn.name.clutHash);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - m_censusWritten >= std::chrono::seconds(10))
+    {
+        m_censusWritten = now;
+        writeCensus();
+    }
+}
+
+bool GSTextureReplacer::writeCensus() const
+{
+    if (m_censusFolder.empty()) return false;
+    std::vector<const std::pair<const TextureName, CensusImage> *> order;
+    order.reserve(m_census.size());
+    for (const auto &e : m_census) order.push_back(&e);
+    std::sort(order.begin(), order.end(), [](const auto *a, const auto *b) {
+        if (a->second.draws != b->second.draws) return a->second.draws > b->second.draws;
+        return fileName(a->first) < fileName(b->first);
+    });
+    const auto path = m_censusFolder / "census.tsv";
+    std::FILE *f = std::fopen(path.string().c_str(), "wb");
+    if (!f) return false;
+    std::fprintf(f, "# issue 108 shine census: textures of character draws, most drawn first (%llu draws, %llu not named)\n",
+                 (unsigned long long)m_censusDraws, (unsigned long long)m_censusUnnamed);
+    std::fprintf(f, "draws\tpalettes\tmap\timage\ttexels\n");
+    for (const auto *e : order)
+    {
+        TextureName map;
+        const bool has = shineFor(e->second.first, map);
+        std::string image = fileName(e->first);
+        image.resize(image.size() - 4);   // without ".png": the name a map takes (+ ".spec.png")
+        std::fprintf(f, "%llu\t%zu\t%s\t%s\t%s\n", (unsigned long long)e->second.draws, e->second.palettes.size(),
+                     has ? "yes" : "no", image.c_str(), fileName(e->second.first).c_str());
+    }
+    std::fclose(f);
+    return true;
 }
 
 namespace

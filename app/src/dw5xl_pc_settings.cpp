@@ -16,6 +16,7 @@
 #include "ipu_idec.h"
 #include "dw5xl_pc_settings.h"
 #include "dw5xl_player_speed.h"
+#include "dw5xl_draw_distance.h"
 #include "dw5xl_region.h"
 #include "dw5xl_widescreen.h"
 #include "dw5xl_main_menu.h"
@@ -595,7 +596,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 2, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 2, 2, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -625,7 +626,7 @@ bool input(Input in)
     Snapshot &s = g_state;
     const Snapshot before = s;
     int *value[kRows] = {&s.values.vsync, &s.values.resolution, &s.values.antiAliasing, &s.values.display, &s.values.showFps, &s.values.aspect, &s.values.fov, &s.values.upscaler,
-                         &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, &s.values.world, &s.values.filter, &s.values.specular, nullptr};
+                         &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, &s.values.world, &s.values.filter, &s.values.specular, &s.values.drawDistance, nullptr};
     const int rows = s.page == PageMenu ? kMenuChoices : pageRows(s.page);
     int *current = s.page == PageMenu ? nullptr : value[kPages[s.page - 1][s.row]];
     const int count = s.page == PageMenu ? 0 : kValueCount[kPages[s.page - 1][s.row]];
@@ -644,7 +645,7 @@ bool input(Input in)
                     : row == RowNewRenderer ? defaults.newRenderer : row == RowLighting ? defaults.lighting
                     : row == RowShadows ? defaults.shadows : row == RowOcclusion ? defaults.occlusion
                     : row == RowBounce ? defaults.bounce : row == RowWorld ? defaults.world
-                    : row == RowFilter ? defaults.filter : row == RowSpecular ? defaults.specular : defaults.upscaler;
+                    : row == RowFilter ? defaults.filter : row == RowSpecular ? defaults.specular : row == RowDrawDistance ? defaults.drawDistance : defaults.upscaler;
             s.changed = true;
         }
         break;
@@ -1080,7 +1081,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1099,6 +1100,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Draws the ground, buildings, trees and fences with the PC renderer too (NEW RENDERER).",
                             "Sharp, steady textures far away and at slanted angles (NEW RENDERER). OFF: as the PS2.",
                             "Soft highlights on armor that has a shine map (SHADING).",
+                            "FAR: buildings, trees and fences seen twice as far (if the game has room for them).",
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
@@ -1111,6 +1113,7 @@ struct Assets {
     Tex aspect[dw5xl::widescreen::kAspects][2], fov[dw5xl::pcsettings::kFovValues];   // aspect: white / yellow
     Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
+    Tex distance[2][2];                               // DRAW DISTANCE NORMAL / FAR, white / yellow (issue 101 M4)
     Tex number[2][5][2];                              // [resolution / anti-aliasing][value][white / yellow]
     Tex glow, help[kRows];
     uint8_t line[4] = {};                             // separator colour (already tinted as the game draws it)
@@ -1264,6 +1267,8 @@ void buildAssets()
     const char *words[3] = {"WINDOW", "BORDERLESS", "FULLSCREEN"};
     for (int i = 0; i < 3; ++i) { const MImage w = word(words[i]); if (!w.w) return fail(words[i]); A.word[i][0] = upload(w); A.word[i][1] = upload(tinted(w, k)); }
     { const MImage w = word("FAST"); if (!w.w) return fail("FAST"); A.fast[0] = upload(w); A.fast[1] = upload(tinted(w, k)); }
+    const char *distances[2] = {"NORMAL", "FAR"};
+    for (int i = 0; i < 2; ++i) { const MImage w = word(distances[i]); if (!w.w) return fail(distances[i]); A.distance[i][0] = upload(w); A.distance[i][1] = upload(tinted(w, k)); }
     const char *answers[2] = {"YES", "NO"};
     for (int i = 0; i < 2; ++i) { const MImage w = word(answers[i]); if (!w.w) return fail(answers[i]); A.yesNo[i][0] = upload(w); A.yesNo[i][1] = upload(tinted(w, k)); }
     // the number font, the separator line, the glow and the bar icons: the boot pictures
@@ -1546,6 +1551,7 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("native_props", s.values.world == 0 ? "on" : "off");
     ps2x::native::Scene::setTextureFilter(int(kSamples[s.values.filter]) == 1 ? 0 : int(kSamples[s.values.filter]));
     ps2x::settings::saveText("texture_filter", s.values.filter == 0 ? std::string("off") : std::to_string(kSamples[s.values.filter]) + "x");
+    dw5xl::drawdistance::setFar(s.values.drawDistance == 1);   // saves draw_distance (issue 101 M4)
     clearChanged();
 }
 }
@@ -1604,6 +1610,7 @@ void drawOverlay()
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
         v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() || ps2x::native::Scene::nativeProps() ? 0 : 1;
         { const int f = ps2x::native::Scene::textureFilter(); v.filter = f >= 16 ? 4 : f >= 8 ? 3 : f >= 4 ? 2 : f >= 2 ? 1 : 0; }
+        v.drawDistance = dw5xl::drawdistance::far() ? 1 : 0;
         setValues(v);
         s = snapshot();
     }
@@ -1675,7 +1682,7 @@ void drawOverlay()
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
-                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular};
+                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance};
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
@@ -1696,6 +1703,9 @@ void drawOverlay()
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
                 const Tex &t = A.fast[cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowDrawDistance) {                // issue 101 M4: NORMAL / FAR, built words
+                const Tex &t = A.distance[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
                 const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter ? 1 : v][cur];

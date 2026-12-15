@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace ps2x::native
 {
@@ -166,6 +167,30 @@ namespace ps2x::native
     namespace { std::atomic<bool> g_gi{true}; }
     bool Scene::globalIllumination() { return g_gi.load(std::memory_order_relaxed); }
     void Scene::setGlobalIllumination(bool on) { g_gi.store(on, std::memory_order_relaxed); }
+    // DW5XL-DEBUG issue 105 (A1): the effect passes' debug view
+    Scene::EffectView Scene::parseEffectView(const char *name)
+    {
+        const std::string v = name ? name : "";
+        if (v == "ao") return EffectView::Occlusion;
+        if (v == "gi") return EffectView::Bounce;
+        if (v == "depth") return EffectView::Depth;
+        if (v == "normal") return EffectView::Normal;
+        return EffectView::Off;
+    }
+    const char *Scene::effectViewName(EffectView view)
+    {
+        switch (view)
+        {
+        case EffectView::Occlusion: return "ao";
+        case EffectView::Bounce: return "gi";
+        case EffectView::Depth: return "depth";
+        case EffectView::Normal: return "normal";
+        default: return "off";
+        }
+    }
+    namespace { std::atomic<int> g_effectView{int(Scene::parseEffectView(std::getenv("PS2X_EFFECT_VIEW")))}; }
+    Scene::EffectView Scene::effectView() { return EffectView(g_effectView.load(std::memory_order_relaxed)); }
+    void Scene::setEffectView(EffectView view) { g_effectView.store(int(view), std::memory_order_relaxed); }
     namespace { std::atomic<int> g_resolution{0}; std::atomic<float> g_windowW{0.0f}, g_windowH{0.0f}; }
     int Scene::resolution() { return g_resolution.load(std::memory_order_relaxed); }
     void Scene::setResolution(int mode) { g_resolution.store(mode >= 0 && mode <= 4 ? mode : 0, std::memory_order_relaxed); }

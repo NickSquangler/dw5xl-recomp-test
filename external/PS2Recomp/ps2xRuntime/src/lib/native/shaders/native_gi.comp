@@ -4,6 +4,9 @@
 // over what has been drawn so far this frame: each pixel gathers the colour of the nearby surfaces it faces (positions
 // from their depth and the game camera), weighted by the angle and the distance, and adds it tinted by its own colour.
 // Step 0 gathers into the scratch buffer (the colours must not change while others read them), step 1 adds it.
+// DW5XL-DEBUG issue 105 (A1): with a debug view on (registers.view), step 0 also counts the gathered light (before
+// the scratch buffer's 8 bits) and keeps it times kBounceViewScale (alpha: 1 no depth, 2 no normal, 3 gathered);
+// step 1 of the gi view writes that instead of adding it, the other views leave the picture to native_ao.comp.
 #include "native_apply_common.h"
 
 vec3 position_at(ivec2 X, out bool ok)
@@ -18,9 +21,20 @@ void main()
 	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(uvec2(X), registers.size)))
 		return;
+	const bool viewing = registers.view != 0u;
 	uint linear = uint(X.y) * registers.size.x + uint(X.x);
 	if (registers.gi_step == 1u)
 	{
+		if (viewing)
+		{
+			if (registers.view == 2u)
+			{
+				const vec4 kept = unpackUnorm4x8(scratch.data[linear]);
+				const uint state = uint(kept.a * 255.0 + 0.5);
+				imageStore(uColor, X, state == 3u ? vec4(kept.rgb, 1.0) : view_marker(state == 2u));
+			}
+			return;
+		}
 		vec3 bounce = unpackUnorm4x8(scratch.data[linear]).rgb;
 		if (all(lessThan(bounce, vec3(1.0 / 255.0))))
 			return;
@@ -29,7 +43,7 @@ void main()
 		return;
 	}
 
-	scratch.data[linear] = 0u;
+	scratch.data[linear] = viewing ? packUnorm4x8(vec4(0.0, 0.0, 0.0, 1.0 / 255.0)) : 0u;
 	bool ok, okx0, okx1, oky0, oky1;
 	vec3 P = position_at(X, ok);
 	if (!ok)
@@ -40,13 +54,18 @@ void main()
 	vec3 dy = (oky1 && (!oky0 || abs(Y1.z - P.z) < abs(P.z - Y0.z))) ? Y1 - P : P - Y0;
 	vec3 n = cross(dy, dx);
 	if (dot(n, n) < 1e-12)
+	{
+		if (viewing)
+			scratch.data[linear] = packUnorm4x8(vec4(0.0, 0.0, 0.0, 2.0 / 255.0));
 		return;
+	}
 	n = normalize(n);
 	if (dot(n, P) > 0.0)
 		n = -n;
 	float noise = fract(52.9829189 * fract(0.06711056 * float(X.x) + 0.00583715 * float(X.y)));
 	const int kCount = 16;
 	vec3 gathered = vec3(0.0);
+	uint hits = 0u, inRange = 0u, facingCount = 0u;
 	for (int i = 0; i < kCount; i++)
 	{
 		// a point in the screen disc around the pixel, out to the radius at the pixel's depth (in GS pixels, then in
@@ -58,15 +77,44 @@ void main()
 		vec3 S = position_at(q, hit);
 		if (!hit)
 			continue;
+		hits++;
 		vec3 v = S - P;
 		float dist = length(v);
 		if (dist < 1e-3 || dist > registers.gi_radius * 1.5)
 			continue;
+		inRange++;
 		v /= dist;
 		float facing = max(dot(n, v), 0.0);   // the other surface lies in front of this one
+		facingCount += facing > 0.0 ? 1u : 0u;
 		float falloff = 1.0 - smoothstep(0.0, registers.gi_radius * 1.5, dist);
 		gathered += imageLoad(uColor, clamp_pixel(q)).rgb * facing * falloff;
 	}
 	vec3 bounce = gathered / float(kCount) * registers.gi_strength;
+	if (viewing)
+	{
+		const float m = max(bounce.r, max(bounce.g, bounce.b));
+		atomicAdd(stats.v[kGiSamples], uint(kCount));
+		atomicAdd(stats.v[kGiHits], hits);
+		atomicAdd(stats.v[kGiInRange], inRange);
+		atomicAdd(stats.v[kGiFacing], facingCount);
+		if (m > 0.0)
+		{
+			atomicAdd(stats.v[kGiPixels], 1u);
+			atomicAdd(stats.v[kGiSum], uint(m * 100000.0 + 0.5));
+			atomicMax(stats.v[kGiMax], floatBitsToUint(m));
+			atomicAdd(stats.v[kGiBins + log_bin(m)], 1u);
+		}
+		// past the apply step's cut-off (all channels under 1/255 after the scratch buffer's rounding to 8 bits)
+		const vec3 kept = unpackUnorm4x8(packUnorm4x8(vec4(min(bounce, vec3(1.0)), 0.0))).rgb;
+		if (!all(lessThan(kept, vec3(1.0 / 255.0))))
+		{
+			atomicAdd(stats.v[kGiVisible], 1u);
+			const vec3 c = imageLoad(uColor, X).rgb;
+			if (changes8(c, min(c + kept * c * 2.0, vec3(1.0))))
+				atomicAdd(stats.v[kGiChanged], 1u);
+		}
+		scratch.data[linear] = packUnorm4x8(vec4(min(bounce * kBounceViewScale, vec3(1.0)), 3.0 / 255.0));
+		return;
+	}
 	scratch.data[linear] = packUnorm4x8(vec4(min(bounce, vec3(1.0)), 0.0));
 }
