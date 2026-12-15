@@ -21,6 +21,13 @@ namespace ps2x::native
     // floor(vertex colour * vf11)). false: not decodable.
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
 
+    // Issue 103 step 5: the packet the character program sends for a run, built from its inputs as the program
+    // computes it (the 4 header quadwords as they are, then per vertex ST (u, v, vf2.z), RGBAQ (three lights, clamped
+    // to vf29, alpha vf19.w), XYZF2 (clip position / w in 12.4, the w word: the vertex's flag word + vi10, or vi15 +
+    // vi10 when the vertex is left out: behind vf2.w, or this or the previous vertex outside the guard band vf25.zw)),
+    // and the CLIP register the program leaves (the last four vertices' clip flags). false: not buildable.
+    bool buildCharacterPacket(const uint8_t *vuData, const VU1State &state, std::vector<uint8_t> &packet, uint32_t &clip);
+
 }
 
 namespace dw5xl::native_decoders

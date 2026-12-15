@@ -22,6 +22,7 @@ These notices also remain at their original locations inside the runtime and in 
 
 - [xxHash](https://github.com/Cyan4973/xxHash) v0.8.2, by Yann Collet: BSD 2-Clause; the license text is at the top of `external/PS2Recomp/ps2xRuntime/src/lib/gs/third_party/xxhash.h`. Used to name textures the way PCSX2 does.
 - [NVIDIA Image Scaling](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) v1.0.3, by NVIDIA CORPORATION & AFFILIATES: MIT; the license text is at `external/PS2Recomp/ps2xRuntime/src/lib/third_party/nis/LICENSE.txt`. `nis_present.h` ports its scaler (NIS_Scaler.h) and filter tables (NIS_Config.h) to a fragment shader for PC SETTINGS' UPSCALER; `tools/debug/nis_check.py` compares it with NVIDIA's shader.
+- [Granite](https://github.com/Themaister/Granite), by Hans-Kristian Arntzen: MIT. Besides the Vulkan backend paraLLEl-GS builds on (a build dependency), `external/PS2Recomp/ps2xRuntime/src/lib/native/shaders/native_taa.comp` ports Granite's TAA resolve and history clamp (`assets/shaders/post/taa_resolve.frag`, `reprojection.h`, `reprojection_color_space.h`) for ANTI-ALIASING = TAA (issue 101 M3); the MIT notice is at the top of that shader.
 
 ## Compatibility notes
 

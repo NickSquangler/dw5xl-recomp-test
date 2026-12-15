@@ -249,6 +249,9 @@ namespace ps2x::native
     {
         g_filter.store(n >= 16 ? 16 : n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0, std::memory_order_relaxed);
     }
+    namespace { std::atomic<int> g_antiAliasing{0}; }
+    int Scene::antiAliasing() { return g_antiAliasing.load(std::memory_order_relaxed); }
+    void Scene::setAntiAliasing(int mode) { g_antiAliasing.store(mode == 1 || mode == 2 ? mode : 0, std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_terrain{true}, g_buildings{true}, g_props{true}; }
     bool Scene::nativeProps() { return g_props.load(std::memory_order_relaxed); }
     void Scene::setNativeProps(bool on) { g_props.store(on, std::memory_order_relaxed); }
@@ -256,6 +259,20 @@ namespace ps2x::native
     void Scene::setNativeTerrain(bool on) { g_terrain.store(on, std::memory_order_relaxed); }
     bool Scene::nativeBuildings() { return g_buildings.load(std::memory_order_relaxed); }
     void Scene::setNativeBuildings(bool on) { g_buildings.store(on, std::memory_order_relaxed); }
+    namespace
+    {
+        std::atomic<bool> &skipVu1Flag()
+        {
+            static std::atomic<bool> on{[] {
+                const char *v = std::getenv("PS2X_SKIP_NATIVE_VU1");
+                return v && *v && *v != '0';
+            }()};
+            return on;
+        }
+    }
+    bool Scene::skipVu1() { return skipVu1Flag().load(std::memory_order_relaxed); }
+    void Scene::setSkipVu1(bool on) { skipVu1Flag().store(on, std::memory_order_relaxed); }
+
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

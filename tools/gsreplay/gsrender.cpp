@@ -20,6 +20,7 @@
 
 #include "runtime/native/native_scene.h"
 #include "gs/gs_record_format.h"
+#include "gs/gs_ui_layer_mode.h"   // issue 103 step 4
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
@@ -163,6 +164,12 @@ int main(int argc, char **argv)
                     ps2x::native::Scene::setShadowQuality(level);
                     continue;
                 }
+                if (key == "aa")   // issue 101 M3: ANTI-ALIASING off|smaa|taa
+                {
+                    if (value != "off" && value != "smaa" && value != "taa") throw std::runtime_error("--set aa=off|smaa|taa");
+                    ps2x::native::Scene::setAntiAliasing(value == "taa" ? 2 : value == "smaa" ? 1 : 0);
+                    continue;
+                }
                 if (value != "on" && value != "off") throw std::runtime_error("--set " + kv + ": name=on|off");
                 const bool on = value == "on";
                 namespace n = ps2x::native;
@@ -175,7 +182,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|occlusion|bounce|terrain|buildings|props|world");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -445,6 +452,13 @@ int main(int argc, char **argv)
                                         n.gpuNs[0].load() / 1e6, n.gpuNs[1].load() / 1e6, n.gpuNs[2].load() / 1e6,
                                         n.gpuShadowApplyNs.load() / 1e6,
                                         n.gpuNs[3].load() / 1e6, n.gpuNs[4].load() / 1e6, (unsigned long long)n.gpuGroups.load());
+                        if (n.taaPasses.load())   // issue 101 M3 step 2: TAA resolves (GPU time with PS2X_GPU_TIMES=1, part of effects)
+                            std::printf("  taa: resolves %llu, without history %llu, camera motion record/ground/none %llu/%llu/%llu, "
+                                        "depth saved %llu, gpu %.3f ms\n",
+                                        (unsigned long long)n.taaPasses.load(), (unsigned long long)n.taaNoHistory.load(),
+                                        (unsigned long long)n.taaMotion[0].load(), (unsigned long long)n.taaMotion[1].load(),
+                                        (unsigned long long)n.taaMotion[2].load(), (unsigned long long)n.taaDepthSaves.load(),
+                                        n.gpuTaaNs.load() / 1e6);
                         if (const uint64_t looked = n.texHits.load() + n.texMisses.load() + n.texStale.load())
                             // issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE=1)
                             std::printf("  texture cache: hits %llu (%.1f %%), new %llu, changed %llu, decodes %llu, "
@@ -487,6 +501,16 @@ int main(int argc, char **argv)
                                     (unsigned long long)n.recordWaits.load(),
                                     (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
                                     (unsigned long long)n.worldNotFromRecord.load());
+                        if (ps2x::gs::uiLayerMode())   // issue 103 step 4: the 2D layer (PS2X_UI_LAYER)
+                        {
+                            const ps2x::gs::UiLayerTotals u = ps2x::gs::uiLayerTotals();
+                            std::printf("  ui layer: started %llu, ended %llu (by 3D after it %llu), draws %llu, groups %llu, draw calls %llu, "
+                                        "composites %llu, copies not composited %llu, shown %llu\n",
+                                        (unsigned long long)u.starts, (unsigned long long)u.ends, (unsigned long long)u.endsBy3D,
+                                        (unsigned long long)u.layerDraws, (unsigned long long)u.groups, (unsigned long long)u.drawCalls,
+                                        (unsigned long long)u.composites, (unsigned long long)u.notComposited,
+                                        (unsigned long long)u.shown);
+                        }
                     }
                     if (ticks.empty())
                         return 0;

@@ -72,10 +72,16 @@ namespace ps2x::native
     // dw5xl_native_decoders.cpp). match: is this run (code image, entry pc) one of its programs, and which kind;
     // cached per code generation by the decoder. decode: the run's inputs (data memory and registers at its start)
     // into a Batch; false: not decodable.
+    // Issue 103 step 5: build (optional): the packet the program would send for a decoded run, made from its inputs
+    // without running it (equal in what the GS uses: GIF tags, register values, ADC), and the CLIP register the run
+    // leaves (later runs of other programs read it). With PS2X_SKIP_NATIVE_VU1=1 (Scene::skipVu1) such runs are not
+    // executed: the built packet goes to the GS with the batch. false: the program runs.
     struct ProgramDecoder
     {
         bool (*match)(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind) = nullptr;
         bool (*decode)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out) = nullptr;
+        bool (*build)(const uint8_t *vuData, const VU1State &state, Kind kind, const Batch &batch,
+                      std::vector<uint8_t> &packet, uint32_t &clip) = nullptr;
     };
     void registerProgramDecoder(const ProgramDecoder &decoder);   // at start, before VU1 runs
     const ProgramDecoder *findProgramDecoder(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
@@ -92,6 +98,7 @@ namespace ps2x::native
     {
         std::atomic<uint64_t> decoded[4] = {};    // runs decoded, by Kind
         std::atomic<uint64_t> decodeFailed{0};    // a recognised program whose inputs did not decode
+        std::atomic<uint64_t> skipped[4] = {};    // issue 103 step 5: runs not executed (packet built), by Kind
         std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
         std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
@@ -143,6 +150,11 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
+        // Issue 101 M3 step 2 (TAA): resolves (one per game frame in battle, before the HUD), those without a usable
+        // history (first frame, a new picture size, reprojected off the picture), the camera motion each used (0 the
+        // game's records (frame queue), 1 pieces of ground seen in both frames, 2 none: the history taken where it is),
+        // depth saved before the game's mid-frame Z reset, and the resolve's GPU time (ns; part of the effects share)
+        std::atomic<uint64_t> taaPasses{0}, taaNoHistory{0}, taaMotion[3] = {}, taaDepthSaves{0}, gpuTaaNs{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -196,6 +208,10 @@ namespace ps2x::native
         static bool enabled();    // PS2X_NATIVE_SCENE=1 (record meshes) or 2 (draw them natively); default off
         static bool drawNative(); // PS2X_NATIVE_SCENE=2, or PC SETTINGS -> NEW RENDERER
         static void setDrawNative(bool on);   // live: the next character batches go one way or the other
+        // Issue 103 step 5: natively drawn runs whose program has a builder are not executed (PS2X_SKIP_NATIVE_VU1=1;
+        // default off): the program's packet is built from the decoded inputs instead
+        static bool skipVu1();
+        static void setSkipVu1(bool on);
         // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
         static bool perPixelLighting();
         static void setPerPixelLighting(bool on);
@@ -243,6 +259,11 @@ namespace ps2x::native
         static bool popGameFrame(GameFrame &frame);
         static int textureFilter();
         static void setTextureFilter(int maxAnisotropy);
+        // Issue 101 M3: ANTI-ALIASING of the native renderer's pictures, over the 3D scene before the HUD (see
+        // NativeRenderer): 0 off (the picture as drawn), 1 SMAA, 2 TAA (temporal: jittered 3D draws blended with the
+        // earlier frames, gs_native_taa.h); default off
+        static int antiAliasing();
+        static void setAntiAliasing(int mode);
         // Issue 101 M1: RESOLUTION of the native renderer's pictures: 0 NATIVE (the window's picture area, in screen
         // pixels; the default), 1 1080p, 2 1440p, 3 4K (2160 lines), 4 PS2 (the game's own size)
         static int resolution();
