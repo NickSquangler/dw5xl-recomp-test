@@ -405,6 +405,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/gs/gs_trace.cpp
     src/lib/gs/gs_record.cpp
+    src/lib/gs/gs_frame_queue.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_device_queue.cpp

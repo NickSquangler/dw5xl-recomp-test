@@ -9,6 +9,9 @@
 #include "runtime/native/native_scene.h"
 #include "ps2_runtime.h"
 #include "gs/gs_record_format.h"
+#include "gs/gs_native_renderer.h"
+#include "runtime/gs/gs_frame_queue.h"
+#include <string>
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 
 #include <array>
@@ -568,6 +571,146 @@ void shadowChecks(bool building = false)
 // and points must light the GS's pixels (a line's end may differ by one pixel: the GS leaves its last pixel out).
 // A slanted line is a smooth quad one pixel thick, not the GS's one-pixel staircase: it must cover every pixel the
 // GS lit and, where it crosses between rows, at most the neighbour too (and its ends, as above).
+
+// Issue 103 step 1: the frame queue holds a game frame's calls until its record, then hands them over whole (record,
+// the frame's batches, the calls in order, end); reads and pictures shown from pages it writes end it early.
+struct LogBackend final : GSRasterBackend
+{
+    std::vector<std::string> log;
+    bool acceptNative = true;
+    void Initialize(uint8_t *, uint32_t) override { log.push_back("init"); }
+    void Reset() override { log.push_back("reset"); }
+    void Submit(const GSPrimitiveBatch &b) override { log.push_back("submit" + std::to_string(b.state.context.frame.fbp)); }
+    bool SubmitNative(const GSNativeDraw &) override { log.push_back(acceptNative ? "native" : "native-refused"); return acceptNative; }
+    void EndGameFrame(const GSGameFrame &f) override { log.push_back("record" + std::to_string(f.id)); }
+    void BeginCollectedFrame(const GSGameFrame &f, const std::vector<const GSNativeDraw *> &m) override
+    {
+        log.push_back("begin" + std::to_string(f.id) + "/" + std::to_string(m.size()));
+    }
+    void EndCollectedFrame() override { log.push_back("end"); }
+    void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override { log.push_back("clut"); }
+    void BeginTransfer(const GSTransferCommand &) override { log.push_back("transfer"); }
+    void UploadImage(const uint8_t *, uint32_t n) override { log.push_back("upload" + std::to_string(n)); }
+    void Flush() override { log.push_back("flush"); }
+    void TextureFlush() override { log.push_back("texflush"); }
+    void Sync(GSSyncReason) override { log.push_back("sync"); }
+    PresentationFrame Present(const GSPresentationRequest &) override { log.push_back("present"); return {}; }
+    bool ClearFramebuffer(const GSContext &, uint32_t) override { log.push_back("clear"); return true; }
+    uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { log.push_back("consume"); return 0; }
+    uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { const_cast<LogBackend *>(this)->log.push_back("read"); return 0; }
+    void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override { log.push_back("write"); }
+    void SnapshotVram(std::vector<uint8_t> &) const override {}
+    GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+};
+
+std::string joined(const std::vector<std::string> &v)
+{
+    std::string out;
+    for (const auto &s : v) out += (out.empty() ? "" : ",") + s;
+    return out;
+}
+
+void frameQueueChecks()
+{
+    auto inner = std::make_unique<LogBackend>();
+    LogBackend *log = inner.get();
+    auto queue = makeFrameQueueBackend(std::move(inner));
+    const auto batch = [](uint32_t fbp) {
+        GSPrimitiveBatch b{};
+        b.state.context.frame.fbp = fbp;
+        b.state.context.frame.fbw = 8;
+        b.state.context.scissor = {0, 511, 0, 223};
+        b.vertexCount = 3;
+        return b;
+    };
+    GSGameFrame record;
+    // no record yet: straight through
+    queue->Submit(batch(0));
+    CHECK(joined(log->log) == "submit0");
+    log->log.clear();
+    // the first record goes through; then the frame is held until the next record
+    record.id = 1;
+    queue->EndGameFrame(record);
+    queue->Submit(batch(0x80));
+    GSNativeDraw draw;
+    draw.triangles.push_back(batch(0x80));
+    draw.meshIndex.push_back({0, 1, 2});
+    log->acceptNative = false;   // refused at replay: its triangles drawn then
+    queue->SubmitNative(draw);
+    const uint8_t bytes[16] = {};
+    queue->UploadImage(bytes, sizeof(bytes));
+    CHECK(joined(log->log) == "record1");
+    record.id = 2;
+    queue->EndGameFrame(record);
+    CHECK(joined(log->log) == "record1,record2,begin2/1,submit128,native-refused,submit128,upload16,end");
+    std::printf("frame queue: %s\n", joined(log->log).c_str());
+    log->log.clear();
+    log->acceptNative = true;
+    // a picture shown from another buffer: shown at once, the frame stays held
+    GSPresentationRequest show{};
+    show.pmode = 1;                                        // circuit 1
+    show.dispfb1 = (uint64_t(8) << 9);                     // FBP 0, FBW 8, CT32
+    show.display1 = (uint64_t(2559) << 32) | (uint64_t(447) << 44) | (uint64_t(4) << 23);
+    show.vsyncTick = 1;
+    queue->Submit(batch(0x80));
+    PresentationFrame out;
+    queue->PresentInto(show, out);
+    CHECK(joined(log->log) == "present");
+    // ... from the buffer the held frame draws into: the frame first (a split)
+    show.dispfb1 = (uint64_t(8) << 9) | 0x80u;
+    queue->PresentInto(show, out);
+    CHECK(joined(log->log) == "present,submit128,present");
+    log->log.clear();
+    // ... only up to the last call that writes it: later work (the next frame's) stays held
+    queue->Submit(batch(0x80));
+    queue->Submit(batch(0x40));
+    queue->PresentInto(show, out);
+    CHECK(joined(log->log) == "submit128,present");
+    (void)queue->ReadVram(0, 0, 8, 0, 0);
+    CHECK(joined(log->log) == "submit128,present,submit64,read");
+    log->log.clear();
+    // a read: the held work first
+    queue->Submit(batch(0x40));
+    (void)queue->ReadVram(0, 0, 8, 0, 0);
+    CHECK(joined(log->log) == "submit64,read");
+    log->log.clear();
+    // fields pass without a record: collecting stops, calls go straight through again
+    queue->Submit(batch(0x40));
+    show.dispfb1 = (uint64_t(8) << 9);
+    show.vsyncTick = 10;
+    queue->PresentInto(show, out);
+    queue->Submit(batch(0x40));
+    CHECK(joined(log->log) == "submit64,present,submit64");
+    std::printf("frame queue checks done\n");
+}
+
+// Issue 103 step 1: world-to-view from the game's screen matrix and a batch's projection
+void worldFromRecordChecks()
+{
+    ps2x::native::Camera cam{420.0f, 210.0f, 2048.0f, 2048.0f, 16777215.0f, -2.5e8f};
+    const float yaw = 0.3f, c = std::cos(yaw), sn = std::sin(yaw);
+    const float V[3][4] = {{c, 0, -sn, 120.0f}, {0, 1, 0, -40.0f}, {sn, 0, c, 900.0f}};
+    // screen rows: x = fx*Vx + cx*Vz, y = fy*Vy + cy*Vz, z = za*Vz + zb*w, w = Vz; column-major storage
+    float rows[4][4];
+    for (int k = 0; k < 4; ++k)
+    {
+        const float w = k == 3 ? 1.0f : 0.0f;
+        rows[0][k] = cam.fx * V[0][k] + cam.cx * V[2][k];
+        rows[1][k] = cam.fy * V[1][k] + cam.cy * V[2][k];
+        rows[2][k] = cam.za * V[2][k] + cam.zb * w;
+        rows[3][k] = V[2][k];
+    }
+    float screen[16];
+    for (int col = 0; col < 4; ++col)
+        for (int r = 0; r < 4; ++r) screen[4 * col + r] = rows[r][col];
+    float out[3][4];
+    CHECK(ps2x::gs::worldToViewFromScreenForTest(screen, cam, out));
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 4; ++k) CHECK(std::fabs(out[r][k] - V[r][k]) < 1e-2f * std::max(1.0f, std::fabs(V[r][k])));
+    screen[0] *= 1.5f;   // a stretched view: not rigid
+    CHECK(!ps2x::gs::worldToViewFromScreenForTest(screen, cam, out));
+    std::printf("world from record checks done\n");
+}
 // A2 step 2: the camera's motion between two frames from pieces of ground seen in both
 void motionChecks()
 {
@@ -689,6 +832,8 @@ int main()
     ps2x::native::Scene::setTextureFilter(0);
     frontendChecks();
     motionChecks();
+    frameQueueChecks();
+    worldFromRecordChecks();
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);

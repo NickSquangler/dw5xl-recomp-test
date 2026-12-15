@@ -22,6 +22,7 @@
 #include "gs/gs_record_format.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/gs_frame_queue.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -96,7 +97,15 @@ int main(int argc, char **argv)
         uint32_t zbp = 0, zpsm = 0;
         bool haveZ = false;
         bool native = false;
-        uint64_t nativeRecords = 0, nativeDrawn = 0;
+        uint64_t nativeRecords = 0, nativeDrawn = 0, gameFrames = 0;
+        // DW5XL-DEBUG issue 103 (test aid, --frames-at-clears): recordings before v4 have no frame records; one is made
+        // before each full clear of the buffer the native batches draw into (where the renderer starts its frames)
+        bool framesAtClears = false;
+        uint32_t sceneFbp = ~0u;
+        // --frames-before-copy: where the game's record is expected (the end of its battle frame routine): before the
+        // first draw into the shown buffer after the frame's native batches (DW5 copies its finished picture there)
+        bool framesBeforeCopy = false, nativeSinceRecord = false;
+        uint32_t shownFbp = ~0u;   // issue 103: GameFrame records replayed
         for (int i = 5; i < argc; ++i)
         {
             const std::string arg = argv[i];
@@ -132,6 +141,12 @@ int main(int argc, char **argv)
                 haveZ = std::sscanf(argv[++i], "%u,%u", &zbp, &zpsm) == 2;
             else if (arg == "--native")
                 native = true;
+            else if (arg == "--frames-at-clears")   // issue 103 (test aid): a synthetic frame record before each scene clear
+                framesAtClears = true;
+            else if (arg == "--no-shadows")   // issue 103 (test aid): the renderer's shadows off
+                ps2x::native::Scene::setShadows(false);
+            else if (arg == "--frames-before-copy")   // issue 103 (test aid): ... before the frame's copy into the shown buffer
+                framesBeforeCopy = true;
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
             else
@@ -159,6 +174,9 @@ int main(int argc, char **argv)
             backend = std::make_unique<GSVulkanBackend>();
         else
             throw std::runtime_error("backend must be cpu or vulkan");
+        // Issue 103 step 1: as in the game, the frame queue in front of the renderer (only acts on GameFrame
+        // records, v4 recordings; PS2X_FRAME_QUEUE=0: none)
+        if (native && frameQueueWanted()) backend = makeFrameQueueBackend(std::move(backend));
 
         std::FILE *file = std::fopen(recPath.c_str(), "rb");
         if (!file)
@@ -167,8 +185,8 @@ int main(int argc, char **argv)
         char magic[8]{};
         uint32_t header[2]{};
         if (std::fread(magic, 1u, 8u, file) != 8u || std::memcmp(magic, kMagic, 8u) != 0 ||
-            std::fread(header, sizeof(header), 1u, file) != 1u || header[0] != kVersion)
-            throw std::runtime_error("not a GS recording in format v2");
+            std::fread(header, sizeof(header), 1u, file) != 1u || !supportedVersion(header[0]))
+            throw std::runtime_error("not a GS recording in format v3 or v4");
 
         std::vector<uint8_t> vram(4u << 20u);
         std::vector<uint8_t> payload;
@@ -232,6 +250,8 @@ int main(int argc, char **argv)
                     break;
                 const int saved = std::fegetround();
                 std::fesetround(round);
+                if (!draw.triangles.empty()) sceneFbp = draw.triangles.front().state.context.frame.fbp;
+                nativeSinceRecord = true;
                 if (!native || !backend->SubmitNative(draw))
                     for (const GSPrimitiveBatch &batch : draw.triangles)
                         backend->Submit(batch);
@@ -251,6 +271,27 @@ int main(int argc, char **argv)
                     skip |= index >= a && index <= b;
                 if (!initialized || skip)
                     break;
+                if (framesBeforeCopy && nativeSinceRecord && batch.state.context.frame.fbp == shownFbp)
+                {
+                    GSGameFrame frame;
+                    frame.id = ++gameFrames;
+                    nativeSinceRecord = false;
+                    backend->EndGameFrame(frame);
+                }
+                if (framesAtClears && batch.state.prim.type == GS_PRIM_SPRITE && !batch.state.prim.tme &&
+                    !batch.state.prim.abe && batch.state.context.frame.fbp == sceneFbp && batch.vertexCount >= 2)
+                {
+                    const GSContext &c = batch.state.context;
+                    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+                    const GSVertex &a = batch.vertices[0], &b = batch.vertices[1];
+                    if (std::min(a.x, b.x) - ofx <= float(c.scissor.x0) && std::min(a.y, b.y) - ofy <= float(c.scissor.y0) &&
+                        std::max(a.x, b.x) - ofx > float(c.scissor.x1) && std::max(a.y, b.y) - ofy > float(c.scissor.y1))
+                    {
+                        GSGameFrame frame;
+                        frame.id = ++gameFrames;
+                        backend->EndGameFrame(frame);
+                    }
+                }
                 const int saved = std::fegetround();
                 std::fesetround(round);
                 backend->Submit(batch);
@@ -301,6 +342,7 @@ int main(int argc, char **argv)
                 GSPresentationRequest request{};
                 in.get(request);
                 lastTick = request.vsyncTick;
+                shownFbp = uint32_t((request.pmode & 1u) ? request.dispfb1 & 0x1FFu : request.dispfb2 & 0x1FFu);
                 if (!initialized)
                     break;
                 const PresentationFrame frame = backend->Present(request);
@@ -313,8 +355,8 @@ int main(int argc, char **argv)
                     writeFb(stem + ".fb.ppm", *backend, fb.set ? fb : lastTarget);
                     ticks.erase(request.vsyncTick);
                     if (nativeRecords)
-                        std::printf("tick %lu: native batches %llu, drawn natively %llu\n", (unsigned long)request.vsyncTick,
-                                    (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn);
+                        std::printf("tick %lu: native batches %llu, drawn natively %llu, game frames %llu\n", (unsigned long)request.vsyncTick,
+                                    (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn, (unsigned long long)gameFrames);
                     if (native)
                     {
                         // Issue 101 scene pass: totals up to this tick (plain: GS draws taken natively; fallback:
@@ -349,6 +391,14 @@ int main(int argc, char **argv)
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),
                                         (unsigned long long)n.shadowCastersMax.load());
+                        // Issue 103 step 1: frames drawn whole by the frame queue
+                        std::printf("  frames: game frames %llu, collected %llu, split read/display/other %llu/%llu/%llu, stops %llu, "
+                                    "shadows from this frame %llu, world from record %llu/%llu\n",
+                                    (unsigned long long)gameFrames, (unsigned long long)n.framesCollected.load(),
+                                    (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
+                                    (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
+                                    (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
+                                    (unsigned long long)n.worldNotFromRecord.load());
                     }
                     if (ticks.empty())
                         return 0;
@@ -377,6 +427,14 @@ int main(int argc, char **argv)
                 uint32_t psm = 0, base = 0, bw = 0, x = 0, y = 0, value = 0;
                 in.raw(psm); in.raw(base); in.raw(bw); in.raw(x); in.raw(y); in.raw(value);
                 if (initialized) backend->WriteVram(psm, base, bw, x, y, value);
+                break;
+            }
+            case Op::GameFrame:   // issue 103 (v4): the game's frame record
+            {
+                GSGameFrame frame;
+                getGameFrame(in, frame);
+                ++gameFrames;
+                if (initialized) backend->EndGameFrame(frame);
                 break;
             }
             default: // ReadVram, SnapshotVram: no state change

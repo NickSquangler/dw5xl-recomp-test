@@ -1,6 +1,7 @@
 // DW5XL fork, issue 101: see runtime/native/native_scene.h.
 #include "runtime/native/native_scene.h"
 #include "runtime/ps2_vu1.h"
+#include "runtime/gs/gs_backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -251,3 +252,15 @@ namespace ps2x::native
         return true;
     }
 } // namespace ps2x::native
+
+// Issue 103 step 1: the default backend hands the game's frame record to the fork's renderer
+void GSRasterBackend::EndGameFrame(const GSGameFrame &frame)
+{
+    ps2x::native::Scene::GameFrame f;
+    f.id = frame.id;
+    f.camera = frame.camera;
+    std::memcpy(f.screen, frame.screen, sizeof(f.screen));
+    std::memcpy(f.projection, frame.projection, sizeof(f.projection));
+    std::memcpy(f.viewport, frame.viewport, sizeof(f.viewport));
+    ps2x::native::Scene::pushGameFrame(f);
+}

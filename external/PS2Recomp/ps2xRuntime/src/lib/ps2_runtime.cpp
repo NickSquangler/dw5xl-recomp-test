@@ -782,7 +782,9 @@ namespace ps2x_dev
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
                                  "accepted=%llu refused=%llu (last at line %u) plain=%llu fallback=%llu groups=%llu drawCalls=%llu "
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
-                                 "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu\n",
+                                 "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu "
+                                 "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
+                                 "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
                                  (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
@@ -797,7 +799,12 @@ namespace ps2x_dev
                                  (unsigned long long)n.framesWithOneRecord.load(), (unsigned long long)n.framesWithMoreRecords.load(),
                                  (unsigned long long)n.recordsBeforeCharacters.load(), (unsigned long long)n.shadowMotion[0].load(),
                                  (unsigned long long)n.shadowMotion[1].load(), (unsigned long long)n.shadowMotion[2].load(),
-                                 (unsigned long long)n.shadowMotion[3].load());
+                                 (unsigned long long)n.shadowMotion[3].load(), (unsigned long long)n.framesCollected.load(),
+                                 (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
+                                 (unsigned long long)n.splitOther.load(), (unsigned long long)n.collectStops.load(),
+                                 (unsigned long long)n.collectedCalls.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
+                                 (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
+                                 (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
 
                     {
                         // issue 102 step 0: what still needs paraLLEl-GS (cumulative)

@@ -116,7 +116,17 @@ namespace ps2x::native
         // A2 step 2: shadow maps whose casters were moved by the camera's motion (found), or not (no shared piece of
         // ground, pieces disagreeing, a transform that does not invert)
         std::atomic<uint64_t> shadowMotion[4] = {};
-        std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
+        std::atomic<uint64_t> recordsBeforeCharacters{0};
+        // Issue 103 step 1, the frame queue: game frames collected whole (drawn after their record), collections
+        // ended early (a read of VRAM or a reset; a picture shown from pages the queued work writes; settings), the
+        // times collecting stopped for lack of records, and the calls held
+        std::atomic<uint64_t> framesCollected{0}, splitByRead{0}, splitByDisplay{0}, splitOther{0}, collectStops{0};
+        std::atomic<uint64_t> collectedCalls{0};
+        // shadow maps made from the drawn frame's own casters (collected frames; the others use the last frame's,
+        // moved by shadowMotion); collected frames whose record gave a rigid world-to-view with the batches'
+        // projection, or not; and whether a piece of ground was drawn in world coordinates (diagnostic)
+        std::atomic<uint64_t> shadowsFromThisFrame{0}, worldFromRecord{0}, worldNotFromRecord{0};
+        std::atomic<uint64_t> groundInWorld{0}, groundNotInWorld{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)

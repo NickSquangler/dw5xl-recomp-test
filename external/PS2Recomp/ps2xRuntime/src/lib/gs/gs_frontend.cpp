@@ -2120,6 +2120,12 @@ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
     return m_backend && m_backend->ClearFramebuffer(context, rgba);
 }
 
+void GS::endGameFrame(const GSGameFrame &frame)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_backend) m_backend->EndGameFrame(frame);
+}
+
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);

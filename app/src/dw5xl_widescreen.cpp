@@ -167,8 +167,15 @@ void recordGameFrame(const uint8_t *ram, PS2Runtime *runtime)
     std::memcpy(f.projection, ram + kProjection + offset, sizeof(f.projection));
     std::memcpy(f.viewport, ram + kViewport + offset, sizeof(f.viewport));
     if (!ps2x::native::Scene::drawNative()) return;
-    // In stream order: after every GS packet the game sent before this point (as the field scanout is queued)
-    auto queue = [runtime, f] { runtime->gifArbiter().submitCall([f] { ps2x::native::Scene::pushGameFrame(f); }); };
+    // In stream order: after every GS packet the game sent before this point (as the field scanout is queued).
+    // Issue 103 step 1: through the GS backend (recorded in GS recordings, ends the renderer's collected frame).
+    GSGameFrame g;
+    g.id = f.id;
+    g.camera = f.camera;
+    std::memcpy(g.screen, f.screen, sizeof(g.screen));
+    std::memcpy(g.projection, f.projection, sizeof(g.projection));
+    std::memcpy(g.viewport, f.viewport, sizeof(g.viewport));
+    auto queue = [runtime, g] { runtime->gifArbiter().submitCall([runtime, g] { runtime->gs().endGameFrame(g); }); };
     if (!ps2x::device::submitGsCall(runtime->memory(), queue))
         queue();
 }

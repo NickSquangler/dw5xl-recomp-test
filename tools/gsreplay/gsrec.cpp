@@ -53,7 +53,7 @@ namespace
             uint32_t header[2]{};
             if (std::fread(magic, 1u, 8u, m_file) != 8u || std::memcmp(magic, kMagic, 8u) != 0)
                 throw std::runtime_error(path + ": not a GS recording in format v2 (old v1 recordings are not comparable)");
-            if (std::fread(header, sizeof(header), 1u, m_file) != 1u || header[0] != kVersion)
+            if (std::fread(header, sizeof(header), 1u, m_file) != 1u || !supportedVersion(header[0]))
                 throw std::runtime_error(path + ": unsupported GS recording version");
         }
         ~RecFile()
@@ -200,6 +200,16 @@ namespace
                 uint32_t maxBytes = 0;
                 in.get(maxBytes);
                 flat("maxBytes", maxBytes);
+                break;
+            }
+            case Op::GameFrame:   // issue 103 (v4)
+            {
+                GSGameFrame frame;
+                getGameFrame(in, frame);
+                flat("id", frame.id);
+                uint32_t camera = static_cast<uint32_t>(frame.camera);
+                flat("camera", camera);
+                for (int i = 0; i < 16; ++i) flat(("screen" + std::to_string(i)).c_str(), frame.screen[i]);
                 break;
             }
             case Op::ReadVram:
