@@ -93,6 +93,9 @@ jobs:
         run: |
           python -c "import sys; assert sys.version_info >= (3, 11)"
           python -B -m unittest discover -s tools/tests -p test_audit_bindings.py -v
+      - name: Test the shine map tool (issue 108; synthetic atlases only)
+        shell: pwsh
+        run: python -B -W error::ResourceWarning -m unittest discover -s tools/tests -p test_shine_maps.py -v
       - uses: actions/download-artifact@v8
         with:
           name: windows-tests
