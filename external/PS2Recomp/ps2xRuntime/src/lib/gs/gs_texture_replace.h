@@ -30,6 +30,7 @@
 #include "gs_texture_pack.h"
 #include "image.hpp"
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -159,6 +160,15 @@ public:
         if (m_files.emplace(n, std::filesystem::path()).second && n.shine) ++m_shineFiles;
     }
 
+    // Issue 108 step 0, the shine census (PS2X_SHINE_CENSUS=<folder>): the images the characters are drawn with,
+    // counted per draw, with the palettes seen and whether a shine map serves them. <folder>/census.tsv is rewritten
+    // every 10 seconds and at exit (most drawn first); each image's texels (the first palette seen) go once to
+    // <folder>/<its name>.png, which tools/shine_maps.py reads to propose its shine map.
+    bool censusOn() const { return !m_censusFolder.empty(); }
+    void countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp);
+    bool writeCensus() const;
+    void setCensusFolderForTest(std::filesystem::path folder) { m_censusFolder = std::move(folder); }
+
     // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
     // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
     bool name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba = nullptr, uint64_t clamp = 0) const;
@@ -236,6 +246,33 @@ private:
     std::unordered_set<uint64_t> m_prefetchedFrom;                      // (session << 32 | position) already used
     std::unordered_set<TextureName, TextureNameHash> m_firstUsed;       // this session
     std::FILE *m_historyFile = nullptr;
+
+    // The shine census (countCharacterDraw): per image (named without its palette) its draws and palettes; the names
+    // of the draws' textures are kept until their memory changes (GSMemoryShadow::version), as the renderer does.
+    struct CensusImage
+    {
+        uint64_t draws = 0;
+        std::unordered_set<uint64_t> palettes;
+        TextureName first;   // the first palette's name (its texels were saved under it)
+    };
+    struct CensusName
+    {
+        uint64_t version = ~0ull;
+        bool ok = false;
+        TextureName name;
+    };
+    struct CensusKeyHash
+    {
+        size_t operator()(const std::array<uint64_t, 3> &k) const
+        {
+            return size_t(k[0] * 0x9E3779B97F4A7C15ull ^ k[1] * 0xC2B2AE3D27D4EB4Full ^ k[2]);
+        }
+    };
+    std::filesystem::path m_censusFolder;
+    std::unordered_map<TextureName, CensusImage, TextureNameHash> m_census;
+    std::unordered_map<std::array<uint64_t, 3>, CensusName, CensusKeyHash> m_censusNames;   // TEX0, TEXA, CLAMP
+    uint64_t m_censusDraws = 0, m_censusUnnamed = 0;
+    std::chrono::steady_clock::time_point m_censusWritten{};
 };
 
 } // namespace ps2x::gs

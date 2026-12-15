@@ -514,8 +514,12 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
 // x 120..200; one native draw starts the frame's ground passes. The floor right next to the box darkens; open floor
 // and the box's flat top stay as they are.
 // (also bounce light: gi with a red box)
-std::vector<uint32_t> occlusionFrame(bool on, bool gi = false)
+// Issue 105 (A1): view: the effect debug view (PS2X_EFFECT_VIEW) for this frame only
+using EffectView = ps2x::native::Scene::EffectView;
+std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view = EffectView::Off)
 {
+    struct ViewOff { ~ViewOff() { ps2x::native::Scene::setEffectView(EffectView::Off); } } viewOff;
+    ps2x::native::Scene::setEffectView(view);
     ps2x::native::Scene::setShadows(false);
     ps2x::native::Scene::setAmbientOcclusion(on && !gi);
     ps2x::native::Scene::setGlobalIllumination(on && gi);
@@ -592,6 +596,72 @@ void bounceChecks()
                 reddened, count, openChanged, topChanged);
     CHECK(reddened * 10u >= count * 9u);
     CHECK(openChanged == 0u && topChanged == 0u);
+}
+
+// Issue 105 (A1): the effect debug view on the floor-and-box scene above (floor at view depth 1000, the box's front
+// at 980, both facing the camera). depth: the frame's range 980..1000 near black to far white: the floor white, the
+// box black; normal: (0, 0, -1) everywhere flat, shown as 0.5 + 0.5 * n = (128, 128, 0); ao: the occlusion factor,
+// white on open floor and on the box top, darker at the box's foot; gi (red box): the gathered bounce times 16, black
+// on open floor, red beside the box. With the view off the picture is the passes' as before (the same frame before
+// and after a view, the checks of occlusionChecks and bounceChecks unchanged). Column 0 is left out: its left
+// neighbour is clamped to itself, so the passes find no normal there (red marker in the views; no effect today either).
+void effectViewChecks()
+{
+    const auto rgb = [](uint32_t c, int i) { return int((c >> (8 * i)) & 0xFFu); };
+    const auto near = [&](uint32_t c, int r, int g, int b) {
+        return std::abs(rgb(c, 0) - r) <= 1 && std::abs(rgb(c, 1) - g) <= 1 && std::abs(rgb(c, 2) - b) <= 1;
+    };
+    const auto region = [](const std::vector<uint32_t> &p, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, auto pred) {
+        uint32_t good = 0, all = 0;
+        for (uint32_t y = y0; y <= y1; ++y)
+            for (uint32_t x = x0; x <= x1; ++x) { ++all; good += pred(p[y * 256u + x]) ? 1u : 0u; }
+        return std::pair<uint32_t, uint32_t>(good, all);
+    };
+    const std::vector<uint32_t> aoBefore = occlusionFrame(true), giBefore = occlusionFrame(true, true);
+    if (aoBefore.empty() || giBefore.empty()) return;
+    for (uint32_t zpsm : {1u, 2u})   // Z24 and the game's 16-bit Z (the same Z values fit both)
+    {
+        g_zpsm = zpsm;
+        const std::vector<uint32_t> depth = occlusionFrame(true, false, EffectView::Depth);
+        const auto floorWhite = region(depth, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 255, 255, 255); });
+        const auto boxBlack = region(depth, 130, 190, 50, 140, [&](uint32_t c) { return near(c, 0, 0, 0); });
+        std::printf("effect view depth (Z%s): floor white %u/%u, box black %u/%u\n", zpsm == 2u ? "16" : "24",
+                    floorWhite.first, floorWhite.second, boxBlack.first, boxBlack.second);
+        CHECK(floorWhite.first == floorWhite.second);
+        CHECK(boxBlack.first == boxBlack.second);
+        const std::vector<uint32_t> normal = occlusionFrame(true, false, EffectView::Normal);
+        const auto flatFloor = region(normal, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 128, 128, 0); });
+        const auto flatBox = region(normal, 130, 190, 50, 140, [&](uint32_t c) { return near(c, 128, 128, 0); });
+        std::printf("effect view normal (Z%s): floor facing the camera %u/%u, box %u/%u\n", zpsm == 2u ? "16" : "24",
+                    flatFloor.first, flatFloor.second, flatBox.first, flatBox.second);
+        CHECK(flatFloor.first == flatFloor.second);
+        CHECK(flatBox.first == flatBox.second);
+    }
+    g_zpsm = 1u;
+    const std::vector<uint32_t> ao = occlusionFrame(true, false, EffectView::Occlusion);
+    const auto open = region(ao, 1, 60, 40, 150, [&](uint32_t c) { return near(c, 255, 255, 255); });
+    const auto top = region(ao, 150, 170, 80, 110, [&](uint32_t c) { return near(c, 255, 255, 255); });
+    const auto foot = region(ao, 106, 117, 70, 120, [&](uint32_t c) {
+        return rgb(c, 0) == rgb(c, 1) && rgb(c, 1) == rgb(c, 2) && rgb(c, 0) < 242; });   // grey, > 5 % occluded
+    std::printf("effect view ao: open floor white %u/%u, box top white %u/%u, box foot grey and darker %u/%u\n",
+                open.first, open.second, top.first, top.second, foot.first, foot.second);
+    CHECK(open.first == open.second && top.first == top.second);
+    CHECK(foot.first * 10u >= foot.second * 9u);
+    const std::vector<uint32_t> gi = occlusionFrame(true, true, EffectView::Bounce);
+    const auto dark = region(gi, 1, 40, 40, 150, [&](uint32_t c) { return near(c, 0, 0, 0); });
+    const auto red = region(gi, 100, 117, 70, 120, [&](uint32_t c) { return rgb(c, 0) >= 8 && rgb(c, 0) > 2 * rgb(c, 1); });
+    std::printf("effect view gi: open floor black %u/%u, beside the red box red %u/%u\n", dark.first, dark.second, red.first, red.second);
+    CHECK(dark.first == dark.second);
+    CHECK(red.first * 10u >= red.second * 9u);
+    // the view off again: the same pictures as before any view
+    CHECK(occlusionFrame(true) == aoBefore);
+    CHECK(occlusionFrame(true, true) == giBefore);
+    CHECK(ps2x::native::Scene::parseEffectView("ao") == EffectView::Occlusion &&
+          ps2x::native::Scene::parseEffectView("gi") == EffectView::Bounce &&
+          ps2x::native::Scene::parseEffectView("depth") == EffectView::Depth &&
+          ps2x::native::Scene::parseEffectView("normal") == EffectView::Normal &&
+          ps2x::native::Scene::parseEffectView(nullptr) == EffectView::Off &&
+          ps2x::native::Scene::parseEffectView("x") == EffectView::Off);
 }
 
 void occlusionChecks()
@@ -1642,6 +1712,7 @@ int main()
         cascadeChecks();      // issue 106
         occlusionChecks();
         bounceChecks();
+        effectViewChecks();   // issue 105 (A1)
         lineChecks();
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
