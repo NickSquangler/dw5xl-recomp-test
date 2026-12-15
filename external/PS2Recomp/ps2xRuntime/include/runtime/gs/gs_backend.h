@@ -57,14 +57,18 @@ public:
     // finished reads into `out`, first waiting for the read of field `waitForField` if it is not UINT64_MAX; reads of
     // fields after `maxField` stay for a later call (issue 023 fix 2: a frame shows exactly the field it was given).
     // Renderers without it return false and the window reads at host time (Present/PresentInto).
-    // Issue 101 A3.3: pictures go to the window on the GPU: `receiver` copies one into the window's image (window
-    // thread). Only when the window's Vulkan device is the same GPU (device and driver UUIDs); false: it keeps pixels.
-    virtual bool SetGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver,
-                                       const uint8_t deviceUuid[16], const uint8_t driverUuid[16])
+    // Issue 101 A3.3 / 103 step 2: pictures go to the window on the GPU: `receiver` copies one into the window's
+    // image (window thread). Only when the window presents on the renderer's own VkDevice (`windowDevice`, from
+    // VulkanShare()); false: it keeps pixels.
+    virtual bool SetGpuPictureReceiver(std::function<bool(struct GpuSharedPicture &)> receiver, uint64_t windowDevice)
     {
-        (void)receiver; (void)deviceUuid; (void)driverUuid;
+        (void)receiver; (void)windowDevice;
         return false;
     }
+
+    // Issue 103 step 2: the renderer's Vulkan context and queue lock, for a window that presents on the same device
+    // (gs_vulkan_share.h); null when the renderer has none to share.
+    virtual std::shared_ptr<struct GSVulkanShare> VulkanShare() { return {}; }
 
     virtual bool SubmitFieldScanout(const GSPresentationRequest &request)
     {

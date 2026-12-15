@@ -217,6 +217,13 @@ namespace
             return true;
         }
 
+        // Issue 103 step 2: the window may share the recorded renderer's device and take pictures on the GPU (what is
+        // recorded is the GS calls; presentation is not part of a recording's replay)
+        std::shared_ptr<GSVulkanShare> VulkanShare() override { return m_inner->VulkanShare(); }
+        bool SetGpuPictureReceiver(std::function<bool(GpuSharedPicture &)> receiver, uint64_t windowDevice) override
+        {
+            return m_inner->SetGpuPictureReceiver(std::move(receiver), windowDevice);
+        }
         bool CollectFieldScanouts(PresentationFrame &out, uint64_t waitForField, uint64_t maxField) override
         {
             return m_inner->CollectFieldScanouts(out, waitForField, maxField);

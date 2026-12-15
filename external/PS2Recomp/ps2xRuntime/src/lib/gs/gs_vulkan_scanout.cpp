@@ -19,17 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <unistd.h>
-#endif
 
 
 namespace
@@ -88,17 +77,6 @@ constexpr size_t kMaxStagedReads = 4u;
 // while the read is still staged or being copied would overwrite pixels the window has not copied yet).
 }   // namespace
 
-void closeGpuPictureHandle(Vulkan::ExternalHandle &handle)
-{
-#ifdef _WIN32
-    ::CloseHandle(handle.handle);
-    handle.handle = nullptr;
-#else
-    ::close(handle.handle);
-    handle.handle = -1;
-#endif
-}
-
 namespace
 {
 void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsScanoutState::RbSlot &slot)
@@ -155,7 +133,7 @@ void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsSc
     slot.fence.reset();
 }
 
-// Issue 101 A3.3: a shared picture of that size: a free one, else a new one with its memory exported.
+// Issue 101 A3.3 / 103 step 2: a picture for the window of that size: a free one, else a new one.
 std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, VulkanGsScanoutState &state, uint32_t w, uint32_t h)
 {
     for (size_t i = 0; i < state.freeShared.size(); ++i)
@@ -170,9 +148,6 @@ std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, V
     auto picture = std::make_shared<GpuSharedPicture>();
     picture->image = device.create_image(GpuSharedPicture::info(w, h));
     if (!picture->image)
-        return {};
-    picture->exported = picture->image->export_handle();
-    if (!picture->exported)
         return {};
     picture->width = w;
     picture->height = h;
@@ -511,15 +486,16 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     auto command = device.request_command_buffer();
     if (curSlot.shared)
     {
-        // The window's device reads it next (its queue: VK_QUEUE_FAMILY_EXTERNAL); old contents are not kept, so the
-        // image needs no transfer back first.
+        // The window reads it next on the same queue (issue 103 step 2), after this copy's fence; old contents are not
+        // kept.
         const Vulkan::Image &dst = *curSlot.shared->image;
         command->image_barrier(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         command->copy_image(dst, *shown, {0, 0, 0}, {0, 0, 0}, {width, height, 1},
                             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});
-        command->release_image_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        command->image_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                               VK_ACCESS_2_TRANSFER_READ_BIT);
     }
     else
     {

@@ -455,6 +455,8 @@ if(DW5XL_BUILD_TESTS)
                 target_link_libraries(dw5xl_host_window_test PRIVATE imgui)
                 add_test(NAME host_window_overlay COMMAND dw5xl_host_window_test overlay)
                 set_tests_properties(host_window_overlay PROPERTIES SKIP_RETURN_CODE 77)
+                add_test(NAME host_window_overlay_shared COMMAND dw5xl_host_window_test overlay-shared)   # issue 103 step 2
+                set_tests_properties(host_window_overlay_shared PROPERTIES SKIP_RETURN_CODE 77)
             endif()
         endif()
     endif()
