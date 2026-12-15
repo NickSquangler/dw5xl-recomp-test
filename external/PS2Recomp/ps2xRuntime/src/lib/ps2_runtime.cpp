@@ -2079,11 +2079,13 @@ bool PS2Runtime::initialize(const char *title)
             const bool vsyncOn = loadVsyncSetting(vsyncSource);
             const bool hiddenWindow = hidden && *hidden && *hidden != '0';
             std::fprintf(stderr, "[window] vsync %s (%s)\n", vsyncOn ? "on" : "off", vsyncSource);
-            // Issue 101 A3.2: PS2X_WINDOW=sdl opens the SDL3 window Vulkan presents to (no overlays yet: A3.4)
+            // Issue 101 A3: the SDL3 window Vulkan presents to is the default (owner 2026-12-15); PS2X_WINDOW=raylib
+            // opens raylib's OpenGL window instead
             const char *windowKind = std::getenv("PS2X_WINDOW");
+            const bool raylibWanted = windowKind && std::strcmp(windowKind, "raylib") == 0;
             bool sdlOpen = false;
 #ifdef PS2X_HAS_SDL_WINDOW
-            if (windowKind && std::strcmp(windowKind, "sdl") == 0)
+            if (!raylibWanted)
             {
                 ps2x::host::selectBackend(ps2x::host::Backend::Sdl);
                 sdlOpen = ps2x::host::openSdlWindow(title, HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, hiddenWindow);
@@ -2097,9 +2099,12 @@ bool PS2Runtime::initialize(const char *title)
                         ps2x::host::closeSdlWindow();
                         sdlOpen = false;
                     }
-                    // Issue 101 A3.3: pictures reach the window on the GPU (PS2X_GPU_PRESENT=0: from memory, A/B)
+                    // Issue 101 A3.3: pictures reach the window on the GPU (PS2X_GPU_PRESENT=0: from memory, A/B; also
+                    // with PS2X_WEAVE_TRACE, whose row profiles need every picture's pixels)
                     const char *gpuPresent = std::getenv("PS2X_GPU_PRESENT");
-                    if (g_sdlPresenter && !(gpuPresent && *gpuPresent == '0') && g_sdlPresenter->canImport())
+                    const char *weaveTrace = std::getenv("PS2X_WEAVE_TRACE");
+                    const bool pixelsWanted = (gpuPresent && *gpuPresent == '0') || (weaveTrace && *weaveTrace && *weaveTrace != '0');
+                    if (g_sdlPresenter && !pixelsWanted && g_sdlPresenter->canImport())
                     {
                         uint8_t deviceUuid[16], driverUuid[16];
                         g_sdlPresenter->deviceIds(deviceUuid, driverUuid);
@@ -2109,7 +2114,7 @@ bool PS2Runtime::initialize(const char *title)
                     }
                     else if (g_sdlPresenter)
                         std::fprintf(stderr, "[window:sdl] pictures from memory (%s)\n",
-                                     gpuPresent && *gpuPresent == '0' ? "PS2X_GPU_PRESENT=0" : "the window's device cannot import memory");
+                                     pixelsWanted ? "PS2X_GPU_PRESENT=0 or PS2X_WEAVE_TRACE" : "the window's device cannot import memory");
                 }
                 if (!sdlOpen)
                 {
@@ -2118,8 +2123,7 @@ bool PS2Runtime::initialize(const char *title)
                 }
             }
 #else
-            if (windowKind && std::strcmp(windowKind, "sdl") == 0)
-                std::fprintf(stderr, "[window] this build has no SDL window: raylib's window\n");
+            (void)raylibWanted;
 #endif
             if (!sdlOpen)
             {

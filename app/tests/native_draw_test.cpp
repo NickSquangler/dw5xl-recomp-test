@@ -563,6 +563,73 @@ void shadowChecks(bool building = false)
     CHECK(shadowed * 10u >= region * 9u);
     CHECK(changedFar == 0u);
 }
+// Issue 101 (perf): lines and points drawn natively (before, each went to paraLLEl-GS and wrote back every picture).
+// The same lines and points through paraLLEl-GS into A and natively into B, over a black buffer. Lines along an axis
+// and points must light the GS's pixels (a line's end may differ by one pixel: the GS leaves its last pixel out).
+// A slanted line is a smooth quad one pixel thick, not the GS's one-pixel staircase: it must cover every pixel the
+// GS lit and, where it crosses between rows, at most the neighbour too (and its ends, as above).
+void lineChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fbA = 0, fbB = 50;
+    const auto prims = [&](uint32_t fb, bool native) {
+        GSDrawState s = drawState(fb, 100);
+        s.context.test = 0;   // no Z
+        s.prim.iip = true;
+        const auto submit = [&](GSPrimType type, std::initializer_list<StripVertex> v) {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = type;
+            p.vertexCount = uint8_t(v.size());
+            size_t i = 0;
+            for (const StripVertex &x : v) p.vertices[i++] = gsVertex(x);
+            if (native) b.Submit(p); else oldSubmit(b, p);
+        };
+        submit(GS_PRIM_LINE, {{20, 30, 0, 200, 40, 40, 128}, {180, 30, 0, 200, 40, 40, 128}});      // across
+        submit(GS_PRIM_LINE, {{40, 60, 0, 40, 200, 40, 128}, {40, 150, 0, 40, 200, 40, 128}});      // down
+        submit(GS_PRIM_LINE, {{80, 60, 0, 40, 40, 200, 128}, {200, 170, 0, 200, 200, 40, 128}});    // slanted, two colours
+        for (int k = 0; k < 5; ++k) submit(GS_PRIM_POINT, {{float(100 + 7 * k), 120.0f, 0, 255, 255, 255, 128}});
+    };
+    prims(fbA, false);
+    prims(fbB, true);
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto lit = [&](uint32_t page, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return (w & 0xFFFFFFu) != 0u;
+    };
+    // the slanted line's box: x 78..202, y 58..172 (the others lie outside it)
+    const auto slanted = [](uint32_t x, uint32_t y) { return x >= 78 && x <= 202 && y >= 58 && y <= 172 && x > 45; };
+    uint32_t axisA = 0, axisB = 0, axisBoth = 0, slantA = 0, slantB = 0, slantMissed = 0, slantFar = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            const bool a = lit(fbA, x, y), nb = lit(fbB, x, y);
+            if (slanted(x, y))
+            {
+                slantA += a; slantB += nb; slantMissed += a && !nb;
+                if (nb && !a && !(y > 0 && lit(fbA, x, y - 1)) && !lit(fbA, x, y + 1)) ++slantFar;
+            }
+            else { axisA += a; axisB += nb; axisBoth += a && nb; }
+        }
+    std::printf("lines and points: along an axis and points: paraLLEl-GS %u pixels, native %u, both %u; slanted: GS %u, "
+                "native %u, GS pixels missed %u, native pixels not next to a GS pixel %u\n",
+                axisA, axisB, axisBoth, slantA, slantB, slantMissed, slantFar);
+    CHECK(axisA > 200u && slantA > 100u);
+    CHECK(axisBoth == axisA);           // every pixel the GS lit
+    CHECK(axisB <= axisA + 3u);         // and at most one more at each line's end
+    CHECK(slantMissed == 0u);
+    CHECK(slantFar <= 2u);              // only at its ends (the GS leaves its last pixel out)
+}
 } // namespace
 
 int main()
@@ -598,6 +665,7 @@ int main()
         shadowChecks(true);   // phase 3: buildings cast shadows too
         occlusionChecks();
         bounceChecks();
+        lineChecks();
     }
     std::printf("%s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;

@@ -6,6 +6,7 @@
 #include "gs_vulkan_scanout.h"
 #include "gs_texture_replace.h"
 #include "gs_native_renderer.h"
+#include "vulkan_pipeline_cache.h"
 #include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -14,6 +15,7 @@
 #include "context.hpp"
 #include "thread_id.hpp"
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -99,6 +101,16 @@ struct GSVulkanBackend::Impl
     // The player's anti-aliasing choice (F3): samples per output pixel, on top
     // of the samples the output scale needs to build the larger image.
     uint32_t requestedSamples = 1;
+    bool cacheLoaded = false;   // issue 101 (perf): the pipeline cache file is used (not on CPU Vulkan drivers)
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    bool cacheSavedEarly = false;
+    // A first save two minutes in: most of a session's shaders exist by then, and a crash later keeps them
+    void saveCacheEarly()
+    {
+        if (!cacheLoaded || cacheSavedEarly || std::chrono::steady_clock::now() - started < std::chrono::minutes(2)) return;
+        cacheSavedEarly = true;
+        ps2x::vulkan_cache::save(device, "vulkan-pipelines-renderer.bin");
+    }
     uint32_t maxAASamples() const
     {
         // Same device capability predicate used by the pinned renderer.
@@ -116,7 +128,10 @@ struct GSVulkanBackend::Impl
     }
     uint32_t effectiveSamples(uint32_t scale) const
     {
-        return std::min(requestedSamples * minSamplesFor(scale), maxAASamples());
+        // Issue 101 (perf): with NEW RENDERER on, paraLLEl-GS's picture is not what the window shows, so it keeps
+        // only the samples its output scale needs (anti-aliasing belongs to the new renderer, M3)
+        const uint32_t aa = ps2x::native::Scene::drawNative() ? 1u : requestedSamples;
+        return std::min(aa * minSamplesFor(scale), maxAASamples());
     }
     void flushIfDirty()
     {
@@ -162,6 +177,11 @@ struct GSVulkanBackend::Impl
                                     Vulkan::CONTEXT_CREATION_ENABLE_DESCRIPTOR_BUFFER_BIT)))
             throw std::runtime_error("Vulkan device creation failed");
         device.set_context(context);
+        if (!plainDescriptors)   // issue 101 (perf); not on CPU drivers (tests, tools)
+        {
+            ps2x::vulkan_cache::load(device, "vulkan-pipelines-renderer.bin");
+            cacheLoaded = true;
+        }
         // Keep enough Granite PerFrame contexts that a multi-flush field + 3-slot
         // async readback ring never wraps and blocks inside per_frame->begin() while
         // holding the GS device mutex.
@@ -201,6 +221,7 @@ struct GSVulkanBackend::Impl
     {
         Util::register_thread_index(0);
         gs.flush(); device.wait_idle();
+        if (cacheLoaded) ps2x::vulkan_cache::save(device, "vulkan-pipelines-renderer.bin");
         const char *stats = std::getenv("PS2X_STATS");
         if (stats && *stats && *stats != '0')
             std::fprintf(stderr, "[gs:vulkan] draws=%llu GPU scanouts=%llu CPU display conversions=%llu\n",
@@ -565,6 +586,8 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &c, uint32_t rgba)
 bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, PresentationFrame &out)
 {
     auto lock = m_impl->access(true, true); auto &p = *m_impl;
+    p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
+    p.saveCacheEarly();
     bool gpuScanout = false;
     bool updated = false;
     // The previous presentation's copied reads release their buffers here, under the device lock.
@@ -572,7 +595,8 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     try
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
-                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
+                        p.currentScale.load(std::memory_order_relaxed), p.dirty,
+                        p.aaSamples.load(std::memory_order_relaxed) > Impl::minSamplesFor(p.currentScale.load(std::memory_order_relaxed)),
                         &p.pictureSource, &p.vramReader);
         p.dirty = false;
         gpuScanout = true;
@@ -635,10 +659,13 @@ bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {
     // GS side, in order with the game's GS work (issue 023): reads the field the PS2 has just finished showing.
     auto lock = m_impl->access(true, true); auto &p = *m_impl;
+    p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
+    p.saveCacheEarly();
     try
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
-                        p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
+                        p.currentScale.load(std::memory_order_relaxed), p.dirty,
+                        p.aaSamples.load(std::memory_order_relaxed) > Impl::minSamplesFor(p.currentScale.load(std::memory_order_relaxed)),
                         &p.pictureSource, &p.vramReader);
     }
     catch (const std::exception &error)
@@ -712,7 +739,9 @@ void GSVulkanBackend::SetAASamples(uint32_t samples)
 
 uint32_t GSVulkanBackend::GetAASamples() const
 {
-    // Effective AA per output pixel (samples beyond what the output scale needs).
+    // Effective AA per output pixel (samples beyond what the output scale needs). With NEW RENDERER on: the choice,
+    // kept for when it is switched off (paraLLEl-GS then runs without it).
+    if (ps2x::native::Scene::drawNative()) return m_impl->requestedSamples;
     return std::max(1u, m_impl->aaSamples.load(std::memory_order_relaxed) /
                             Impl::minSamplesFor(m_impl->currentScale.load(std::memory_order_relaxed)));
 }

@@ -642,9 +642,13 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const GSDrawState &s = prims[0].state;
     const GSContext &c = s.context;
     const bool sprite = s.prim.type == GS_PRIM_SPRITE;
-    if (s.prim.type != GS_PRIM_TRIANGLE && s.prim.type != GS_PRIM_TRISTRIP && s.prim.type != GS_PRIM_TRIFAN && !sprite)
-        return refuse(__LINE__);   // points and lines
-    if (sprite && mesh) return refuse(__LINE__);
+    // Issue 101 (perf): lines and points are drawn here too (one PS2 pixel wide, as quads): before, each went to
+    // paraLLEl-GS with a write-back of every picture (thousands a second at battle starts in the owner's log)
+    const bool line = s.prim.type == GS_PRIM_LINE || s.prim.type == GS_PRIM_LINESTRIP;
+    const bool point = s.prim.type == GS_PRIM_POINT;
+    const bool quad = sprite || line || point;   // made of two triangles each
+    const uint32_t primVertices = sprite || line ? 2u : point ? 1u : 3u;
+    if (quad && mesh) return refuse(__LINE__);
     const auto sameContext = [](const GSContext &a, const GSContext &b) {   // field by field: padding may differ
         return a.frame.fbp == b.frame.fbp && a.frame.fbw == b.frame.fbw && a.frame.psm == b.frame.psm &&
                a.frame.fbmsk == b.frame.fbmsk && a.zbuf.zbp == b.zbuf.zbp && a.zbuf.psm == b.zbuf.psm &&
@@ -657,7 +661,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     for (size_t i = 0; i < count; ++i)   // one state for the whole batch
     {
         const GSPrimitiveBatch &t = prims[i];
-        if (t.vertexCount != (sprite ? 2u : 3u)) return refuse(__LINE__);
+        if (t.vertexCount != primVertices) return refuse(__LINE__);
         if (i && (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme || t.state.prim.abe != s.prim.abe ||
                   t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip))
             return refuse(__LINE__);
@@ -947,7 +951,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
     const bool ps2 = !mesh || usePs2Positions();
-    d.vertices.reserve(count * (sprite ? 6u : 3u));
+    d.vertices.reserve(count * (quad ? 6u : 3u));
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
     const auto bound = [&](double x, double y) {
         lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
@@ -979,6 +983,50 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 const double y0 = std::min(a.y, b.y) - ofy, y1 = std::max(a.y, b.y) - ofy;
                 lo[0] = std::min(lo[0], int32_t(std::ceil(x0 - 0.5))); lo[1] = std::min(lo[1], int32_t(std::ceil(y0 - 0.5)));
                 hi[0] = std::max(hi[0], int32_t(std::ceil(x1 - 0.5)) - 1); hi[1] = std::max(hi[1], int32_t(std::ceil(y1 - 0.5)) - 1);
+            }
+            continue;
+        }
+        if (line || point)
+        {
+            // A line: a quad one pixel wide along it (colour along it with Gouraud, else the second vertex's); a
+            // point: the pixel it lands on.
+            // (pixel p spans p .. p+1 here, so the quad runs through pixel centres: +0.5)
+            const GSVertex &a = tri.vertices[0], &b = line ? tri.vertices[1] : tri.vertices[0];
+            double ax = a.x - ofx + 0.5, ay = a.y - ofy + 0.5, bx = b.x - ofx + 0.5, by = b.y - ofy + 0.5;
+            double nx = 0.0, ny = 0.0;
+            if (point)
+            {
+                ax = std::floor(ax - 0.5) + 0.5; bx = ax;   // the pixel it lands on, whole
+                ay = std::floor(ay - 0.5); by = ay + 1.0;
+                nx = 0.5; ny = 0.0;
+            }
+            else
+            {
+                // one pixel thick across its minor axis, as the GS steps it (one pixel per step along the major axis)
+                const double dx = bx - ax, dy = by - ay;
+                if (std::abs(dx) < 1e-6 && std::abs(dy) < 1e-6) continue;
+                if (std::abs(dx) >= std::abs(dy)) { nx = 0.0; ny = 0.5; }
+                else { nx = 0.5; ny = 0.0; }
+            }
+            const GSVertex &flatColor = b;   // flat shading: the last vertex's colour, as the GS does
+            const GSVertex *ends[2] = {&a, &b};
+            const double ex[2] = {ax, bx}, ey[2] = {ay, by};
+            const int corner[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}};   // [end][side]
+            for (const auto &k : corner)
+            {
+                const GSVertex &pv = *ends[k[0]];
+                const GSVertex &col = s.prim.iip ? pv : flatColor;
+                Vertex v{};
+                const double side = k[1] ? 1.0 : -1.0;
+                const double x = ex[k[0]] + nx * side, y = ey[k[0]] + ny * side;
+                v.pos[0] = float(x); v.pos[1] = float(y);
+                v.pos[2] = float(std::clamp(double(pv.z), 0.0, zmax) / 4294967296.0);
+                v.color[0] = col.r; v.color[1] = col.g; v.color[2] = col.b; v.color[3] = col.a;
+                if (s.prim.fst) { v.stqf[0] = pv.u; v.stqf[1] = pv.v; v.stqf[2] = 1.0f; }
+                else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
+                v.stqf[3] = pv.fog / 255.0f;
+                bound(x, y);
+                d.vertices.push_back(v);
             }
             continue;
         }

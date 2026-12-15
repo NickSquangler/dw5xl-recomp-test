@@ -3,6 +3,7 @@
 #include "wsi.hpp"
 #include "device.hpp"
 #include "../gs/gs_gpu_picture.h"
+#include "../gs/vulkan_pipeline_cache.h"
 #include <map>
 #include <unordered_map>
 #include "runtime/host_window.h"
@@ -16,6 +17,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -67,6 +69,7 @@ struct SdlPresenter::Impl
     Vulkan::Program *program = nullptr;
     Vulkan::ImageHandle picture;
     bool vsync = true;
+    bool pipelineCache = false;
     std::map<uint64_t, Vulkan::ImageHandle> imported;   // A3.3: the renderer's shared pictures, by id
     // A3.4: ImGui (overlays, PC SETTINGS, the F1 panel) drawn over the picture
     SDL_Window *window = nullptr;
@@ -219,7 +222,11 @@ SdlPresenter::~SdlPresenter()
         g_impl = nullptr;
     }
 #endif
-    if (impl && impl->program) impl->wsi.get_device().wait_idle();
+    if (impl && impl->program)
+    {
+        impl->wsi.get_device().wait_idle();
+        if (impl->pipelineCache) ps2x::vulkan_cache::save(impl->wsi.get_device(), "vulkan-pipelines-window.bin");
+    }
 }
 
 bool SdlPresenter::init(SDL_Window *window, bool vsync)
@@ -238,6 +245,9 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
         return false;
     }
     auto &device = impl->wsi.get_device();
+    const char *software = std::getenv("PS2X_ALLOW_SOFTWARE_VULKAN");
+    impl->pipelineCache = !(software && software[0] == '1');   // not for tests and tools on CPU drivers
+    if (impl->pipelineCache) ps2x::vulkan_cache::load(device, "vulkan-pipelines-window.bin");   // issue 101 (perf)
     Vulkan::ResourceLayout vl{}, fl{};
     vl.push_constant_size = 8;
     fl.sets[0].sampled_image_mask = 1u;
