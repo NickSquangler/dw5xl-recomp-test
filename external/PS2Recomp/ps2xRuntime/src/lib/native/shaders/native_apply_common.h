@@ -18,7 +18,27 @@ layout(push_constant) uniform Registers
 	float ao_radius, ao_strength;       // native_ao.comp
 	float gi_radius, gi_strength;       // native_gi.comp
 	uint gi_step;                       // 0: gather the bounce light into the scratch buffer, 1: add it
+	uint view;                          // DW5XL-DEBUG issue 105: the debug view (0 off; 1 ao, 2 gi, 3 depth, 4 normal)
+	uint view_step;                     // native_ao.comp in a view: 0 measure (counters only), 1 write the view
 } registers;
+
+// DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): counters of the debug view, filled while a view is on (never read or
+// written otherwise); the renderer prints them ([effect:view]). Indices as in gs_native_renderer.cpp (ViewStat).
+layout(std430, set = 0, binding = 5) buffer ViewStats { uint v[]; } stats;
+const uint kDepthMin = 0u, kDepthMax = 1u, kZMin = 2u, kZMax = 3u, kPixels = 4u, kWithDepth = 5u;
+const uint kEqualX = 6u, kPairsX = 7u, kEqualY = 8u, kPairsY = 9u, kDegenerate = 10u;
+const uint kNormalY = 11u, kNormalX = 12u, kNormalZ = 13u;
+const uint kAoSamples = 14u, kAoNoDepth = 15u, kAoOccluded = 16u, kAoPixels = 17u, kAoSum = 18u, kAoBins = 19u;   // 16 bins
+const uint kGiSamples = 35u, kGiHits = 36u, kGiInRange = 37u, kGiFacing = 38u, kGiPixels = 39u, kGiVisible = 40u;
+const uint kGiMax = 41u, kGiSum = 42u, kGiBins = 43u;   // 16 bins
+const uint kGiChanged = 59u, kAoChanged = 60u;          // pixels whose 8-bit colour the pass would change
+const uint kViewStats = 64u;
+// would the 8-bit picture change from c to e?
+bool changes8(vec3 c, vec3 e) { return any(notEqual(uvec3(c * 255.0 + 0.5), uvec3(clamp(e, 0.0, 1.0) * 255.0 + 0.5))); }
+const float kBounceViewScale = 16.0;    // the gi view shows the gathered bounce times this
+// log2 bins of an amount: bin k holds [2^k, 2^(k+1)) / 512 (bin 0 also everything below 2/512; 1/255 falls in bin 1)
+uint log_bin(float a) { return uint(clamp(floor(log2(max(a, 1e-9) * 512.0)), 0.0, 15.0)); }
+vec4 view_marker(bool hasDepth) { return hasDepth ? vec4(0.3, 0.0, 0.0, 1.0) : vec4(0.0, 0.0, 0.25, 1.0); }   // red: no normal; blue: no depth
 
 vec2 gs_position(ivec2 X) { return vec2(X) / vec2(registers.kx, registers.ky); }
 ivec2 picture_pixel(vec2 gs) { return ivec2(floor(gs * vec2(registers.kx, registers.ky) + 0.5)); }

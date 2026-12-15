@@ -735,6 +735,8 @@ void GS::submitFieldScanout(const GSPresentationRequest &captured)
         // Issue 023 step 2K: the field the displayed buffer's picture was drawn for (read circuit 1 when enabled).
         const uint64_t dispfb = (captured.pmode & 1u) ? captured.dispfb1 : captured.dispfb2;
         request.fieldTarget = int8_t(m_pictureTarget[dispfb & 0x1FFu]) - 1;
+        // Issue 103 A1: the same as of the last frame record, for the frame queue (the renderer has drawn up to it)
+        request.fieldTargetAtRecord = int8_t(m_pictureTargetAtRecord[dispfb & 0x1FFu]) - 1;
     }
 
     // Issue 023 step 2R: when the game made no new picture during this field (no GS write touched the displayed
@@ -2123,6 +2125,7 @@ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 void GS::endGameFrame(const GSGameFrame &frame)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_pictureTargetAtRecord = m_pictureTarget;   // issue 103 A1: what the frame queue's renderer has at this record
     if (m_backend) m_backend->EndGameFrame(frame);
 }
 

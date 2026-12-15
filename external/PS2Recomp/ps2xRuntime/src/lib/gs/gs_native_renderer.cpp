@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace
 {
@@ -121,8 +122,18 @@ struct ApplyPush
     float aoRadius, aoStrength;
     float giRadius, giStrength;
     uint32_t giStep;
+    uint32_t view, viewStep;   // DW5XL-DEBUG issue 105: the effect debug view (0 off), native_ao.comp's step
 };
-static_assert(sizeof(ApplyPush) == 68, "ApplyPush must match native_apply_common.h");
+static_assert(sizeof(ApplyPush) == 76, "ApplyPush must match native_apply_common.h");
+// DW5XL-DEBUG issue 105 (A1): the effect view's counters (native_apply_common.h kDepthMin ...), uints
+enum ViewStat : uint32_t
+{
+    VDepthMin = 0, VDepthMax, VZMin, VZMax, VPixels, VWithDepth, VEqualX, VPairsX, VEqualY, VPairsY, VDegenerate,
+    VNormalY, VNormalX, VNormalZ, VAoSamples, VAoNoDepth, VAoOccluded, VAoPixels, VAoSum, VAoBins,
+    VGiSamples = 35, VGiHits, VGiInRange, VGiFacing, VGiPixels, VGiVisible, VGiMax, VGiSum, VGiBins,
+    VGiChanged = 59, VAoChanged, VCount = 64
+};
+constexpr float kBounceViewScale = 16.0f;   // native_apply_common.h
 // The shadow uniform block (native_draw.frag, native_shadow_apply.comp): rows, then strength, ground bias, texel,
 // character bias.
 struct ShadowBlock
@@ -132,16 +143,17 @@ struct ShadowBlock
 };
 constexpr uint32_t kShadowSize = 2048;
 
-// The effect passes: 0 the picture (storage image), 1 its depth, 2 the shadow block, 3 the shadow map, 4 scratch.
+// The effect passes: 0 the picture (storage image), 1 its depth, 2 the shadow block, 3 the shadow map, 4 scratch,
+// 5 the effect view's counters (issue 105).
 ResourceLayout effectsLayout()
 {
     ResourceLayout l{};
     l.sets[0].storage_image_mask = 1u;
     l.sets[0].sampled_image_mask = 2u | 8u;
     l.sets[0].uniform_buffer_mask = 4u;
-    l.sets[0].storage_buffer_mask = 16u;
+    l.sets[0].storage_buffer_mask = 16u | 32u;
     l.sets[0].fp_mask = 1u | 2u | 8u;
-    for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
+    for (int i = 0; i < 6; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(ApplyPush);
     return l;
 }
@@ -213,6 +225,13 @@ uint64_t tex0Bits(const GSTex0Reg &t)
            (uint64_t(t.csm) << 55) | (uint64_t(t.csa) << 56);
 }
 uint64_t texaBits(const GSTexaReg &t) { return t.ta0 | (uint64_t(t.aem) << 15) | (uint64_t(t.ta1) << 32); }
+// DW5XL-DEBUG issue 103 A2: PS2X_WRITEBACK_TRACE=1 logs every picture written back ([writeback]: who asked, the
+// picture, the record dw5xl_gsrender replays) and every draw whose texture asks for one ([writeback:texture])
+bool writeBackTrace()
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_WRITEBACK_TRACE"); return v && *v && *v != '0'; }();
+    return on;
+}
 } // namespace
 
 namespace ps2x::gs
@@ -273,6 +292,7 @@ struct NativeRenderer::Impl
     Program *texDecode = nullptr;   // issue 103 step 3
     ImageHandle shadowMap;
     BufferHandle scratch;
+    BufferHandle viewStats;   // DW5XL-DEBUG issue 105: the effect view's counters (bound to every effect pass)
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     SamplerHandle filtered[5];         // M2: trilinear HD-texture samplers with 1, 2, 4, 8, 16 anisotropic taps
 
@@ -522,8 +542,13 @@ struct NativeRenderer::Impl
         ++native::counters().pictureLoads;
     }
     // the picture -> VRAM (every sample from the high-resolution pixel at its point, and the single-rate resolve)
-    void storeSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s)
+    void storeSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s, uint32_t reason)
     {
+        if (writeBackTrace())
+            std::fprintf(stderr, "[writeback] reason=%s rec=%llu fb=%u/%u/%02x z=%d/%02x size=%ux%u\n",
+                         native::kWriteBackNames[std::min<uint32_t>(reason, native::Counters::WbOther)],
+                         (unsigned long long)native::counters().replayRecord.load(), s.fbp * 32u, s.fbw, s.fpsm,
+                         s.zbp == ~0u ? -1 : int(s.zbp * 32u), s.zpsm, s.pw, s.ph);
         const VkDeviceSize plane = VkDeviceSize(s.W) * s.H * 4u;
         ensureScratch(plane * 2u);
         VkBufferImageCopy copy{};
@@ -546,6 +571,7 @@ struct NativeRenderer::Impl
         s.dirty = false;
         stampPages(s.pages);   // issue 103: VRAM under the picture changed (cached textures there decode again)
         ++native::counters().pictureStores;
+        ++native::counters().writeBacks[std::min<uint32_t>(reason, native::Counters::WbOther)];
     }
     // The HD replacements of the queued draws: one bindless array per group, a draw's state holds its index
     std::vector<ImageHandle> hdImages;
@@ -608,6 +634,14 @@ struct NativeRenderer::Impl
         const uint32_t white = ~0u;
         ImageInitialData init{&white, 0, 0};
         blank = device.create_image(ImageCreateInfo::immutable_2d_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM), &init);
+        {
+            // DW5XL-DEBUG issue 105: the effect view's counters (bound to every effect pass, used only by the view)
+            BufferCreateInfo info{};
+            info.size = VCount * 4u;
+            info.domain = BufferDomain::Device;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            viewStats = device.create_buffer(info);
+        }
         bindless.set_bindless_resource_type(BindlessResourceType::Image);
         bindless.reserve_max_resources_per_pool(64, 4096);
     }
@@ -678,7 +712,10 @@ struct NativeRenderer::Impl
 };
 
 NativeRenderer::NativeRenderer(Vulkan::Device &device) : m_impl(std::make_unique<Impl>(device)) {}
-NativeRenderer::~NativeRenderer() = default;
+NativeRenderer::~NativeRenderer()
+{
+    if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
+}
 
 bool NativeRenderer::textureCache() { return textureCacheOn(); }
 void NativeRenderer::setTextureCache(bool on) { g_textureCache.store(on ? 1 : 0, std::memory_order_relaxed); }
@@ -732,6 +769,7 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     const float cam[6] = {mesh.camera.fx, mesh.camera.fy, mesh.camera.cx, mesh.camera.cy, mesh.camera.za, mesh.camera.zb};
     std::memcpy(m_shadow.camera, cam, sizeof(cam));
     m_shadow.ao = ao;
+    m_shadow.view = int(native::Scene::effectView());
     m_shadow.groundPending = true;
     if (!shadows) return;
     float L[3] = {mesh.light[0], mesh.light[1], mesh.light[2]};
@@ -1294,7 +1332,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (character && !m_frameBuilt)
     {
         const bool shadows = native::Scene::shadows() && !m_shadowCasters.empty();
-        const bool ao = native::Scene::ambientOcclusion(), gi = native::Scene::globalIllumination();
+        // DW5XL-DEBUG issue 105: an effect view runs the passes whatever their settings
+        const bool view = native::Scene::effectView() != native::Scene::EffectView::Off;
+        const bool ao = native::Scene::ambientOcclusion() || view, gi = native::Scene::globalIllumination() || view;
         if (!m_draws.empty() && (shadows || ao || gi))
         {
             native::counters().endReason = 1u;
@@ -1551,6 +1591,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             st.maxColor[k] = mesh->maxColor[k];
         }
     }
+    // Issue 108 step 0: the shine census (PS2X_SHINE_CENSUS) counts the textures characters are drawn with
+    if ((flags & 1u) && character && !readsPicture && textures && textures->censusOn())
+        textures->countCharacterDraw(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
     // Specular highlights: a character's texture with a shine map (textures/<serial>/replacements/<name>.spec.png)
     // gets a highlight from the program's light (flag 26; the map's index and the strength in pad[1])
     if ((flags & 1u) && (flags & (1u << 16)) && character && !readsPicture && native::Scene::specular() && textures &&
@@ -1725,7 +1768,44 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     {
         native::counters().endReason = 0u;
         m_writeBackPages |= m_dirtyPages & texPages;   // only the pictures this texture lies under
+        if (writeBackTrace())   // DW5XL-DEBUG issue 103 A2
+        {
+            const std::bitset<512> under = m_dirtyPages & texPages;
+            int first = -1, last = -1;
+            for (int i = 0; i < 512; ++i) if (under[i]) { if (first < 0) first = i; last = i; }
+            std::fprintf(stderr, "[writeback:texture] rec=%llu prim=%s fst=%d fb=%u/%u/%02x tex=%u/%u/%02x tw=%u th=%u "
+                         "cbp=%u/%02x pages=%d..%d (%zu) rect=%d,%d-%d,%d\n",
+                         (unsigned long long)native::counters().replayRecord.load(), primName(s.prim.type), int(s.prim.fst),
+                         c.frame.fbp * 32u, c.frame.fbw, unsigned(c.frame.psm), c.tex0.tbp0, c.tex0.tbw,
+                         unsigned(c.tex0.psm), 1u << c.tex0.tw, 1u << c.tex0.th, c.tex0.cbp, unsigned(c.tex0.cpsm),
+                         first, last, under.count(), rect[0], rect[1], rect[2], rect[3]);
+        }
         return Add::Flush;
+    }
+
+    // ... or draws into VRAM under a newer picture of another buffer (other base, width or format over the same
+    // pages)? Its own picture would load stale pixels from VRAM: the other picture is written back first (issue 103
+    // A2: before, the window's per-frame write-back of every picture hid this case).
+    if (m_dirtyPages.any())
+    {
+        std::bitset<512> drawPages;
+        const uint32_t rw = uint32_t(rect[2] - rect[0] + 1), rh = uint32_t(rect[3] - rect[1] + 1);
+        markPages(drawPages, c.frame.fbp * 32u, c.frame.fbw, fpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+        if (zUsed || zWrite)
+            markPages(drawPages, c.zbuf.zbp * 32u, c.frame.fbw, zpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+        if ((m_dirtyPages & drawPages).any())
+        {
+            std::bitset<512> others;
+            for (const Impl::Surface &o : m_impl->surfaces)
+                if (o.dirty && !(o.fbp == c.frame.fbp && o.fbw == c.frame.fbw && o.fpsm == fpsm)) others |= o.pages;
+            if ((others & drawPages).any())
+            {
+                native::counters().endReason = 0u;
+                m_targetWriteBackPages |= others & drawPages;
+                m_targetKeep = {c.frame.fbp, c.frame.fbw, fpsm, 0u, 0u};
+                return Add::Flush;
+            }
+        }
     }
 
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
@@ -1841,12 +1921,12 @@ void NativeRenderer::collectGpuTimes()
 }
 
 // a picture written back to VRAM, timed (DW5XL-DEBUG issue 103 perf: the "write-back" share)
-void NativeRenderer::storeTimed(const void *nativePass, void *surface)
+void NativeRenderer::storeTimed(const void *nativePass, void *surface, uint32_t reason)
 {
     const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
     GpuMarks marks{};
     if (gpuTimes()) marks.t[4] = pass.cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-    m_impl->storeSurface(*pass.cmd, pass, *static_cast<Impl::Surface *>(surface));
+    m_impl->storeSurface(*pass.cmd, pass, *static_cast<Impl::Surface *>(surface), reason);
     if (!gpuTimes()) return;
     marks.t[5] = pass.cmd->write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     marks.period = pass.cmd->get_device().get_gpu_properties().limits.timestampPeriod;
@@ -1854,18 +1934,71 @@ void NativeRenderer::storeTimed(const void *nativePass, void *surface)
     m_gpuMarks.push_back(std::move(marks));
 }
 
+// DW5XL-DEBUG issue 105 (A1): prints the effect view's counters of the frames the GPU has finished (wait: all of them,
+// after the device is idle). One line per frame for the first 8 frames, then every 50th.
+void NativeRenderer::collectViewStats(bool wait)
+{
+    if (wait) m_impl->device.wait_idle();
+    while (!m_viewReadbacks.empty())
+    {
+        ViewReadback &rb = m_viewReadbacks.front();
+        if (!wait && rb.done && !rb.done->is_signalled())
+        {
+            if (m_viewReadbacks.size() < 64) break;   // never resolved: drop the oldest
+            m_viewReadbacks.pop_front();
+            continue;
+        }
+        const auto *v = static_cast<const uint32_t *>(m_impl->device.map_host_buffer(*rb.buffer, MEMORY_ACCESS_READ_BIT));
+        uint32_t u[VCount] = {};
+        if (v)
+        {
+            std::memcpy(u, v, sizeof(u));
+            std::memcpy(m_lastViewStats.data(), u, sizeof(u));
+        }
+        if (v && (rb.frame < 8u || rb.frame % 50u == 0u))
+        {
+            const auto f = [](uint32_t bits) { float x; std::memcpy(&x, &bits, 4); return x; };
+            const auto pct = [](uint64_t a, uint64_t b) { return b ? 100.0 * double(a) / double(b) : 0.0; };
+            std::string aoBins, giBins;
+            for (int i = 0; i < 16; ++i)
+            {
+                aoBins += (i ? "," : "") + std::to_string(u[VAoBins + i]);
+                giBins += (i ? "," : "") + std::to_string(u[VGiBins + i]);
+            }
+            const uint32_t depth = u[VWithDepth], normals = u[VNormalX] + u[VNormalY] + u[VNormalZ];
+            std::fprintf(stderr,
+                "[effect:view] view=%s frame=%llu picture=%ux%u k=%.2fx%.2f pixels=%u depth=%u (%.1f %%) gsZ=%u..%u "
+                "viewDepth=%.2f..%.2f (depth view: near black, far white) equalZ x=%.1f %% y=%.1f %% noNormal=%u "
+                "normals up/down=%.1f %% sideways=%.1f %% facing=%.1f %%\n"
+                "[effect:view]   ao: darkened=%u (%.1f %% of depth) changed8bit=%u mean=%.4f samples=%u noDepth=%.1f %% "
+                "occluded=%.1f %% bins(log2,1/512..)=%s\n"
+                "[effect:view]   gi: nonzero=%u pastCutoff=%u changed8bit=%u max=%.5f mean=%.5f samples=%u hits=%.1f %% "
+                "inRange=%.1f %% facing=%.1f %% bins(log2,1/512..)=%s; gi view scale x%.0f\n",
+                native::Scene::effectViewName(native::Scene::EffectView(rb.view)), (unsigned long long)rb.frame,
+                rb.width, rb.height, rb.kx, rb.ky, u[VPixels], depth, pct(depth, u[VPixels]),
+                depth ? u[VZMin] : 0u, u[VZMax], depth ? f(u[VDepthMin]) : 0.0f, f(u[VDepthMax]),
+                pct(u[VEqualX], u[VPairsX]), pct(u[VEqualY], u[VPairsY]), u[VDegenerate],
+                pct(u[VNormalY], normals), pct(u[VNormalX], normals), pct(u[VNormalZ], normals),
+                u[VAoPixels], pct(u[VAoPixels], depth), u[VAoChanged], u[VAoPixels] ? double(u[VAoSum]) / 1e4 / u[VAoPixels] : 0.0,
+                u[VAoSamples], pct(u[VAoNoDepth], u[VAoSamples]), pct(u[VAoOccluded], u[VAoSamples]), aoBins.c_str(),
+                u[VGiPixels], u[VGiVisible], u[VGiChanged], double(f(u[VGiMax])),
+                u[VGiPixels] ? double(u[VGiSum]) / 1e5 / u[VGiPixels] : 0.0, u[VGiSamples],
+                pct(u[VGiHits], u[VGiSamples]), pct(u[VGiInRange], u[VGiSamples]), pct(u[VGiFacing], u[VGiSamples]),
+                giBins.c_str(), double(kBounceViewScale));
+        }
+        if (v) m_impl->device.unmap_host_buffer(*rb.buffer, MEMORY_ACCESS_READ_BIT);
+        m_viewReadbacks.pop_front();
+    }
+}
+
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
+    if (!m_viewReadbacks.empty()) collectViewStats(false);
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {
-        if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM
-        {
-            const std::bitset<512> pages = m_writeBackPages;
-            m_writeBackPages.reset();
-            writeBackPages(gs, pages);
-        }
+        writeBackAsked(gs);   // a draw waits for a picture to reach VRAM
         return;
     }
     ++m_stats.groups;
@@ -1914,7 +2047,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         const uint32_t zbp = t.zbp != ~0u ? t.zbp : s.zbp, zpsm = t.zbp != ~0u ? t.zpsm : s.zpsm;
         if (s.color && (s.W != W || s.H != H || s.kx != kx || s.ky != ky || s.zbp != zbp || s.zpsm != zpsm))
         {
-            if (s.dirty) impl.storeSurface(cmd, pass, s);
+            if (s.dirty) impl.storeSurface(cmd, pass, s, native::Counters::WbResize);
             s.valid = false;
         }
         if (!s.color || s.W != W || s.H != H)
@@ -1978,12 +2111,53 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
             cmd.set_texture(0, 3, (m_shadow.valid ? impl.shadowMap : impl.blank)->get_view(), StockSampler::NearestClamp);
             cmd.set_storage_buffer(0, 4, *impl.scratch);
+            cmd.set_storage_buffer(0, 5, *impl.viewStats);
             cmd.push_constants(&ap, 0, sizeof(ap));
             cmd.dispatch(gx, gy, 1u);
             fullBarrier();
         };
         if (ground) impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
-        if (ground && m_shadow.gi)
+        const bool viewing = ground && m_shadow.view != 0;
+        if (viewing)
+        {
+            // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the picture gets one pass's own result instead of the
+            // passes: counters cleared (minima at their largest), occlusion measured, the bounce light gathered, then
+            // the view written; the counters are copied out and printed when the GPU has them ([effect:view])
+            cmd.fill_buffer(*impl.viewStats, 0u);
+            cmd.fill_buffer(*impl.viewStats, 0x7F800000u, VDepthMin * 4u, 4u);   // +infinity
+            cmd.fill_buffer(*impl.viewStats, ~0u, VZMin * 4u, 4u);
+            fullBarrier();
+            ap.view = uint32_t(m_shadow.view);
+            ap.viewStep = 0;
+            effect(impl.ao);
+            ap.giStep = 0;
+            effect(impl.gi);
+            ap.viewStep = 1;
+            if (m_shadow.view == int(native::Scene::EffectView::Bounce))
+            {
+                ap.giStep = 1;
+                effect(impl.gi);
+            }
+            else
+                effect(impl.ao);
+            ap.view = 0;
+            ap.viewStep = 0;
+            ap.giStep = 0;
+            BufferCreateInfo rinfo{};
+            rinfo.size = VCount * 4u;
+            rinfo.domain = BufferDomain::CachedHost;
+            rinfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            ViewReadback rb;
+            rb.buffer = impl.device.create_buffer(rinfo);
+            cmd.copy_buffer(*rb.buffer, *impl.viewStats);
+            cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+            rb.done = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            rb.view = m_shadow.view;
+            rb.width = s.W; rb.height = s.H; rb.kx = s.kx; rb.ky = s.ky;
+            rb.frame = m_viewFrames++;
+            m_viewReadbacks.push_back(std::move(rb));
+        }
+        if (ground && m_shadow.gi && !viewing)
         {
             // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
             ap.giStep = 0;
@@ -1992,7 +2166,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             effect(impl.gi);
             ++m_stats.giFrames;
         }
-        if (ground && m_shadow.ao)
+        if (ground && m_shadow.ao && !viewing)
         {
             // ambient occlusion, from the depth (before the shadows: they darken it further)
             effect(impl.ao);
@@ -2029,8 +2203,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.end_render_pass();
             fullBarrier();
             if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-            // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map
-            effect(impl.shadowApply);
+            // 0b. the ground: every pixel drawn so far, through its depth, against the shadow map (not under an
+            // effect view, issue 105: the picture shows that pass alone)
+            if (!viewing) effect(impl.shadowApply);
             ++m_stats.shadowFrames;
             {
                 auto &n = native::counters();
@@ -2210,11 +2385,22 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->hdIndex.clear();
     m_impl->endGroup();   // issue 103 step 3
     m_copyTarget = false;
-    if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM (the queue is empty now)
+    writeBackAsked(gs);   // a draw waits for a picture to reach VRAM (the queue is empty now)
+}
+
+void NativeRenderer::writeBackAsked(ParallelGS::GSInterface &gs)
+{
+    if (m_writeBackPages.any())   // a texture under these pictures
     {
         const std::bitset<512> pages = m_writeBackPages;
         m_writeBackPages.reset();
-        writeBackPages(gs, pages);
+        writeBackPages(gs, pages, native::Counters::WbTexture);
+    }
+    if (m_targetWriteBackPages.any())   // a draw into another buffer over these pictures (not its own picture)
+    {
+        const std::bitset<512> pages = m_targetWriteBackPages;
+        m_targetWriteBackPages.reset();
+        writeBackOverlapping(gs, pages, &m_targetKeep, native::Counters::WbTarget);
     }
 }
 
@@ -2296,7 +2482,7 @@ void NativeRenderer::updateDirtyPages()
     }
 }
 
-void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown)
+void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown, uint32_t reason)
 {
     flush(gs);   // queued draws first (they may make more pictures newer)
     Impl &impl = *m_impl;
@@ -2304,12 +2490,18 @@ void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown)
     {
         if (!s.dirty || (keepShown && s.fbp == m_shownFbp)) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s, reason); });
     }
     updateDirtyPages();
 }
 
-void NativeRenderer::writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages)
+void NativeRenderer::writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, uint32_t reason)
+{
+    writeBackOverlapping(gs, pages, nullptr, reason);
+}
+
+void NativeRenderer::writeBackOverlapping(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, const Target *keep,
+                                          uint32_t reason)
 {
     flush(gs);
     Impl &impl = *m_impl;
@@ -2317,8 +2509,9 @@ void NativeRenderer::writeBackPages(ParallelGS::GSInterface &gs, const std::bits
     for (Impl::Surface &s : impl.surfaces)
     {
         if (!s.dirty || !(s.pages & pages).any()) continue;
+        if (keep && s.fbp == keep->fbp && s.fbw == keep->fbw && s.fpsm == keep->fpsm) continue;
         gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
-                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s); });
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { storeTimed(&pass, &s, reason); });
         any = true;
     }
     if (any) updateDirtyPages();
@@ -2330,7 +2523,7 @@ void NativeRenderer::writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp,
     std::bitset<512> pages;
     markPages(pages, fbp * 32u, fbw, psm, 0, 0, width, height);
     if ((m_dirtyPages & pages).any() || !m_draws.empty())
-        writeBackPages(gs, pages);
+        writeBackPages(gs, pages, native::Counters::WbDisplay);
 }
 
 void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
@@ -2381,7 +2574,7 @@ void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCom
         if ((own & pages).any()) any = true;
     }
     if (!any) return;
-    writeBackPages(gs, pages);   // the rest of those pictures reaches VRAM before the upload changes part of it
+    writeBackPages(gs, pages, native::Counters::WbUpload);   // the rest of those pictures reaches VRAM before the upload changes part of it
     for (Impl::Surface &s : m_impl->surfaces)
     {
         std::bitset<512> own;
