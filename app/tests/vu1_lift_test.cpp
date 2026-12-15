@@ -852,6 +852,608 @@ void worldCheck(const std::string &prefix, int count)
     require(pass, "world decode matches the programs");
 }
 
+// Issue 103 step 5 (DW5XL-DEBUG): what skipping the natively drawn VU1 runs would change, from a capture of every run
+// of a few fields in order (F11 scene capture, PS2X_VU1_RUN_CAPTURE files). Each run is executed as captured (the
+// game) and again in a "skip world": runs a decoder takes are not executed, every other run starts from the VU1
+// registers and data memory it would see then (what changed between two runs, VIF unpacks, TOP/ITOP, is taken from the
+// capture; what the runs wrote stays as the skip world left it). Compared: the packets the remaining runs send and
+// the batches decoded for the skipped ones. Also counts what the skipped runs' packets carry (ADC, A+D registers).
+namespace skipcheck
+{
+struct SentVertex { uint32_t xyz[4]; bool adc; uint32_t reg; float st[2]; float q; uint32_t rgba[4]; uint32_t fog; };
+struct Packet { std::vector<SentVertex> v; std::vector<std::pair<uint32_t, uint64_t>> ad; uint32_t prims = 0; uint64_t prim = 0; };
+
+Packet parse(const std::vector<uint8_t> &gif)
+{
+    Packet out;
+    float st[2] = {}, q = 1.0f;
+    uint32_t rgba[4] = {}, fog = 0;
+    size_t off = 0;
+    while (off + 4 <= gif.size())
+    {
+        uint32_t size = 0;
+        std::memcpy(&size, gif.data() + off, 4);
+        off += 4;
+        const uint8_t *pk = gif.data() + off;
+        size_t p = 0;
+        while (p + 16 <= size)
+        {
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, pk + p, 8);
+            std::memcpy(&hi, pk + p + 8, 8);
+            p += 16;
+            const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+            const uint32_t flg = uint32_t((lo >> 58) & 3);
+            if ((lo >> 46) & 1) { ++out.prims; out.prim = (lo >> 47) & 0x7FF; }
+            if (flg != 0)
+            {
+                p += flg == 1 ? ((nloop * nreg + 1) / 2) * 16 : nloop * 16;
+                if ((lo >> 15) & 1) break;
+                continue;
+            }
+            for (uint32_t l = 0; l < nloop; ++l)
+                for (uint32_t r = 0; r < nreg && p + 16 <= size; ++r, p += 16)
+                {
+                    const uint32_t reg = uint32_t((hi >> (4 * r)) & 15);
+                    uint32_t w[4];
+                    std::memcpy(w, pk + p, 16);
+                    if (reg == 0xE)
+                    {
+                        uint64_t d = 0, a = 0;
+                        std::memcpy(&d, pk + p, 8);
+                        std::memcpy(&a, pk + p + 8, 8);
+                        out.ad.push_back({uint32_t(a & 0xFF), d});
+                    }
+                    else if (reg == 2) { std::memcpy(st, w, 8); std::memcpy(&q, &w[2], 4); }
+                    else if (reg == 1) for (int k = 0; k < 4; ++k) rgba[k] = w[k] & 0xFF;
+                    else if (reg == 0xA) fog = (w[3] >> 4) & 0xFF;
+                    else if (reg == 4 || reg == 5 || reg == 0xC || reg == 0xD)
+                    {
+                        SentVertex v{};
+                        std::memcpy(v.xyz, w, 16);
+                        v.reg = reg;
+                        v.adc = reg >= 0xC || ((w[3] >> 15) & 1) != 0;
+                        std::memcpy(v.st, st, 8);
+                        v.q = q;
+                        std::memcpy(v.rgba, rgba, 16);
+                        v.fog = (reg == 4 || reg == 0xC) ? (w[3] >> 4) & 0xFF : fog;
+                        out.v.push_back(v);
+                    }
+                }
+            if ((lo >> 15) & 1)
+                break;
+        }
+        off += size;
+    }
+    return out;
+}
+
+// What the GS takes from a captured packet stream (<u32 size><packet>...): GIF tags and, per PACKED register, only
+// the bits the GS uses (ST's w, the unused bits of RGBAQ, XYZF2 and FOG words are left out). Equal results: the GS
+// draws the same.
+std::vector<uint64_t> gsVisible(const std::vector<uint8_t> &gif)
+{
+    std::vector<uint64_t> out;
+    size_t off = 0;
+    while (off + 4 <= gif.size())
+    {
+        uint32_t size = 0;
+        std::memcpy(&size, gif.data() + off, 4);
+        off += 4;
+        const uint8_t *pk = gif.data() + off;
+        size_t p = 0;
+        while (p + 16 <= size)
+        {
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, pk + p, 8);
+            std::memcpy(&hi, pk + p + 8, 8);
+            p += 16;
+            out.push_back(lo);
+            out.push_back(hi);
+            const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+            const uint32_t flg = uint32_t((lo >> 58) & 3);
+            if (flg != 0)
+            {
+                const size_t bytes = flg == 1 ? ((nloop * nreg + 1) / 2) * 16 : nloop * 16;
+                for (size_t b = 0; b + 8 <= bytes && p + b + 8 <= size; b += 8)
+                {
+                    uint64_t w = 0;
+                    std::memcpy(&w, pk + p + b, 8);
+                    out.push_back(w);
+                }
+                p += bytes;
+                if ((lo >> 15) & 1) break;
+                continue;
+            }
+            for (uint32_t l = 0; l < nloop; ++l)
+                for (uint32_t r = 0; r < nreg && p + 16 <= size; ++r, p += 16)
+                {
+                    const uint32_t reg = uint32_t((hi >> (4 * r)) & 15);
+                    uint32_t w[4];
+                    uint64_t d = 0, a = 0;
+                    std::memcpy(w, pk + p, 16);
+                    std::memcpy(&d, pk + p, 8);
+                    std::memcpy(&a, pk + p + 8, 8);
+                    switch (reg)
+                    {
+                    case 0x1: out.push_back((w[0] & 0xFF) | (w[1] & 0xFF) << 8 | (w[2] & 0xFF) << 16 | uint64_t(w[3] & 0xFF) << 24); break;
+                    case 0x2: out.push_back(d); out.push_back(w[2]); break;
+                    case 0x3: out.push_back((w[0] & 0x3FFF) | uint64_t(w[1] & 0x3FFF) << 16); break;
+                    case 0x4: case 0xC:
+                        out.push_back((w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16 | uint64_t((w[2] >> 4) & 0xFFFFFF) << 32);
+                        out.push_back(((w[3] >> 4) & 0xFF) | (reg == 4 ? (w[3] >> 15) & 1 : 0) << 8);
+                        break;
+                    case 0x5: case 0xD:
+                        out.push_back((w[0] & 0xFFFF) | (w[1] & 0xFFFF) << 16 | uint64_t(w[2]) << 32);
+                        out.push_back(reg == 5 ? (w[3] >> 15) & 1 : 0);
+                        break;
+                    case 0xA: out.push_back((w[3] >> 4) & 0xFF); break;
+                    case 0xE: out.push_back(d); out.push_back(a & 0xFF); break;
+                    case 0xF: break;
+                    default: out.push_back(d); break;   // PRIM, TEX0, CLAMP: the low 64 bits
+                    }
+                }
+            if ((lo >> 15) & 1)
+                break;
+        }
+        off += size;
+    }
+    return out;
+}
+
+bool sameBatch(const ps2x::native::Batch &a, const ps2x::native::Batch &b)
+{
+    if (a.vertices.size() != b.vertices.size() || std::memcmp(&a.camera, &b.camera, sizeof(a.camera)) != 0 ||
+        std::memcmp(a.light, b.light, sizeof(a.light)) != 0 || std::memcmp(a.lightColor, b.lightColor, sizeof(a.lightColor)) != 0 ||
+        std::memcmp(a.ambient, b.ambient, sizeof(a.ambient)) != 0 || std::memcmp(a.maxColor, b.maxColor, sizeof(a.maxColor)) != 0 ||
+        std::memcmp(a.header, b.header, sizeof(a.header)) != 0)
+        return false;
+    for (size_t i = 0; i < a.vertices.size(); ++i)
+    {
+        const auto &x = a.vertices[i], &y = b.vertices[i];
+        if (std::memcmp(x.pos, y.pos, sizeof(x.pos)) || std::memcmp(x.normal, y.normal, sizeof(x.normal)) ||
+            std::memcmp(x.uv, y.uv, sizeof(x.uv)) || std::memcmp(x.color, y.color, sizeof(x.color)) || x.noKick != y.noKick)
+            return false;
+    }
+    return true;
+}
+
+// The registers a run can read (vf, vi, acc, q, p, i, r, mac, clip, status), as byte ranges of a state.
+std::vector<std::pair<uint8_t *, size_t>> registers(VU1State &s)
+{
+    std::vector<std::pair<uint8_t *, size_t>> out;
+    for (int r = 0; r < 32; ++r) out.push_back({reinterpret_cast<uint8_t *>(s.vf[r]), 16});
+    for (int r = 0; r < 16; ++r) out.push_back({reinterpret_cast<uint8_t *>(&s.vi[r]), 4});
+    out.push_back({reinterpret_cast<uint8_t *>(s.acc), 16});
+    for (float *f : {&s.q, &s.p, &s.i}) out.push_back({reinterpret_cast<uint8_t *>(f), 4});
+    for (uint32_t *u : {&s.r, &s.mac, &s.clip, &s.status}) out.push_back({reinterpret_cast<uint8_t *>(u), 4});
+    return out;
+}
+std::string registerName(size_t r)
+{
+    if (r < 32) return "vf" + std::to_string(r);
+    if (r < 48) return "vi" + std::to_string(r - 32);
+    const char *rest[] = {"acc", "q", "p", "i", "r", "mac", "clip", "status"};
+    return rest[r - 48];
+}
+
+// qword ranges where two data images differ, as "a-b" (qword addresses)
+std::string differingRanges(const std::vector<uint8_t> &x, const std::vector<uint8_t> &y)
+{
+    std::string out;
+    int start = -1;
+    for (int q = 0; q <= 1024; ++q)
+    {
+        const bool d = q < 1024 && std::memcmp(&x[size_t(q) * 16], &y[size_t(q) * 16], 16) != 0;
+        if (d && start < 0) start = q;
+        if (!d && start >= 0)
+        {
+            char w[24];
+            std::snprintf(w, sizeof(w), " %03x-%03x", start, q - 1);
+            out += w;
+            start = -1;
+        }
+    }
+    return out;
+}
+
+void run(const std::string &prefix, int count)
+{
+    using ps2x::native::Kind;
+    PS2Runtime rt;
+    require(rt.memory().initialize(), "memory init");
+    auto &vu = rt.vu1();
+    uint8_t *data = rt.memory().getVU1Data();
+    double lastExecNs = 0, execNs[5] = {}, decodeNs[4] = {};
+    long execRuns[5] = {};
+    const auto exec = [&](const std::vector<uint8_t> &code, const uint8_t *in, const VU1State &st, std::vector<uint8_t> &gif,
+                          std::vector<uint8_t> &outData, VU1State &outState) {
+        if (std::memcmp(rt.memory().getVU1Code(), code.data(), 16384) != 0)
+        {
+            std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+            rt.memory().write8(0x11008000u, code[0]);   // a new code generation: no translation cached for the old image
+        }
+        std::memcpy(data, in, 16384);
+        vu.state() = st;
+        gif.clear();
+        vl::LiftAccess::captureGifForTest(vu, &gif);
+        const auto t0 = std::chrono::steady_clock::now();
+        vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), st.pc, st.top, st.itop, 2000000);
+        lastExecNs = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        vl::LiftAccess::captureGifForTest(vu, nullptr);
+        outData.assign(data, data + 16384);
+        outState = vu.state();
+    };
+    std::vector<uint8_t> realEndData, simData, simEndData, gifReal, gifSim;
+    VU1State realEnd{}, sim{}, simEnd{};
+    bool havePrev = false;
+    long runs = 0, skipped[4] = {}, executed = 0, packetsSame = 0, packetsDiffer = 0, batchesSame = 0, batchesDiffer = 0;
+    long stateDiffers = 0, exactBytes = 0;
+    std::map<std::string, long> differByProgram, regGiven, programs, culprits, batchCulprits;
+    const bool direct = std::getenv("PS2X_SKIPCHECK_DIRECT") != nullptr;
+    long vertices[4] = {}, adc[4] = {}, adcNoKick[4] = {}, adcOther[4] = {}, noKickDrawn[4] = {}, empty[4] = {};
+    int dumped[4] = {};
+    struct { long runs = 0, failed = 0, countDiffers = 0, tagsSame = 0, clipSame = 0, vertices = 0, stSame = 0, rgbExact = 0, alphaSame = 0,
+             xyExact = 0, fogAdcSame = 0, zWorst = 0; int rgbWorst = 0, xyWorst = 0; } build;
+    long triDrawn[4] = {}, triDrawnNotInFront[4] = {}, triCulled[4] = {}, triBehind[4] = {}, triOffScreen[4] = {}, triOnScreen[4] = {},
+         triAcrossNear[4] = {};
+    std::map<std::string, long> adRegs;
+    int shown = 0;
+    const int maxShown = std::getenv("PS2X_SKIPCHECK_SHOW") ? std::atoi(std::getenv("PS2X_SKIPCHECK_SHOW")) : 10;
+    // a bundle (<prefix> ending in .bundle: the F11 scene capture's one file) or one file per run
+    const bool bundle = prefix.size() > 7 && prefix.compare(prefix.size() - 7, 7, ".bundle") == 0;
+    std::ifstream bundleFile;
+    if (bundle) bundleFile.open(prefix, std::ios::binary);
+    std::vector<uint8_t> code;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        std::vector<uint8_t> image, stateBytes;
+        if (bundle)
+        {
+            // "VUR1", u32 index, u64 field, u8 idle, u8 code included, u16 0, u32 code/data/state sizes, then the parts
+            char head[32];
+            if (!bundleFile.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+            uint32_t sizes[3];
+            std::memcpy(sizes, head + 20, 12);
+            if (head[17]) { code.resize(sizes[0]); bundleFile.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+            image.resize(sizes[1]);
+            stateBytes.resize(sizes[2]);
+            bundleFile.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+            if (!bundleFile.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        }
+        else
+        {
+            const std::string stem = prefix + "." + std::to_string(capture);
+            try
+            {
+                code = loadFile(stem + ".code");
+                image = loadFile(stem + ".data");
+                stateBytes = loadFile(stem + ".state");
+            }
+            catch (const std::exception &)
+            {
+                break;
+            }
+        }
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        ++runs;
+        // the skip world's inputs: what changed between the game's runs comes from the capture, the rest from the skip
+        // world's last state
+        if (!havePrev)
+        {
+            simData = image;
+            sim = initial;
+        }
+        else
+        {
+            for (size_t a = 0; a < 16384; ++a)
+                if (image[a] != realEndData[a]) simData[a] = image[a];
+            VU1State next = initial, capCopy = initial, endCopy = realEnd, simCopy = simEnd;
+            auto cap = registers(capCopy), end = registers(endCopy), s = registers(simCopy), n = registers(next);
+            for (size_t r = 0; r < cap.size(); ++r)
+                if (std::memcmp(cap[r].first, end[r].first, cap[r].second) == 0)   // not changed between the runs
+                    std::memcpy(n[r].first, s[r].first, cap[r].second);
+            sim = next;
+        }
+        const bool havePrevTrace = havePrev;
+        const std::vector<uint8_t> prevEndTrace = havePrev ? realEndData : std::vector<uint8_t>();
+        exec(code, image.data(), initial, gifReal, realEndData, realEnd);   // the game's run
+        havePrev = true;
+        Kind kind{};
+        bool mine = false;
+        if (ps2x::native::isCharacterProgram(code.data(), initial.pc, uint64_t(capture) + 1u)) { kind = Kind::Character; mine = true; }
+        else if (ps2x::native::isWorldProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind)) mine = true;
+        const auto decode = [&](const uint8_t *d, const VU1State &st, ps2x::native::Batch &b) {
+            return kind == Kind::Character ? ps2x::native::decodeCharacterBatch(d, st, b) : ps2x::native::decodeWorldBatch(d, st, kind, b);
+        };
+        char name[32];
+        std::snprintf(name, sizeof(name), "pc %04x%s", initial.pc, mine ? " (decoded kind)" : "");
+        ++programs[name];
+        if (std::getenv("PS2X_SKIPCHECK_TRACE"))
+            std::cout << "trace " << capture << " " << name << " top " << std::hex << initial.top << " itop " << initial.itop << std::dec
+                      << " vif-changed" << (havePrevTrace ? differingRanges(image, prevEndTrace) : std::string(" (first)"))
+                      << " | wrote" << differingRanges(realEndData, image) << "\n";
+        execNs[mine ? int(kind) & 3 : 4] += lastExecNs;
+        ++execRuns[mine ? int(kind) & 3 : 4];
+        ps2x::native::Batch real;
+        const auto d0 = std::chrono::steady_clock::now();
+        const bool decodedRun = mine && decode(image.data(), initial, real);
+        if (mine) decodeNs[int(kind) & 3] += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - d0).count();
+        if (decodedRun)
+        {
+            const int k = int(kind) & 3;
+            ++skipped[k];
+            ps2x::native::Batch inSkip;
+            const bool ok = decode(simData.data(), sim, inSkip) && sameBatch(real, inSkip);
+            (ok ? batchesSame : batchesDiffer)++;
+            if (!ok && shown++ < maxShown)
+                std::cout << "run " << capture << " (" << name << ", top " << std::hex << initial.top << std::dec
+                          << "): batch differs in the skip world; data differs at" << differingRanges(image, simData) << "\n";
+            if (!ok)
+            {
+                VU1State x = initial, y = sim;
+                auto a = registers(x), b = registers(y);
+                std::string culprit;
+                for (size_t r = 0; r < a.size(); ++r)
+                {
+                    if (std::memcmp(a[r].first, b[r].first, a[r].second) == 0) continue;
+                    VU1State t = sim;
+                    auto tr = registers(t);
+                    std::memcpy(tr[r].first, a[r].first, a[r].second);
+                    ps2x::native::Batch b2;
+                    if (decode(simData.data(), t, b2) && sameBatch(real, b2)) culprit += registerName(r) + " ";
+                }
+                ps2x::native::Batch b3;
+                if (culprit.empty()) culprit = decode(image.data(), sim, b3) && sameBatch(real, b3) ? "data " : "other ";
+                ++batchCulprits[std::string(name) + ": " + culprit];
+            }
+            simEnd = sim;   // not executed: the skip world keeps its state, except the CLIP register a builder sets
+            if (kind == Kind::Character)
+            {
+                std::vector<uint8_t> built;
+                uint32_t clipB = sim.clip;
+                if (ps2x::native::buildCharacterPacket(simData.data(), sim, built, clipB)) simEnd.clip = clipB;
+                // the builder against the program, from the game's inputs
+                uint32_t clipG = initial.clip;
+                if (!ps2x::native::buildCharacterPacket(image.data(), initial, built, clipG)) ++build.failed;
+                else
+                {
+                    std::vector<uint8_t> framed(4);
+                    const uint32_t size = uint32_t(built.size());
+                    std::memcpy(framed.data(), &size, 4);
+                    framed.insert(framed.end(), built.begin(), built.end());
+                    const Packet a = parse(gifReal), b = parse(framed);
+                    ++build.runs;
+                    build.clipSame += clipG == realEnd.clip;
+                    build.tagsSame += a.ad == b.ad && a.prim == b.prim && a.prims == b.prims;
+                    if (a.v.size() != b.v.size()) ++build.countDiffers;
+                    else
+                        for (size_t i = 0; i < a.v.size(); ++i)
+                        {
+                            const auto &x = a.v[i], &y = b.v[i];
+                            ++build.vertices;
+                            build.stSame += std::memcmp(x.st, y.st, 8) == 0 && x.q == y.q;
+                            int dc = 0;
+                            for (int ch = 0; ch < 3; ++ch) dc = std::max(dc, std::abs(int(x.rgba[ch]) - int(y.rgba[ch])));
+                            build.rgbWorst = std::max(build.rgbWorst, dc);
+                            build.rgbExact += dc == 0;
+                            build.alphaSame += x.rgba[3] == y.rgba[3];
+                            const auto d16 = [](uint32_t p, uint32_t q) { return std::abs(int(int16_t(p & 0xFFFF)) - int(int16_t(q & 0xFFFF))); };
+                            const int dxy = std::max(d16(x.xyz[0], y.xyz[0]), d16(x.xyz[1], y.xyz[1]));
+                            build.xyWorst = std::max(build.xyWorst, dxy);
+                            build.xyExact += dxy == 0;
+                            const long dz = std::labs(long((x.xyz[2] >> 4) & 0xFFFFFF) - long((y.xyz[2] >> 4) & 0xFFFFFF));
+                            build.zWorst = std::max(build.zWorst, dz);
+                            build.fogAdcSame += x.fog == y.fog && x.adc == y.adc;
+                        }
+                }
+            }
+            const Packet pk = parse(gifReal);
+            if (pk.v.empty()) ++empty[k];
+            for (const auto &a : pk.ad)
+            {
+                char reg[24];
+                std::snprintf(reg, sizeof(reg), "%s 0x%02x", k == 0 ? "char" : k == 1 ? "terrain" : k == 2 ? "building" : "prop", a.first);
+                ++adRegs[reg];
+            }
+            if (std::getenv("PS2X_SKIPCHECK_DUMP") && dumped[k] < 2 && pk.v.size() == real.vertices.size())
+            {
+                ++dumped[k];
+                std::cout << "run " << capture << " kind " << k << " prim " << std::hex << pk.prim << std::dec << " A+D";
+                for (const auto &a : pk.ad) std::cout << " " << std::hex << a.first << "=" << a.second << std::dec;
+                std::cout << "\n";
+                for (size_t i = 0; i < std::min<size_t>(pk.v.size(), 8); ++i)
+                {
+                    const auto &m = real.vertices[i];
+                    const auto &v = pk.v[i];
+                    std::cout << "  v" << i << " pos " << m.pos[0] << "," << m.pos[1] << "," << m.pos[2] << " uv " << m.uv[0] << ","
+                              << m.uv[1] << " noKick " << m.noKick << " | xy " << (v.xyz[0] & 0xFFFF) / 16.0 << "," << (v.xyz[1] & 0xFFFF) / 16.0
+                              << " z " << v.xyz[2] << " adc " << v.adc << " st " << v.st[0] << "," << v.st[1] << " q " << v.q << " rgba "
+                              << v.rgba[0] << "," << v.rgba[1] << "," << v.rgba[2] << "," << v.rgba[3] << " fog " << v.fog << "\n";
+                }
+            }
+            for (size_t i = 0; i < pk.v.size(); ++i)
+            {
+                ++vertices[k];
+                const bool nk = i < real.vertices.size() && real.vertices[i].noKick;
+                if (pk.v[i].adc) { ++adc[k]; (nk ? adcNoKick[k] : adcOther[k])++; }
+                else if (nk) ++noKickDrawn[k];
+            }
+            // Milestone 2: the triangles the program leaves out (ADC on the vertex that would draw them), seen from the
+            // decoded mesh: behind the camera, off screen, or on screen (a renderer drawing every triangle of the mesh
+            // would show those). Screen: the camera's centre +-320 x +-128 pixels (a little more than the 640x224 field).
+            if (pk.v.size() == real.vertices.size())
+            {
+                const uint32_t type = uint32_t(pk.prim & 7);
+                const auto &cam = real.camera;
+                for (size_t i = 2; i < pk.v.size(); ++i)
+                {
+                    if (type == 3 && i % 3 != 2) continue;   // a triangle list draws at every third vertex
+                    const size_t a = type == 5 ? 0 : i - 2, b = i - 1;
+                    if (k == 0 && (real.vertices[i].noKick || real.vertices[b].noKick)) continue;   // across two strips
+                    const ps2x::native::Vertex *t[3] = {&real.vertices[a], &real.vertices[b], &real.vertices[i]};
+                    int inFront = 0;
+                    double lo[2] = {1e30, 1e30}, hi[2] = {-1e30, -1e30};
+                    for (const auto *v : t)
+                    {
+                        if (v->pos[2] > 1.0f)
+                        {
+                            ++inFront;
+                            const double x = cam.fx * v->pos[0] / v->pos[2] + cam.cx, y = cam.fy * v->pos[1] / v->pos[2] + cam.cy;
+                            lo[0] = std::min(lo[0], x); hi[0] = std::max(hi[0], x);
+                            lo[1] = std::min(lo[1], y); hi[1] = std::max(hi[1], y);
+                        }
+                    }
+                    const bool onScreen = inFront > 0 && hi[0] >= cam.cx - 320 && lo[0] <= cam.cx + 320 && hi[1] >= cam.cy - 128 &&
+                                          lo[1] <= cam.cy + 128;
+                    if (!pk.v[i].adc)
+                    {
+                        ++triDrawn[k];
+                        if (inFront < 3) ++triDrawnNotInFront[k];
+                        continue;
+                    }
+                    ++triCulled[k];
+                    if (inFront == 0) ++triBehind[k];
+                    else if (!onScreen) ++triOffScreen[k];
+                    else if (inFront == 3) ++triOnScreen[k];
+                    else ++triAcrossNear[k];
+                }
+            }
+        }
+        else
+        {
+            ++executed;
+            VU1State st{};
+            exec(code, simData.data(), sim, gifSim, simEndData, st);
+            const bool same = gsVisible(gifSim) == gsVisible(gifReal);
+            exactBytes += gifSim == gifReal;
+            (same ? packetsSame : packetsDiffer)++;
+            if (!same)
+            {
+                ++differByProgram[name];
+                {
+                    const auto va = gsVisible(gifReal), vb = gsVisible(gifSim);
+                    for (size_t w = 0; w < std::min(va.size(), vb.size()); ++w)
+                        if (va[w] != vb[w])
+                        {
+                            if (shown < maxShown)
+                                std::cout << "  first GS-visible difference at word " << w << " of " << va.size() << ": " << std::hex << va[w]
+                                          << " vs " << vb[w] << std::dec << "\n";
+                            break;
+                        }
+                }
+                VU1State x = initial, y = sim;
+                auto a = registers(x), b = registers(y);
+                for (size_t r = 0; r < a.size(); ++r)
+                    if (std::memcmp(a[r].first, b[r].first, a[r].second) != 0) ++regGiven[registerName(r)];
+                long bytes = 0;
+                for (size_t q = 0; q < 16384; ++q) bytes += image[q] != simData[q];
+                if (shown++ < maxShown)
+                    std::cout << "run " << capture << " (" << name << "): packet differs (" << gifReal.size() << " vs " << gifSim.size()
+                              << " bytes); data bytes different at its start " << bytes << " (top " << std::hex << initial.top << std::dec << "):"
+                              << differingRanges(image, simData) << "\n";
+                // which input makes the difference: one register at a time as in the game, then all registers, then the
+                // data (each differing quadword alone)
+                std::vector<uint8_t> g2, d2;
+                VU1State s2{};
+                std::string culprit;
+                for (size_t r = 0; r < a.size(); ++r)
+                {
+                    if (std::memcmp(a[r].first, b[r].first, a[r].second) == 0) continue;
+                    VU1State t = sim;
+                    auto tr = registers(t);
+                    std::memcpy(tr[r].first, a[r].first, a[r].second);
+                    exec(code, simData.data(), t, g2, d2, s2);
+                    if (gsVisible(g2) == gsVisible(gifReal)) culprit += registerName(r) + " ";
+                }
+                if (culprit.empty())
+                {
+                    exec(code, simData.data(), initial, g2, d2, s2);
+                    if (gsVisible(g2) == gsVisible(gifReal)) culprit = "registers together ";
+                    else
+                    {
+                        exec(code, image.data(), sim, g2, d2, s2);
+                        if (gsVisible(g2) == gsVisible(gifReal))
+                        {
+                            // the fewest quadwords that must hold the game's values: start from all of them, put each back to
+                            // the skip world's value while the packet stays the game's
+                            culprit = "data:";
+                            std::vector<uint8_t> t = image;
+                            for (uint32_t qa = 0; qa < 1024; ++qa)
+                            {
+                                if (std::memcmp(&image[qa * 16], &simData[qa * 16], 16) == 0) continue;
+                                std::memcpy(&t[qa * 16], &simData[qa * 16], 16);
+                                exec(code, t.data(), sim, g2, d2, s2);
+                                if (gsVisible(g2) != gsVisible(gifReal))
+                                {
+                                    std::memcpy(&t[qa * 16], &image[qa * 16], 16);   // needed
+                                    char w[16];
+                                    std::snprintf(w, sizeof(w), " %03x", qa);
+                                    culprit += w;
+                                }
+                            }
+                            culprit += " ";
+                        }
+                        else culprit = "registers and data ";
+                    }
+                }
+                ++culprits[std::string(name) + ": " + culprit];
+            }
+            if (direct)
+            {
+                // only the skipped runs since the last executed one count: back to the game's state
+                simData = realEndData;
+                simEnd = realEnd;
+            }
+            else
+            {
+                simData = simEndData;
+                simEnd = st;
+            }
+        }
+        VU1State x = realEnd, y = simEnd;
+        auto a = registers(x), b = registers(y);
+        for (size_t r = 0; r < a.size(); ++r)
+            if (std::memcmp(a[r].first, b[r].first, a[r].second) != 0) { ++stateDiffers; break; }
+    }
+    std::cout << "skipcheck: " << runs << " runs; skipped (decoded) characters/terrain/"
+              << "buildings/props " << skipped[0] << "/" << skipped[1] << "/" << skipped[2] << "/" << skipped[3] << ", executed " << executed << "\n";
+    for (const auto &p : programs) std::cout << "    " << p.first << ": " << p.second << " runs\n";
+    std::cout << "  executed runs: packets as in the game (what the GS uses) " << packetsSame << ", different " << packetsDiffer
+              << "; byte for byte the same " << exactBytes << "\n";
+    for (const auto &d : differByProgram) std::cout << "    different: " << d.first << " x" << d.second << "\n";
+    for (const auto &d : regGiven) std::cout << "    ... register given differently: " << d.first << " x" << d.second << "\n";
+    for (const auto &d : culprits) std::cout << "    made the same by the game's " << d.first << " x" << d.second << "\n";
+    std::cout << "  skipped runs: batches decoded as in the game " << batchesSame << ", different " << batchesDiffer << "\n";
+    for (const auto &d : batchCulprits) std::cout << "    batch made the same by the game's " << d.first << " x" << d.second << "\n";
+    std::cout << "  runs after which the skip world's registers differ from the game's: " << stateDiffers << "\n";
+    const char *kn[4] = {"characters", "terrain", "buildings", "props"};
+    for (int k = 0; k < 4; ++k)
+        std::cout << "  " << kn[k] << ": " << vertices[k] << " vertices sent, ADC (not drawn) " << adc[k] << " (strip starts "
+                  << adcNoKick[k] << ", others " << adcOther[k] << "), strip starts drawn " << noKickDrawn[k] << ", runs with no vertex "
+                  << empty[k] << "\n";
+    for (int k = 0; k < 4; ++k)
+        std::cout << "  " << kn[k] << " triangles: drawn " << triDrawn[k] << " (not all in front of the camera " << triDrawnNotInFront[k]
+                  << "), left out " << triCulled[k] << ": behind the camera " << triBehind[k] << ", off screen " << triOffScreen[k]
+                  << ", on screen and in front " << triOnScreen[k] << ", across the camera plane with a part on screen " << triAcrossNear[k] << "\n";
+    for (const auto &a : adRegs) std::cout << "    A+D " << a.first << " x" << a.second << "\n";
+    std::cout << "  character builder against the program: " << build.runs << " runs (" << build.failed << " not built, "
+              << build.countDiffers << " other vertex count), GIF tags and A+D the same " << build.tagsSame << ", CLIP left the same "
+              << build.clipSame << "; " << build.vertices << " vertices: ST/Q the same " << build.stSame << ", RGB exact "
+              << build.rgbExact << " (worst " << build.rgbWorst << "), alpha the same " << build.alphaSame << ", X/Y exact "
+              << build.xyExact << " (worst " << build.xyWorst << "/16 px), Z worst " << build.zWorst << ", fog and ADC the same "
+              << build.fogAdcSame << "\n";
+    // timing on this machine (one thread, as the VU1 worker): the program run (lifted fast code) and the decode
+    for (int k = 0; k < 5; ++k)
+        std::cout << "  time " << (k < 4 ? kn[k] : "other programs") << ": runs " << execRuns[k] << ", program " << (execRuns[k] ? execNs[k] / execRuns[k] : 0)
+                  << " ns/run" << (k < 4 ? ", decode " + std::to_string(execRuns[k] ? decodeNs[k] / execRuns[k] : 0) + " ns/run" : std::string()) << "\n";
+    std::cout << ((packetsDiffer == 0 && batchesDiffer == 0) ? "SAME" : "DIFFERENT")
+              << " (the remaining runs' packets and the skipped runs' batches as in the game)\n";
+}
+} // namespace skipcheck
+
 // Issue 018: replays one saved run (PS2X_VU1_VERIFY_DUMP or PS2X_VU1_RUN_CAPTURE files) through the native code
 // and the interpreter and compares registers, flags, VU memory and the cycle count. Returns false on a difference.
 bool replayCaptured(const std::string &stem)
@@ -912,6 +1514,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "worldcheck")
         {
             worldCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "skipcheck")
+        {
+            skipcheck::run(argv[2], std::atoi(argv[3]));
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "benchfast")

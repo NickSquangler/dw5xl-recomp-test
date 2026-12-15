@@ -225,6 +225,20 @@ namespace ps2x::native
     void Scene::setNativeTerrain(bool on) { g_terrain.store(on, std::memory_order_relaxed); }
     bool Scene::nativeBuildings() { return g_buildings.load(std::memory_order_relaxed); }
     void Scene::setNativeBuildings(bool on) { g_buildings.store(on, std::memory_order_relaxed); }
+    namespace
+    {
+        std::atomic<bool> &skipVu1Flag()
+        {
+            static std::atomic<bool> on{[] {
+                const char *v = std::getenv("PS2X_SKIP_NATIVE_VU1");
+                return v && *v && *v != '0';
+            }()};
+            return on;
+        }
+    }
+    bool Scene::skipVu1() { return skipVu1Flag().load(std::memory_order_relaxed); }
+    void Scene::setSkipVu1(bool on) { skipVu1Flag().store(on, std::memory_order_relaxed); }
+
     void Scene::setDrawNative(bool on)
     {
         int expected = mode().load();

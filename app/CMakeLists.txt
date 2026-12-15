@@ -614,6 +614,15 @@ if(DW5XL_BUILD_TESTS)
              $<TARGET_FILE:dw5xl_gsrec> "${CMAKE_CURRENT_BINARY_DIR}/gsreplay_test")
     endif()
 
+    # Issue 103 step 5: VU1 runs skipped for natively drawn batches (runtime path, DW5's character builder); no game data
+    add_executable(dw5xl_vu1_skip_test tests/vu1_skip_test.cpp src/dw5xl_native_decoders.cpp)
+    target_link_libraries(dw5xl_vu1_skip_test PRIVATE ps2_runtime)
+    target_include_directories(dw5xl_vu1_skip_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(dw5xl_vu1_skip_test PRIVATE ${DW5XL_ARCH_FLAGS})
+    add_test(NAME vu1_skip_native COMMAND dw5xl_vu1_skip_test)
+    set_tests_properties(vu1_skip_native PROPERTIES TIMEOUT 30)
+
     if(EXISTS "${DW5XL_VU1_LIFTED_SRC}")
         add_executable(dw5xl_vu1_lift_test tests/vu1_lift_test.cpp src/dw5xl_native_decoders.cpp ${DW5XL_VU1_LIFTED_SOURCES})
         target_link_libraries(dw5xl_vu1_lift_test PRIVATE ps2_runtime dw5xl_setup_core)

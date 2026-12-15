@@ -807,6 +807,12 @@ namespace ps2x_dev
                                  (unsigned long long)n.collectedCalls.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
                                  (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
+                // Issue 103 step 5: runs not executed because the program's packet was built (PS2X_SKIP_NATIVE_VU1=1)
+                if (ps2x::native::Scene::enabled())
+                    std::fprintf(stderr, "[native:skip] on=%d skipped chars=%llu terrain=%llu buildings=%llu props=%llu\n",
+                                 int(ps2x::native::Scene::skipVu1()), (unsigned long long)n.skipped[0].load(),
+                                 (unsigned long long)n.skipped[1].load(), (unsigned long long)n.skipped[2].load(),
+                                 (unsigned long long)n.skipped[3].load());
 
                     {
                         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes in this window, in ms per

@@ -72,10 +72,16 @@ namespace ps2x::native
     // dw5xl_native_decoders.cpp). match: is this run (code image, entry pc) one of its programs, and which kind;
     // cached per code generation by the decoder. decode: the run's inputs (data memory and registers at its start)
     // into a Batch; false: not decodable.
+    // Issue 103 step 5: build (optional): the packet the program would send for a decoded run, made from its inputs
+    // without running it (equal in what the GS uses: GIF tags, register values, ADC), and the CLIP register the run
+    // leaves (later runs of other programs read it). With PS2X_SKIP_NATIVE_VU1=1 (Scene::skipVu1) such runs are not
+    // executed: the built packet goes to the GS with the batch. false: the program runs.
     struct ProgramDecoder
     {
         bool (*match)(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind) = nullptr;
         bool (*decode)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out) = nullptr;
+        bool (*build)(const uint8_t *vuData, const VU1State &state, Kind kind, const Batch &batch,
+                      std::vector<uint8_t> &packet, uint32_t &clip) = nullptr;
     };
     void registerProgramDecoder(const ProgramDecoder &decoder);   // at start, before VU1 runs
     const ProgramDecoder *findProgramDecoder(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
@@ -89,6 +95,7 @@ namespace ps2x::native
     {
         std::atomic<uint64_t> decoded[4] = {};    // runs decoded, by Kind
         std::atomic<uint64_t> decodeFailed{0};    // a recognised program whose inputs did not decode
+        std::atomic<uint64_t> skipped[4] = {};    // issue 103 step 5: runs not executed (packet built), by Kind
         std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
         std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
@@ -167,6 +174,10 @@ namespace ps2x::native
         static bool enabled();    // PS2X_NATIVE_SCENE=1 (record meshes) or 2 (draw them natively); default off
         static bool drawNative(); // PS2X_NATIVE_SCENE=2, or PC SETTINGS -> NEW RENDERER
         static void setDrawNative(bool on);   // live: the next character batches go one way or the other
+        // Issue 103 step 5: natively drawn runs whose program has a builder are not executed (PS2X_SKIP_NATIVE_VU1=1;
+        // default off): the program's packet is built from the decoded inputs instead
+        static bool skipVu1();
+        static void setSkipVu1(bool on);
         // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
         static bool perPixelLighting();
         static void setPerPixelLighting(bool on);
