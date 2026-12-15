@@ -795,6 +795,26 @@ namespace ps2x_dev
                                  (unsigned long long)n.gameFramesDropped.load(), (unsigned long long)n.framesWithoutRecord.load(),
                                  (unsigned long long)n.framesWithOneRecord.load(), (unsigned long long)n.framesWithMoreRecords.load(),
                                  (unsigned long long)n.recordsBeforeCharacters.load());
+
+                    {
+                        // issue 102 step 0: what still needs paraLLEl-GS (cumulative)
+                        std::string refusals;
+                        for (uint32_t r = 0; r < ps2x::native::Counters::RefuseCount; ++r)
+                            if (const uint64_t k = n.refusedBy[r].load())
+                                refusals += std::string(refusals.empty() ? "" : ",") + ps2x::native::kRefusalNames[r] + "=" + std::to_string(k);
+                        std::fprintf(stderr, "[native:census] fallback=%llu refused={%s} transfers up/read/copy=%llu/%llu/%llu "
+                                     "formats ct32/ct24/ct16/8bit/4bit/other=%llu/%llu/%llu/%llu/%llu/%llu clut=%llu cpuReads=%llu "
+                                     "shown picture/scanout/cpu=%llu/%llu/%llu twoCircuits=%llu offsets=%llu\n",
+                                     (unsigned long long)n.fallback.load(), refusals.c_str(),
+                                     (unsigned long long)n.transfers[0].load(), (unsigned long long)n.transfers[1].load(),
+                                     (unsigned long long)n.transfers[2].load(), (unsigned long long)n.transferFormats[0].load(),
+                                     (unsigned long long)n.transferFormats[1].load(), (unsigned long long)n.transferFormats[2].load(),
+                                     (unsigned long long)n.transferFormats[3].load(), (unsigned long long)n.transferFormats[4].load(),
+                                     (unsigned long long)n.transferFormats[5].load(), (unsigned long long)n.clutLoads.load(),
+                                     (unsigned long long)n.cpuVramReads.load(), (unsigned long long)n.shownPicture.load(),
+                                     (unsigned long long)n.shownScanout.load(), (unsigned long long)n.shownCpu.load(),
+                                     (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load());
+                    }
             }
             statsStart = now;
             statsTick = tick;

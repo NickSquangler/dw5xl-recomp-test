@@ -71,6 +71,10 @@ namespace ps2x::native
     // floor(vertex colour * vf11)). false: not decodable.
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
 
+    // Issue 102 step 0: names of Counters::Refusal, for the census line
+    inline const char *const kRefusalNames[] = {"empty", "mesh-shape", "vertex-count", "prim-mix", "frame-format",
+                                                "aa1-pabe-dither-clamp", "date", "z-format", "blend", "texture-format",
+                                                "clut-csm2", "texture-size", "mesh-data"};
     // DW5XL-DEBUG issue 101: where native drawing stops, counted for the [native:path] line of PS2X_STATS
     struct Counters
     {
@@ -104,6 +108,18 @@ namespace ps2x::native
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
+        // Issue 102 step 0 (census, PS2X_STATS line [native:census]): what still needs paraLLEl-GS in normal play
+        enum Refusal : uint32_t
+        {
+            RefuseEmpty, RefuseMesh, RefuseShape, RefusePrim, RefuseFrameFormat, RefuseAaPabeDither, RefuseDate,
+            RefuseZFormat, RefuseBlend, RefuseTexFormat, RefuseClutCsm2, RefuseTexSize, RefuseMeshData, RefuseCount
+        };
+        std::atomic<uint64_t> refusedBy[RefuseCount] = {};
+        std::atomic<uint64_t> transfers[3] = {};        // host to local (uploads), local to host (read-backs), local to local
+        std::atomic<uint64_t> transferFormats[6] = {};  // CT32, CT24, CT16/16S, 8-bit, 4-bit, other (destination, or source of read-backs)
+        std::atomic<uint64_t> clutLoads{0}, cpuVramReads{0};   // palette loads; whole-VRAM reads (snapshots, ReadVram)
+        std::atomic<uint64_t> shownPicture{0}, shownScanout{0}, shownCpu{0};   // pictures the window got: native, paraLLEl scanout, CPU conversion
+        std::atomic<uint64_t> twoCircuits{0}, displayOffsets{0};               // presentations with both circuits / DBX,DBY
         std::atomic<uint32_t> lastKicks{0}, lastVertices{0};   // the last mismatch
     };
     Counters &counters();

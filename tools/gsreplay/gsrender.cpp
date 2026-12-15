@@ -332,6 +332,19 @@ int main(int argc, char **argv)
                         std::printf("  pictures: loaded from VRAM %llu, written back %llu, read as textures %llu, copied %llu\n",
                                     (unsigned long long)n.pictureLoads.load(), (unsigned long long)n.pictureStores.load(),
                                     (unsigned long long)n.pictureTextures.load(), (unsigned long long)n.pictureCopies.load());
+                        {
+                            // issue 102 step 0: what still needs paraLLEl-GS
+                            std::string refusals;
+                            for (uint32_t r = 0; r < ps2x::native::Counters::RefuseCount; ++r)
+                                if (const uint64_t k = n.refusedBy[r].load())
+                                    refusals += std::string(refusals.empty() ? "" : ", ") + ps2x::native::kRefusalNames[r] + " " + std::to_string(k);
+                            std::printf("  census: refused {%s}; transfers up %llu, read %llu, copy %llu; palettes %llu; "
+                                        "shown picture %llu, scanout %llu, cpu %llu\n", refusals.c_str(),
+                                        (unsigned long long)n.transfers[0].load(), (unsigned long long)n.transfers[1].load(),
+                                        (unsigned long long)n.transfers[2].load(), (unsigned long long)n.clutLoads.load(),
+                                        (unsigned long long)n.shownPicture.load(), (unsigned long long)n.shownScanout.load(),
+                                        (unsigned long long)n.shownCpu.load());
+                        }
                         if (n.shadowMaps.load())
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),

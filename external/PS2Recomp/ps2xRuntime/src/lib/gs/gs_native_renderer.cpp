@@ -632,13 +632,15 @@ bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
 NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
                                              const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
 {
-    const auto refuse = [&](int line) {
+    using R = native::Counters::Refusal;
+    const auto refuse = [&](R reason, int line) {
         ++m_stats.refused;
         ++native::counters().refused;   // DW5XL-DEBUG issue 101: which check refused (source line)
         native::counters().refuseLine = uint32_t(line);
+        ++native::counters().refusedBy[reason];   // issue 102 step 0
         return Add::No;
     };
-    if (!count) return refuse(__LINE__);
+    if (!count) return refuse(R::RefuseEmpty, __LINE__);
     const GSDrawState &s = prims[0].state;
     const GSContext &c = s.context;
     const bool sprite = s.prim.type == GS_PRIM_SPRITE;
@@ -648,7 +650,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const bool point = s.prim.type == GS_PRIM_POINT;
     const bool quad = sprite || line || point;   // made of two triangles each
     const uint32_t primVertices = sprite || line ? 2u : point ? 1u : 3u;
-    if (quad && mesh) return refuse(__LINE__);
+    if (quad && mesh) return refuse(R::RefuseMesh, __LINE__);
     const auto sameContext = [](const GSContext &a, const GSContext &b) {   // field by field: padding may differ
         return a.frame.fbp == b.frame.fbp && a.frame.fbw == b.frame.fbw && a.frame.psm == b.frame.psm &&
                a.frame.fbmsk == b.frame.fbmsk && a.zbuf.zbp == b.zbuf.zbp && a.zbuf.psm == b.zbuf.psm &&
@@ -661,23 +663,23 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     for (size_t i = 0; i < count; ++i)   // one state for the whole batch
     {
         const GSPrimitiveBatch &t = prims[i];
-        if (t.vertexCount != primVertices) return refuse(__LINE__);
+        if (t.vertexCount != primVertices) return refuse(R::RefuseShape, __LINE__);
         if (i && (!sameContext(t.state.context, c) || t.state.prim.tme != s.prim.tme || t.state.prim.abe != s.prim.abe ||
                   t.state.prim.fge != s.prim.fge || t.state.prim.iip != s.prim.iip))
-            return refuse(__LINE__);
+            return refuse(R::RefusePrim, __LINE__);
     }
     const uint32_t fpsm = c.frame.psm, zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
-    if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse(__LINE__);
-    if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse(__LINE__);
+    if ((fpsm != kCT32 && fpsm != kCT24) || c.frame.fbmsk != 0 || !c.frame.fbw) return refuse(R::RefuseFrameFormat, __LINE__);
+    if (s.prim.aa1 || s.pabe || !s.colclamp || s.dthe) return refuse(R::RefuseAaPabeDither, __LINE__);
     const uint64_t test = c.test;
     const uint32_t atst = (test >> 1) & 7u, aref = (test >> 4) & 0xFFu, afail = (test >> 12) & 3u;
     const bool ate = (test & 1u) && atst != 1u;   // ALWAYS: no test
     const bool date = (test >> 14) & 1u, zte = (test >> 16) & 1u;
     const uint32_t ztst = (test >> 17) & 3u;
-    if (date) return refuse(__LINE__);
+    if (date) return refuse(R::RefuseDate, __LINE__);
     const bool zUsed = zte && ztst != 1u;
     const bool zWrite = !c.zbuf.zmask;
-    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(__LINE__);
+    if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(R::RefuseZFormat, __LINE__);
     if (zte && ztst == 0u) return Add::Ok; // never passes: nothing to draw
 
     // Phase 2 shadows: a new frame makes the last frame's casters this frame's shadow casters. A frame starts where
@@ -750,7 +752,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 
     Draw d;
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
-    if (!d.blend.ok) return refuse(__LINE__);
+    if (!d.blend.ok) return refuse(R::RefuseBlend, __LINE__);
     d.alphaPass = s.prim.abe && fpsm == kCT32;
     d.depthTest = zUsed;
     d.depthWrite = zWrite;
@@ -770,9 +772,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     {
         const uint32_t psm = c.tex0.psm & 0x3Fu;
         const bool pal = psm == 0x13 || psm == 0x14 || psm == 0x1B || psm == 0x24 || psm == 0x2C;
-        if (!pal && psm != 0x00 && psm != 0x01 && psm != 0x02 && psm != 0x0A) return refuse(__LINE__);
-        if (pal && c.tex0.csm != 0) return refuse(__LINE__);   // CSM2 palettes
-        if (c.tex0.tw > 10 || c.tex0.th > 10) return refuse(__LINE__);
+        if (!pal && psm != 0x00 && psm != 0x01 && psm != 0x02 && psm != 0x0A) return refuse(R::RefuseTexFormat, __LINE__);
+        if (pal && c.tex0.csm != 0) return refuse(R::RefuseClutCsm2, __LINE__);   // CSM2 palettes
+        if (c.tex0.tw > 10 || c.tex0.th > 10) return refuse(R::RefuseTexSize, __LINE__);
         const uint32_t wms = c.clamp & 3u, wmt = (c.clamp >> 2) & 3u;
         const uint32_t minu = (c.clamp >> 4) & 0x3FFu, maxu = (c.clamp >> 14) & 0x3FFu;
         const uint32_t minv = (c.clamp >> 24) & 0x3FFu, maxv = (c.clamp >> 34) & 0x3FFu;
@@ -1045,11 +1047,11 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             if (mesh)
             {
                 const uint16_t mi = meshIndex[t][size_t(k)];
-                if (mi >= mesh->vertices.size()) return refuse(__LINE__);
+                if (mi >= mesh->vertices.size()) return refuse(R::RefuseMeshData, __LINE__);
                 const native::Vertex &mv = mesh->vertices[mi];
                 if (!ps2)
                 {
-                    if (!(mv.pos[2] > 1e-3f)) return refuse(__LINE__);
+                    if (!(mv.pos[2] > 1e-3f)) return refuse(R::RefuseMeshData, __LINE__);
                     x = double(mesh->camera.fx) * mv.pos[0] / mv.pos[2] + mesh->camera.cx - ofx;
                     y = double(mesh->camera.fy) * mv.pos[1] / mv.pos[2] + mesh->camera.cy - ofy;
                     z = double(mesh->camera.za) + double(mesh->camera.zb) / mv.pos[2];

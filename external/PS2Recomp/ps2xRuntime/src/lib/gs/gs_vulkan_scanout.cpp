@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "gs_vulkan_scanout.h"
+#include "runtime/native/native_scene.h"
 
 #include "runtime/gs/field_history.h"
 #include "runtime/gs/gs_present_stats.h"
@@ -350,6 +351,15 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
             picture = true;
             ++state.pictures;
         }
+    }
+    {
+        // issue 102 step 0: what the window was given
+        auto &n = ps2x::native::counters();
+        ++(picture ? n.shownPicture : n.shownScanout);
+        if (first.enabled && second.enabled) ++n.twoCircuits;
+        if ((first.enabled && (first.framebuffer.DBX || first.framebuffer.DBY)) ||
+            (second.enabled && (second.framebuffer.DBX || second.framebuffer.DBY)))
+            ++n.displayOffsets;
     }
     if (!picture && vramReader && *vramReader)
     {

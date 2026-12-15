@@ -473,12 +473,22 @@ bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
 {
     auto lock = m_impl->access(false);   // registers only: queued native draws read their palettes from VRAM
+    ++ps2x::native::counters().clutLoads;   // issue 102 step 0
     m_impl->reg(Reg::TEXCLUT, texclutBits(c)); m_impl->reg(Reg::TEX0_1, tex0Bits(t, true), true);
 }
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
 {
     auto lock = m_impl->access(false);
     auto &p = *m_impl;
+    {
+        // issue 102 step 0: transfers by direction and pixel format
+        auto &n = ps2x::native::counters();
+        ++n.transfers[std::min<uint32_t>(c.direction, 2u)];
+        const uint32_t psm = c.direction == 1 ? c.bitbltbuf.spsm : c.bitbltbuf.dpsm;
+        const uint32_t kind = psm == 0x00 ? 0u : psm == 0x01 ? 1u : (psm == 0x02 || psm == 0x0A) ? 2u
+                            : (psm == 0x13 || psm == 0x1B) ? 3u : (psm == 0x14 || psm == 0x24 || psm == 0x2C) ? 4u : 5u;
+        ++n.transferFormats[kind];
+    }
     // Issue 101: an upload ends the queued native draws only when it changes what they read or draw into
     if (p.native && p.native->pending() && (c.direction != 0 || p.native->readsTransferTarget(c))) { ps2x::native::counters().endReason = 3u; p.flushNative(); }
     // Issue 101 M1: a read of VRAM sees the high-resolution pictures; an upload into one makes it read VRAM again
@@ -541,11 +551,11 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
 }
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
-    auto lock = m_impl->access(); m_impl->readSnapshot(); out = m_impl->snapshot;
+    auto lock = m_impl->access(); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); out = m_impl->snapshot;
 }
 uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
-    auto lock = m_impl->access(); m_impl->readSnapshot(); return m_impl->scanout.ReadVram(psm, base, bw, x, y);
+    auto lock = m_impl->access(); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); return m_impl->scanout.ReadVram(psm, base, bw, x, y);
 }
 void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
@@ -607,6 +617,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
         // Preserve the fixed host viewport contract for display modes outside
         // the bounded GPU scanout bridge (native size). Rasterization remains Vulkan.
         std::fprintf(stderr, "[gs:vulkan] CPU display conversion: %s\n", error.what());
+        ++ps2x::native::counters().shownCpu;   // issue 102 step 0
         p.syncNative();   // the CPU conversion reads all of VRAM
         p.readSnapshot();
         out = p.scanout.PresentFromLocalMemory(request, &p.fieldWeaver);
