@@ -42,7 +42,7 @@ public:
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
-    bool pending() const { return !m_draws.empty() || m_writeBackPages.any(); }
+    bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any(); }
     // Issue 103 step 1: a whole game frame follows (the frame queue): its record (camera) and its native batches.
     // The frame starts at its first draw (not at a clear sprite or a field change), and its shadow map is made from
     // ITS casters (in its own view space) instead of the last frame's.
@@ -55,9 +55,10 @@ public:
     // between groups; VRAM gets it (resampled to paraLLEl-GS's samples) only when something else reads VRAM.
     // Writes every picture newer than VRAM back (call before paraLLEl-GS draws, reads VRAM or shows it).
     // keepShown: not the picture the window shows (it reaches VRAM only when something reads it there).
-    void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false);
+    // reason: who asks (native::Counters::WriteBack, counted per picture stored; issue 103 A2)
+    void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false, uint32_t reason = native::Counters::WbOther);
     // Only the pictures over these VRAM pages (what a reader needs); flushes the queue first.
-    void writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages);
+    void writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, uint32_t reason);
     // The window reads this display buffer from VRAM (no picture of it): its picture, if newer, goes there first.
     void writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
                           uint32_t height);
@@ -123,6 +124,12 @@ private:
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
     std::bitset<512> m_writeBackPages;   // a draw reads VRAM under such pictures: those written back at the next flush
+    // issue 103 A2: a draw into another buffer over these pictures' pages (its own picture would load them from
+    // VRAM): written back at the next flush, all but the drawing buffer's own picture
+    std::bitset<512> m_targetWriteBackPages;
+    Target m_targetKeep{};
+    void writeBackAsked(ParallelGS::GSInterface &gs);
+    void writeBackOverlapping(ParallelGS::GSInterface &gs, const std::bitset<512> &pages, const Target *keep, uint32_t reason);
     bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
     float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
     uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen
@@ -145,7 +152,7 @@ private:
     std::deque<GpuMarks> m_gpuMarks;
     static bool gpuTimes();
     void collectGpuTimes();
-    void storeTimed(const void *nativePass, void *surface);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
+    void storeTimed(const void *nativePass, void *surface, uint32_t reason);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
     void noteCopy(uint32_t fbp, uint32_t source, const double span[4]);
     static bool showCopySource();
     static bool keepBlobShadows();   // issue 103: PS2X_KEEP_BLOB_SHADOWS=1

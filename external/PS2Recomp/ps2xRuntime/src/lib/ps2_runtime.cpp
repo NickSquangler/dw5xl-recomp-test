@@ -828,6 +828,27 @@ namespace ps2x_dev
                                          static_cast<unsigned long long>(groups));
                     }
                     {
+                        // issue 103 A2: pictures written back to VRAM in this window, by who asked (per second), and
+                        // the totals since start
+                        static uint64_t s_wb[ps2x::native::Counters::WbCount] = {};
+                        std::string rates, totals;
+                        for (uint32_t r = 0; r < ps2x::native::Counters::WbCount; ++r)
+                        {
+                            const uint64_t k = n.writeBacks[r].load();
+                            if (!k) continue;
+                            char buf[96];
+                            std::snprintf(buf, sizeof(buf), "%s%s=%.1f", rates.empty() ? "" : ",",
+                                          ps2x::native::kWriteBackNames[r], double(k - s_wb[r]) / secs);
+                            rates += buf;
+                            totals += std::string(totals.empty() ? "" : ",") + ps2x::native::kWriteBackNames[r] + "=" +
+                                      std::to_string(k);
+                            s_wb[r] = k;
+                        }
+                        if (!totals.empty())
+                            std::fprintf(stderr, "[native:writeback] tick=%llu per-second={%s} total={%s}\n",
+                                         static_cast<unsigned long long>(tick), rates.c_str(), totals.c_str());
+                    }
+                    {
                         // issue 102 step 0: what still needs paraLLEl-GS (cumulative)
                         std::string refusals;
                         for (uint32_t r = 0; r < ps2x::native::Counters::RefuseCount; ++r)
