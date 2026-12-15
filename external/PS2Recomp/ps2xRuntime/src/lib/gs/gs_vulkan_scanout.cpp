@@ -234,7 +234,8 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                      uint32_t outputScale,
                      bool flushBeforeVsync,
                      bool antiAliased,
-                     const VulkanGsPictureSource *pictures)
+                     const VulkanGsPictureSource *pictures,
+                     const VulkanGsVramReader *vramReader)
 {
     using namespace ParallelGS;
     using namespace Vulkan;
@@ -330,13 +331,11 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     // single-sampled picture, as before 1x rendered a 2x2 grid.
     info.resolve_super_samples = outputScale >= 2 || antiAliased;
 
-    if (flushBeforeVsync)
-        gs.flush();
-    auto output = gs.vsync(info);
-    if (!output.image) throw std::runtime_error("ParallelGS GPU scanout returned no image");
+    // Issue 101: the native picture is looked up first: without one, its lookup writes the display buffer back to
+    // VRAM, which the scanout below then reads.
     // Issue 101 M1: the displayed buffer's high-resolution picture from the native renderer, when it has one (one
     // circuit, from the buffer's corner), is shown instead: any size, not paraLLEl-GS's 1/2/4x of VRAM
-    Vulkan::ImageHandle shown = output.image;
+    Vulkan::ImageHandle shown;
     bool picture = false;
     float pictureKx = 1.0f, pictureKy = 1.0f;
     const Circuit &shownCircuit = first.enabled ? first : second;
@@ -352,6 +351,18 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
             ++state.pictures;
         }
     }
+    if (!picture && vramReader && *vramReader)
+    {
+        for (const Circuit *c : {&first, &second})
+            if (c->enabled)
+                (*vramReader)(c->framebuffer.FBP, c->framebuffer.FBW, c->framebuffer.PSM,
+                              c->width + c->framebuffer.DBX, c->height * 2u + c->framebuffer.DBY);   // frame-mode fields read up to twice the lines
+    }
+    if (flushBeforeVsync)
+        gs.flush();
+    auto output = gs.vsync(info);
+    if (!output.image) throw std::runtime_error("ParallelGS GPU scanout returned no image");
+    if (!picture) shown = output.image;
     const uint32_t fullWidth = shown->get_width(), fullHeight = shown->get_height();
     const auto width = picture ? std::min(fullWidth, uint32_t(std::ceil(float(shownCircuit.width) * pictureKx))) : fullWidth;
     auto height = picture ? std::min(fullHeight, uint32_t(std::ceil(float(shownCircuit.height) * pictureKy))) : fullHeight;

@@ -231,6 +231,10 @@ struct GSVulkanBackend::Impl
         native->setScale(kx, ky);
         return native->displayPicture(fbp, fbw, psm, width, height, shownX, shownY);
     };
+    // Issue 101 (perf): the scanout reads this display buffer from VRAM: a newer picture goes there first
+    VulkanGsVramReader vramReader = [this](uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width, uint32_t height) {
+        if (native) native->writeBackDisplay(gs, fbp, fbw, psm, width, height);
+    };
     void flushNative()
     {
         if (native && native->pending())
@@ -244,6 +248,10 @@ struct GSVulkanBackend::Impl
     void syncNative(bool keepShown = false)
     {
         flushNative();
+        // Issue 101 (perf, 2026-12-15): present, flush and finish read no VRAM: pictures stay on the GPU. Before,
+        // every such call wrote back every newer picture (about 300 full-resolution write-backs a second in the
+        // owner's log); the display buffer is written back by the present itself when the window reads it from VRAM.
+        if (keepShown) return;
         if (native && native->hasNewerPictures())
         {
             native->writeBack(gs, keepShown);
@@ -565,7 +573,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
                         p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
-                        &p.pictureSource);
+                        &p.pictureSource, &p.vramReader);
         p.dirty = false;
         gpuScanout = true;
         ++p.gpuPresentations;
@@ -575,6 +583,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
         // Preserve the fixed host viewport contract for display modes outside
         // the bounded GPU scanout bridge (native size). Rasterization remains Vulkan.
         std::fprintf(stderr, "[gs:vulkan] CPU display conversion: %s\n", error.what());
+        p.syncNative();   // the CPU conversion reads all of VRAM
         p.readSnapshot();
         out = p.scanout.PresentFromLocalMemory(request, &p.fieldWeaver);
         updated = static_cast<bool>(out);
@@ -630,7 +639,7 @@ bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
     {
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
                         p.currentScale.load(std::memory_order_relaxed), p.dirty, p.requestedSamples > 1u,
-                        &p.pictureSource);
+                        &p.pictureSource, &p.vramReader);
     }
     catch (const std::exception &error)
     {

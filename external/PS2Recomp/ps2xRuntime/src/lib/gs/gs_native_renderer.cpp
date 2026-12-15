@@ -1039,7 +1039,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (!readsPicture && (m_dirtyPages & texPages).any())
     {
         native::counters().endReason = 0u;
-        m_needWriteBack = true;
+        m_writeBackPages |= m_dirtyPages & texPages;   // only the pictures this texture lies under
         return Add::Flush;
     }
 
@@ -1112,10 +1112,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {
-        if (m_needWriteBack)   // a draw waits for a picture to reach VRAM
+        if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM
         {
-            m_needWriteBack = false;
-            writeBack(gs);
+            const std::bitset<512> pages = m_writeBackPages;
+            m_writeBackPages.reset();
+            writeBackPages(gs, pages);
         }
         return;
     }
@@ -1403,11 +1404,6 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     });
     native::counters().drawCalls += m_stats.drawCalls - callsBefore;
     updateDirtyPages();
-    if (m_needWriteBack)
-    {
-        m_needWriteBack = false;
-        writeBack(gs);
-    }
     m_draws.clear();
     m_states.clear();
     m_texPages.reset();
@@ -1415,6 +1411,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->hdImages.clear();
     m_impl->hdIndex.clear();
     m_copyTarget = false;
+    if (m_writeBackPages.any())   // a draw waits for a picture to reach VRAM (the queue is empty now)
+    {
+        const std::bitset<512> pages = m_writeBackPages;
+        m_writeBackPages.reset();
+        writeBackPages(gs, pages);
+    }
 }
 
 Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
@@ -1459,6 +1461,30 @@ void NativeRenderer::writeBack(ParallelGS::GSInterface &gs, bool keepShown)
     updateDirtyPages();
 }
 
+void NativeRenderer::writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages)
+{
+    flush(gs);
+    Impl &impl = *m_impl;
+    bool any = false;
+    for (Impl::Surface &s : impl.surfaces)
+    {
+        if (!s.dirty || !(s.pages & pages).any()) continue;
+        gs.native_draw(s.fbp, s.fbw, s.fpsm, s.zbp, s.zpsm, 0, 0, s.pw - 1u, s.ph - 1u,
+                       [&](const ParallelGS::GSInterface::NativePass &pass) { impl.storeSurface(*pass.cmd, pass, s); });
+        any = true;
+    }
+    if (any) updateDirtyPages();
+}
+
+void NativeRenderer::writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp, uint32_t fbw, uint32_t psm,
+                                      uint32_t width, uint32_t height)
+{
+    std::bitset<512> pages;
+    markPages(pages, fbp * 32u, fbw, psm, 0, 0, width, height);
+    if ((m_dirtyPages & pages).any() || !m_draws.empty())
+        writeBackPages(gs, pages);
+}
+
 void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
 {
     for (Impl::Surface &s : m_impl->surfaces)
@@ -1496,7 +1522,7 @@ void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCom
         if ((own & pages).any()) any = true;
     }
     if (!any) return;
-    writeBack(gs);   // the rest of those pictures reaches VRAM before the upload changes part of it
+    writeBackPages(gs, pages);   // the rest of those pictures reaches VRAM before the upload changes part of it
     for (Impl::Surface &s : m_impl->surfaces)
     {
         std::bitset<512> own;

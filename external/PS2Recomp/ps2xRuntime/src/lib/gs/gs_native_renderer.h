@@ -40,7 +40,7 @@ public:
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
-    bool pending() const { return !m_draws.empty() || m_needWriteBack; }
+    bool pending() const { return !m_draws.empty() || m_writeBackPages.any(); }
     // Draws everything queued (inside the GS stream, through GSInterface::native_draw).
     void flush(ParallelGS::GSInterface &gs);
 
@@ -49,6 +49,11 @@ public:
     // Writes every picture newer than VRAM back (call before paraLLEl-GS draws, reads VRAM or shows it).
     // keepShown: not the picture the window shows (it reaches VRAM only when something reads it there).
     void writeBack(ParallelGS::GSInterface &gs, bool keepShown = false);
+    // Only the pictures over these VRAM pages (what a reader needs); flushes the queue first.
+    void writeBackPages(ParallelGS::GSInterface &gs, const std::bitset<512> &pages);
+    // The window reads this display buffer from VRAM (no picture of it): its picture, if newer, goes there first.
+    void writeBackDisplay(ParallelGS::GSInterface &gs, uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width,
+                          uint32_t height);
     bool hasNewerPictures() const { return m_dirtyPages.any(); }
     // An upload into these VRAM pages: pictures there are written back first, then reloaded from VRAM when used.
     void uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command);
@@ -107,7 +112,7 @@ private:
     std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
-    bool m_needWriteBack = false;    // a draw reads VRAM under such a picture: written back at the next flush
+    std::bitset<512> m_writeBackPages;   // a draw reads VRAM under such pictures: those written back at the next flush
     bool m_copyTarget = false;       // a queued draw reads the picture it draws into: copied at the group's start
     float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
     uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen

@@ -175,13 +175,17 @@ struct VulkanGsScanoutState
 // shown), with its pixels per PS2 pixel; null when it has none.
 using VulkanGsPictureSource =
     std::function<Vulkan::ImageHandle(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float &kx, float &ky)>;
+// Issue 101 (perf): called for each display buffer the scanout reads from VRAM (no picture shown): the native
+// renderer writes its newer picture there first.
+using VulkanGsVramReader = std::function<void(uint32_t fbp, uint32_t fbw, uint32_t psm, uint32_t width, uint32_t height)>;
 void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                      VulkanGsScanoutState &state,
                      const GSPresentationRequest &request,
                      uint32_t outputScale = 1,
                      bool flushBeforeVsync = true,
                      bool antiAliased = false,
-                     const VulkanGsPictureSource *pictures = nullptr);
+                     const VulkanGsPictureSource *pictures = nullptr,
+                     const VulkanGsVramReader *vramReader = nullptr);
 
 // Issue 023. Caller holds the device lock. Stages the finished readbacks in field order without starting a new one,
 // none of a field after maxField (fix 2: it stays for that field's own window frame).
