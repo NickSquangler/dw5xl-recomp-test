@@ -24,6 +24,7 @@ namespace ParallelGS { class GSInterface; }
 namespace ps2x::gs
 {
 class GSTextureReplacer;
+class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
 
 class NativeRenderer
 {
@@ -194,6 +195,26 @@ private:
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
+    // Issue 101 M3 step 2 (ANTI-ALIASING = TAA): the buffers' state (below); the resolve
+    // waiting for the next group (the HUD's first draw: it runs before that group's draws); this frame's camera (the
+    // first decoded batch drawn into m_taaCameraFbp) and the camera motion to the history's frame, found at the HUD
+    std::unique_ptr<NativeTaa> m_taa;
+    // per buffer: nothing yet this frame, 3D drawn since the last resolve, resolved this frame (once per renderer
+    // frame: DW5 draws a 2D glow before its 3D additive effects and the HUD; a second resolve would blend the
+    // history twice a frame)
+    enum : uint8_t { TaaNone = 0, Taa3D = 1, TaaResolved = 2 };
+    std::unordered_map<uint32_t, uint8_t> m_taaState;
+    bool m_taaWasOn = false;
+    uint32_t m_taaCameraFbp = ~0u, m_taaResolveFbp = ~0u;
+    float m_taaCamera[8] = {};          // fx, fy, cx, cy, za, zb, ofx, ofy (this frame, so far)
+    float m_taaResolveCamera[8] = {};   // ... of the frame waiting for its resolve
+    bool m_taaResolveCameraValid = false, m_taaMotionKnown = false;
+    float m_taaMotion[3][4] = {};       // its view space -> the history's
+    // does this draw start the resolve (the first colour-changing 2D draw after 3D, once a frame: a frame of a buffer
+    // starts at its clear, an untextured unblended sprite over its scissor, or the renderer's new frame)? Otherwise
+    // notes 3D and the camera, and marks the draw for jitter. taaStartResolve: the draw is queued, the resolve runs at its group's start.
+    void taaAdd(const native::Batch *mesh, const GSDrawState &s, Draw &d, bool clears, bool &resolveHere);
+    void taaStartResolve(uint32_t fbp);
     // DW5XL-DEBUG issue 103 step 4 (census): PS2X_PICTURE_READ_TRACE=1 logs every accepted draw that samples a
     // buffer drawn into before (this frame or an earlier one): colour or Z, which buffer, the draw's shape, blend,
     // alpha test, where it writes and where it sits in the frame. One [picread:frame] line per renderer frame.

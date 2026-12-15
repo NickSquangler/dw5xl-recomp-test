@@ -1,0 +1,160 @@
+#version 450
+// DW5XL fork, issue 101 M3 step 2: temporal anti-aliasing (TAA) of a frame buffer's high-resolution picture, before
+// the HUD. The 3D draws of each frame are shifted by a sub-pixel jitter; this pass blends the frame with the history
+// (the earlier frames' result), moved to where the camera now sees it (reprojected from the depth and the game
+// camera), and limited to the colours around the pixel in this frame (so what moved or appeared does not leave a
+// trail). The history is kept at 16 bits per channel in the clamp's colour space (YCgCo); the picture gets the result (alpha
+// as drawn: the game blends with it later).
+//
+// The resolve and clamp (YCgCo, variance clip, AABB clamp, Catmull-Rom history, blend factor) are
+// ported from Granite's assets/shaders/post/taa_resolve.frag, reprojection.h and reprojection_color_space.h:
+//   Copyright (c) 2017-2026 Hans-Kristian Arntzen. MIT licence: permission is hereby granted, free of charge, to any
+//   person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the
+//   Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions: The above copyright notice and this permission notice
+//   shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+//   WITHOUT WARRANTY OF ANY KIND (see licenses/ and THIRD_PARTY.md).
+// The reprojection is ours: the PS2 camera (pixel = fx x / z + cx - ofx, Z = za + zb / z), not a 4x4 matrix.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uCurrent;     // the picture as drawn this frame (jittered)
+layout(set = 0, binding = 1) uniform sampler2D uDepth;       // its depth, Z / 2^32
+layout(set = 0, binding = 2) uniform sampler2D uSavedDepth;  // the depth before DW5's mid-frame Z reset (or uDepth)
+layout(set = 0, binding = 3) uniform sampler2D uHistory;     // the last result, clamp colour space (bilinear)
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uOut;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutHistory;
+layout(std140, set = 0, binding = 6) uniform Params
+{
+	vec4 size;      // W, H, 1 / W, 1 / H
+	vec4 scale;     // kx, ky (picture pixels per GS pixel), blend factor (still), blend factor (fast)
+	vec4 cam;       // this frame: fx, fy, cx, cy
+	vec4 cam2;      //             za, zb, ofx, ofy
+	vec4 prev;      // the history's frame: fx, fy, cx, cy
+	vec4 prev2;     //                      za (unused), zb (unused), ofx, ofy
+	vec4 motion[3]; // rows: this frame's view space -> the history's view space
+	uvec4 flags;    // x: history valid, y: camera known (else the history is taken where it is), z: unused
+} params;
+
+// --- Granite: reprojection_color_space.h ---
+float Max3(float x, float y, float z) { return max(x, max(y, z)); }
+vec3 Tonemap(vec3 c) { c *= 8.0; return c * (1.0 / (Max3(c.r, c.g, c.b) + 1.0)); }
+vec3 TonemapInvert(vec3 c) { return (1.0 / 8.0) * c * (1.0 / (1.0 - Max3(c.r, c.g, c.b))); }
+vec3 RGB_to_YCgCo(vec3 c)
+{
+	return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.g - 0.25 * c.r - 0.25 * c.b, 0.5 * c.r - 0.5 * c.b);
+}
+vec3 YCgCo_to_RGB(vec3 c) { float tmp = c.x - c.y; return vec3(tmp + c.z, c.x + c.y, tmp - c.z); }
+// Ours: the PS2 picture is 0..1 (no HDR highlights to tame), so the blend works on plain YCgCo: an edge converges to
+// its true coverage. (Granite's max3 tonemap, kept above for an HDR picture later, would darken edges here.)
+vec3 toTaa(vec3 color) { return RGB_to_YCgCo(color); }
+vec3 fromTaa(vec3 color) { return clamp(YCgCo_to_RGB(color), 0.0, 1.0); }
+
+// --- Granite: reprojection.h (AABB clamp, variance neighbourhood, Catmull-Rom) ---
+vec3 clamp_box(vec3 color, vec3 lo, vec3 hi)
+{
+	vec3 center = 0.5 * (lo + hi);
+	vec3 radius = max(0.5 * (hi - lo), vec3(0.0001));
+	vec3 v = color - center;
+	vec3 a_units = abs(v / radius);
+	float max_unit = max(max(a_units.x, a_units.y), a_units.z);
+	return max_unit > 1.0 ? center + v / max_unit : color;
+}
+
+ivec2 clampPixel(ivec2 X) { return clamp(X, ivec2(0), ivec2(params.size.xy) - 1); }
+vec3 current(ivec2 X) { return toTaa(texelFetch(uCurrent, clampPixel(X), 0).rgb); }
+
+vec3 clamp_history_box(vec3 history_color, ivec2 X, vec3 c11, float gamma)
+{
+	vec3 c01 = current(X + ivec2(-1, 0)), c21 = current(X + ivec2(1, 0));
+	vec3 c10 = current(X + ivec2(0, -1)), c12 = current(X + ivec2(0, 1));
+	vec3 c00 = current(X + ivec2(-1, -1)), c22 = current(X + ivec2(1, 1));
+	vec3 c02 = current(X + ivec2(-1, 1)), c20 = current(X + ivec2(1, -1));
+	vec3 m1 = (c00 + 2.0 * c01 + c02 + 2.0 * c10 + 4.0 * c11 + 2.0 * c12 + c20 + 2.0 * c21 + c22) / 16.0;
+	vec3 m2 = c00 * c00 + 2.0 * c01 * c01 + c02 * c02 + 2.0 * c10 * c10 + 4.0 * c11 * c11 + 2.0 * c12 * c12 +
+	          c20 * c20 + 2.0 * c21 * c21 + c22 * c22;
+	vec3 sigma = sqrt(max(m2 / 16.0 - m1 * m1, 0.0));
+	return clamp_box(history_color, m1 - gamma * sigma, m1 + gamma * sigma);
+}
+
+// From: https://gist.github.com/TheRealMJP/c83b8c0f46b63f3a88a5986f4fa982b1 (via Granite)
+vec3 sample_catmull_rom(vec2 uv)
+{
+	vec2 samplePos = uv * params.size.xy;
+	vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+	vec2 f = samplePos - texPos1;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 offset12 = w2 / (w1 + w2);
+	vec2 texPos0 = (texPos1 - 1.0) * params.size.zw;
+	vec2 texPos3 = (texPos1 + 2.0) * params.size.zw;
+	vec2 texPos12 = (texPos1 + offset12) * params.size.zw;
+	vec3 result = vec3(0.0);
+	result += textureLod(uHistory, texPos0, 0.0).rgb * w0.x * w0.y;
+	result += textureLod(uHistory, vec2(texPos12.x, texPos0.y), 0.0).rgb * w12.x * w0.y;
+	result += textureLod(uHistory, vec2(texPos3.x, texPos0.y), 0.0).rgb * w3.x * w0.y;
+	result += textureLod(uHistory, vec2(texPos0.x, texPos12.y), 0.0).rgb * w0.x * w12.y;
+	result += textureLod(uHistory, texPos12, 0.0).rgb * w12.x * w12.y;
+	result += textureLod(uHistory, vec2(texPos3.x, texPos12.y), 0.0).rgb * w3.x * w12.y;
+	result += textureLod(uHistory, vec2(texPos0.x, texPos3.y), 0.0).rgb * w0.x * w3.y;
+	result += textureLod(uHistory, vec2(texPos12.x, texPos3.y), 0.0).rgb * w12.x * w3.y;
+	result += textureLod(uHistory, texPos3, 0.0).rgb * w3.x * w3.y;
+	return result;
+}
+
+// --- ours: where this pixel was in the history's picture (picture pixel coordinates, centres at +0.5) ---
+bool reproject(ivec2 X, out vec2 old)
+{
+	old = vec2(X) + 0.5;
+	if (params.flags.y == 0u)
+		return true;   // no camera: the history is taken where it is (the clamp limits what moved)
+	// the nearer of the depth now and the depth before the game's mid-frame Z reset (larger GS Z = nearer)
+	float z = max(texelFetch(uDepth, X, 0).r, texelFetch(uSavedDepth, X, 0).r) * 4294967296.0;
+	vec2 gs = vec2(X) / params.scale.xy + params.cam2.zw;   // the GS position of the pixel (as the draws map it)
+	vec3 dir = vec3((gs.x - params.cam.z) / params.cam.x, (gs.y - params.cam.w) / params.cam.y, 1.0);
+	float fz = z - params.cam2.x;
+	float depth = (z < 0.5 || fz <= 0.0) ? 0.0 : params.cam2.y / fz;
+	vec3 p;
+	if (depth > 0.0 && depth < 1e7)
+	{
+		vec4 v = vec4(dir * depth, 1.0);
+		p = vec3(dot(params.motion[0], v), dot(params.motion[1], v), dot(params.motion[2], v));
+	}
+	else
+	{
+		// nothing drawn with a depth (sky, the clear): infinitely far, only the camera's turn moves it
+		p = vec3(dot(params.motion[0].xyz, dir), dot(params.motion[1].xyz, dir), dot(params.motion[2].xyz, dir));
+	}
+	if (!(p.z > 1e-6))
+		return false;
+	vec2 ps = vec2(params.prev.x * p.x / p.z + params.prev.z, params.prev.y * p.y / p.z + params.prev.w);
+	old = (ps - params.prev2.zw) * params.scale.xy + 0.5;
+	return true;
+}
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(vec2(X), params.size.xy)))
+		return;
+	vec4 drawn = texelFetch(uCurrent, X, 0);
+	vec3 c11 = toTaa(drawn.rgb);
+	vec3 result = c11;
+	vec2 old;
+	if (params.flags.x != 0u && reproject(X, old) && all(greaterThanEqual(old, vec2(0.0))) &&
+	    all(lessThanEqual(old, params.size.xy)))
+	{
+		vec2 uv = old * params.size.zw;
+		vec3 history = sample_catmull_rom(uv);
+		vec2 mv = (vec2(X) + 0.5 - old) * params.size.zw;
+		float fast = min(length(mv) * 50.0, 1.0);
+		float gamma = mix(1.5, 0.5, fast);
+		history = clamp(history, vec3(0.0, -1.0, -1.0), vec3(1.0));
+		history = clamp_history_box(history, X, c11, gamma);
+		result = mix(history, c11, mix(params.scale.z, params.scale.w, fast));
+	}
+	imageStore(uOutHistory, X, vec4(result, 1.0));
+	imageStore(uOut, X, vec4(fromTaa(result), drawn.a));
+}
