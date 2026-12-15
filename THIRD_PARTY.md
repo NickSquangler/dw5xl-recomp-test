@@ -25,6 +25,7 @@ These notices also remain at their original locations inside the runtime and in 
 
 ## Compatibility notes
 
+- `tools/shine_maps.py` (issue 108, starter shine maps) uses no third-party code: its island cutting follows the published graph-based segmentation of Felzenszwalb and Huttenlocher (2004), written for this tool. It reads other picture formats (DDS) through [Pillow](https://github.com/python-pillow/Pillow) (MIT-CMU licence) only when the user has installed it; nothing is shipped.
 - Texture names follow [PCSX2](https://github.com/PCSX2/pcsx2)'s texture replacement naming (GPL-3.0) so PCSX2 texture packs can be used. The hashing in `gs_texture_replace.cpp` is written for this runtime; for region-clamped textures it follows PCSX2's `SourceRegion::Create` and `HashTextureLevel` (GPL-3.0, the same license) case for case, reimplemented over this runtime's memory shadow.
 
 ## Build dependencies

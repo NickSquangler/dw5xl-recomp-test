@@ -49,7 +49,8 @@ if(PS2X_ENABLE_VULKAN_GS)
     add_subdirectory("${PS2X_PARALLEL_GS_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/parallel-gs" EXCLUDE_FROM_ALL)
     target_sources(ps2_runtime PRIVATE src/lib/gs/gs_vulkan_backend.cpp src/lib/gs/gs_native_renderer.cpp src/lib/gs/gs_vulkan_scanout.cpp
         src/lib/gs/gs_texture_replace.cpp src/lib/gs/gs_texture_png.cpp src/lib/gs/gs_texture_dds.cpp
-        src/lib/gs/gs_texture_mips.cpp src/lib/gs/gs_texture_pack.cpp src/lib/gs/gs_ui_layer.cpp)
+        src/lib/gs/gs_texture_mips.cpp src/lib/gs/gs_texture_pack.cpp src/lib/gs/vulkan_pipeline_hooks.cpp
+        src/lib/gs/gs_ui_layer.cpp)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
     target_compile_definitions(ps2_runtime PRIVATE PS2X_HAS_VULKAN_GS=1)
 
