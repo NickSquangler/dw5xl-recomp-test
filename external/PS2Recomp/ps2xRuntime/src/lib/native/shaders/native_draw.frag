@@ -52,7 +52,7 @@ struct DrawState
 	                    // shine map (specular highlights; pad2[1]: its index in uHd (16 bits), strength (16 bits)), 28
 	                    // texels from the texture cache (issue 103: decoded images in the HD array), 29 the texture
 	                    // cache's image with its mip levels, filtered by the GPU (issue 103 M3); their slot: region_u
-	                    // bits 20-31
+	                    // bits 20-31; 27 a 1:1 sprite (FST, one texel per PS2 pixel): texel-aligned (see main)
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -129,7 +129,7 @@ vec4 sample_level(vec2 t, uint level)
 {
 	ivec2 size = max(ivec2(1) << ivec2(int((ST.tex0 >> 26u) & 15u), int(ST.tex1 & 15u)) >> int(level), ivec2(1));
 	uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
-	if (!flag(21))
+	if (!flag(21) || flag(27))   // (an aligned sprite: the texel under the pixel, see main)
 	{
 		ivec2 p = ivec2(floor(t));
 		return texel(ivec2(wrap(p.x, wms, size.x, ST.region_u, level), wrap(p.y, wmt, size.y, ST.region_v, level)), level);
@@ -198,6 +198,18 @@ void main()
 	vec2 texSize = 1.0 / (ST.texel_scale * 16.0);
 	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
 	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
+	// Issue 101 (sharper 2D, flag 27): a sprite whose texels map 1:1 onto PS2 pixels. The GS reads texel floor(u(i))
+	// for PS2 pixel i (u taken at the pixel's corner); here texel floor(u(i)) lies exactly over PS2 pixel i, and each
+	// high-resolution pixel reads the point of it under its own centre c: t = c + floor(u - x), u - x being the same
+	// for every pixel of the sprite. A high-resolution picture read 1:1 is copied exactly (no half-pixel shift), a
+	// texel stays one crisp block, and at PS2 resolution (c = i + 0.5) it is the GS's texel. (k = 0.5 / offset.)
+	vec2 aligned = vec2(0.0);
+	if (flag(27))
+	{
+		vec2 c = gl_FragCoord.xy * (2.0 * registers.offset);   // the pixel's centre, in PS2 pixels
+		vec2 q = c - registers.offset;                         // where the coordinates were taken (see native_draw.vert)
+		aligned = c + floor(roundEven((tq - q) * 16.0) * (1.0 / 16.0));
+	}
 	vec4 cv = vColor * 255.0;
 	vec3 specN = vec3(0.0);   // specular highlights (flag 26): the unit normal and the lit share (N.L, 0 in shadow)
 	float specLit = 0.0;
@@ -227,6 +239,9 @@ void main()
 		// texel centres, snapped to 1/16 texel; an HD replacement is sampled at the same place.
 		vec2 size = 1.0 / (ST.texel_scale * 16.0);
 		vec2 t = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * size;
+		if (flag(27))
+			t = aligned;
+		const float inside = 1.0 / 1024.0;   // aligned sprites: clamps keep t inside the edge texels, at their edges
 		vec4 ct;
 		if (flag(24))
 		{
@@ -243,7 +258,15 @@ void main()
 			// an HD replacement, sampled where the PS2 texture would be (clamped to the texel centres)
 			// (a region-clamped draw's replacement covers its region only: clamped to the region's texel centres)
 			uint wms = (ST.flags >> 11u) & 3u, wmt = (ST.flags >> 22u) & 3u;
-			if (flag(25))
+			if (flag(25) && flag(27))
+			{
+				// an aligned sprite on a picture: the GS's clamps at the edge texels' outer edges
+				if (wms == 1u) t.x = clamp(t.x, 0.0, size.x - inside);
+				else if (wms == 2u) t.x = clamp(t.x, float(ST.region_u & 1023u), float((ST.region_u >> 10u) & 1023u) + 1.0 - inside);
+				if (wmt == 1u) t.y = clamp(t.y, 0.0, size.y - inside);
+				else if (wmt == 2u) t.y = clamp(t.y, float(ST.region_v & 1023u), float((ST.region_v >> 10u) & 1023u) + 1.0 - inside);
+			}
+			else if (flag(25))
 			{
 				// M1: a high-resolution picture of a frame buffer: the GS's own clamps (whole texture, or region)
 				if (wms == 1u) t.x = clamp(t.x, 0.5, size.x - 0.5);
@@ -253,15 +276,18 @@ void main()
 			}
 			else
 			{
-				if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + 0.5, ST.hd_rect.x + ST.hd_rect.z - 0.5);
-				if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + 0.5, ST.hd_rect.y + ST.hd_rect.w - 0.5);
+				float edge = flag(27) ? 0.0 : 0.5;   // aligned: to the edge texels' outer edges
+				if (wms == 1u || wms == 2u) t.x = clamp(t.x, ST.hd_rect.x + edge, ST.hd_rect.x + ST.hd_rect.z - max(edge, inside));
+				if (wmt == 1u || wmt == 2u) t.y = clamp(t.y, ST.hd_rect.y + edge, ST.hd_rect.y + ST.hd_rect.w - max(edge, inside));
 			}
-			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
+			if (!flag(27))
+				t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
 			ct = roundEven(textureLod(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
 		}
 		else
 		{
-			t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;   // snapped to 1/16 texel as the GS
+			if (!flag(27))
+				t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;   // snapped to 1/16 texel as the GS
 			ct = roundEven(sample_vram(t));
 		}
 		uint tfx = (ST.flags >> 1u) & 3u;
