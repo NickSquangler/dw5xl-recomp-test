@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "runtime/native/native_scene.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_log.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
@@ -774,6 +775,16 @@ namespace ps2x_dev
                          static_cast<unsigned long long>(tick),
                          static_cast<double>(tick - statsTick) / secs,
                          static_cast<double>(statsFlips) / secs);
+            {
+                // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and
+                // since start; a long one is a hitch on the thread that drew (renderer/window), not on "other"
+                const ps2x::vkpipe::Report last = ps2x::vkpipe::window();
+                const ps2x::vkpipe::Counts lastAll = last.all();
+                if (lastAll.built || lastAll.notBuilt)
+                    std::fprintf(stderr, "[native:pipelines] tick=%llu last %.2fs: %s | since start: %s\n",
+                                 static_cast<unsigned long long>(tick), secs, ps2x::vkpipe::format(last).c_str(),
+                                 ps2x::vkpipe::format(ps2x::vkpipe::totals()).c_str());
+            }
             {
                 // DW5XL-DEBUG issue 101: how far native drawing gets (totals since start)
                 auto &n = ps2x::native::counters();

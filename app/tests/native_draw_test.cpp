@@ -11,6 +11,7 @@
 #include "gs/gs_record_format.h"
 #include "gs/gs_native_renderer.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include <string>
 #include "gs_util.hpp"   // paraLLEl-GS: VRAM addresses (swizzle_PS2)
 #include "gs/gs_texture_png.h"
@@ -1131,6 +1132,83 @@ void specularChecks()
     fs::remove_all(root, ec);
 }
 
+// Issue 103 (A4): pipelines built during play are counted where they are built. The first draw of a new state builds
+// the renderer's pipelines on the drawing thread (counted for the renderer, timed); the same draw again builds none.
+// With a pipeline cache file (PS2X_PIPELINE_CACHE_DIR), a second device's same draw is counted again, and every build
+// is sorted into cache hit, miss or unknown.
+static void setEnv(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1); else unsetenv(name);
+#endif
+}
+void pipelineChecks()
+{
+    using namespace ps2x::vkpipe;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    const auto cacheDir = std::filesystem::temp_directory_path() / "dw5xl_native_draw_pipelines";
+    std::error_code ec;
+    std::filesystem::remove_all(cacheDir, ec);
+    std::filesystem::create_directories(cacheDir, ec);
+    setEnv("PS2X_PIPELINE_CACHE_DIR", cacheDir.string().c_str());
+    Counts firstRun[2], secondDraw[2];
+    for (int run = 0; run < 2; ++run)   // run 1: a new device, the cache file run 0 saved
+    {
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr); return; }
+        const auto draw = [&] {
+            GSPrimitiveBatch p{};
+            p.state = drawState(0, 100);
+            p.state.context.test = 0;
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.iip = true;
+            p.vertexCount = 3;
+            p.vertices[0] = gsVertex({20, 20, 0, 200, 40, 40, 128});
+            p.vertices[1] = gsVertex({180, 30, 0, 40, 200, 40, 128});
+            p.vertices[2] = gsVertex({60, 150, 0, 40, 40, 200, 128});
+            b.Submit(p);
+            b.Flush();
+            std::vector<uint8_t> mem;
+            b.SnapshotVram(mem);   // the draw has run
+        };
+        const Report r0 = totals();
+        draw();
+        const Report r1 = totals();
+        draw();
+        const Report r2 = totals();
+        const auto delta = [](const Counts &a, const Counts &b) {
+            Counts d;
+            d.built = b.built - a.built; d.hits = b.hits - a.hits; d.misses = b.misses - a.misses;
+            d.unknown = b.unknown - a.unknown; d.ns = b.ns - a.ns; d.maxNs = b.maxNs;
+            return d;
+        };
+        firstRun[run] = delta(r0.by[Renderer], r1.by[Renderer]);
+        secondDraw[run] = delta(r1.by[Renderer], r2.by[Renderer]);
+        std::printf("pipelines (run %d, cache file %s): first draw built %llu (hit/miss/unknown %llu/%llu/%llu, %.2f ms), "
+                    "same draw again %llu; other threads %llu\n", run, run ? "saved by run 0" : "new",
+                    (unsigned long long)firstRun[run].built, (unsigned long long)firstRun[run].hits,
+                    (unsigned long long)firstRun[run].misses, (unsigned long long)firstRun[run].unknown,
+                    firstRun[run].ns / 1e6, (unsigned long long)secondDraw[run].built,
+                    (unsigned long long)(r2.by[Other].built - r0.by[Other].built));
+        CHECK(firstRun[run].built > 0u);                       // the new state's pipelines, counted for the renderer
+        CHECK(firstRun[run].ns > 0u && r1.by[Renderer].maxNs > 0u);
+        CHECK(firstRun[run].hits + firstRun[run].misses + firstRun[run].unknown == firstRun[run].built);
+        CHECK(secondDraw[run].built == 0u);                    // nothing new: no pipeline built
+        CHECK(r2.by[Other].built == r0.by[Other].built);       // this thread is the renderer's
+    }
+    CHECK(firstRun[1].built == firstRun[0].built);   // a new device builds the same pipelines again (from the cache)
+    CHECK(std::filesystem::exists(cacheDir / "vulkan-pipelines-renderer.bin"));
+    setEnv("PS2X_PIPELINE_CACHE_DIR", nullptr);
+    std::filesystem::remove_all(cacheDir, ec);
+}
+
 int main()
 {
 #ifdef _WIN32
@@ -1183,6 +1261,7 @@ int main()
         bounceChecks();
         lineChecks();
         blobShadowChecks();
+        pipelineChecks();   // issue 103 (A4)
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

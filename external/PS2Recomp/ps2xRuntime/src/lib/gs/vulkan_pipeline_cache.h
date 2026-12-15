@@ -22,6 +22,13 @@ inline std::string path(const char *name)
     return p + name;
 }
 
+// PS2X_PIPELINE_CACHE_DIR is set (tools and tests on CPU drivers use the cache file only then)
+inline bool explicitDir()
+{
+    const char *dir = std::getenv("PS2X_PIPELINE_CACHE_DIR");
+    return dir && *dir;
+}
+
 inline void load(Vulkan::Device &device, const char *name)
 {
     std::vector<uint8_t> data;
