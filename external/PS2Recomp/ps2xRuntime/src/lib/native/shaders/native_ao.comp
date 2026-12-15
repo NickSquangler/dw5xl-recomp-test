@@ -4,6 +4,9 @@
 // this frame (the ground, walls): from each pixel's 3D position (its depth and the game camera) and the surface's
 // direction (from the neighbours' depth), points around it in the open half-space are checked against the depth there;
 // the more of them lie behind what is drawn, the more the pixel is enclosed and darkened.
+// DW5XL-DEBUG issue 105 (A1): with a debug view on (registers.view), step 0 only counts (depth and Z range,
+// neighbours with the same Z, normals, occlusion), step 1 writes the view: the occlusion factor (white: none), the
+// view depth (near black to far white over the frame's range) or the normal (x, y, z as 0.5 + 0.5 * n).
 #include "native_apply_common.h"
 
 vec3 position_at(ivec2 X, out bool ok)
@@ -18,26 +21,78 @@ void main()
 	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(uvec2(X), registers.size)))
 		return;
+	const bool viewing = registers.view != 0u;
+	const bool count = viewing && registers.view_step == 0u, show = viewing && registers.view_step == 1u;
+	if (count)
+		atomicAdd(stats.v[kPixels], 1u);
 	bool ok, okx0, okx1, oky0, oky1;
 	vec3 P = position_at(X, ok);
 	if (!ok)
+	{
+		if (show)
+			imageStore(uColor, X, view_marker(false));
 		return;
+	}
 	vec3 X0 = position_at(X - ivec2(1, 0), okx0), X1 = position_at(X + ivec2(1, 0), okx1);
 	vec3 Y0 = position_at(X - ivec2(0, 1), oky0), Y1 = position_at(X + ivec2(0, 1), oky1);
+	if (count)
+	{
+		atomicAdd(stats.v[kWithDepth], 1u);
+		atomicMin(stats.v[kDepthMin], floatBitsToUint(P.z));   // positive floats order as their bits
+		atomicMax(stats.v[kDepthMax], floatBitsToUint(P.z));
+		const uint z = uint(gs_z(X));
+		atomicMin(stats.v[kZMin], z);
+		atomicMax(stats.v[kZMax], z);
+		if (okx1 && X.x + 1 < int(registers.size.x))
+		{
+			atomicAdd(stats.v[kPairsX], 1u);
+			if (uint(gs_z(X + ivec2(1, 0))) == z) atomicAdd(stats.v[kEqualX], 1u);
+		}
+		if (oky1 && X.y + 1 < int(registers.size.y))
+		{
+			atomicAdd(stats.v[kPairsY], 1u);
+			if (uint(gs_z(X + ivec2(0, 1))) == z) atomicAdd(stats.v[kEqualY], 1u);
+		}
+	}
+	if (show && registers.view == 3u)
+	{
+		// the view depth, over the frame's range (counted in step 0)
+		const float lo = uintBitsToFloat(stats.v[kDepthMin]), hi = uintBitsToFloat(stats.v[kDepthMax]);
+		const float g = hi > lo ? clamp((P.z - lo) / (hi - lo), 0.0, 1.0) : 0.0;
+		imageStore(uColor, X, vec4(g, g, g, 1.0));
+		return;
+	}
 	// the nearer neighbour on each axis (edges of objects would otherwise tilt the normal)
 	vec3 dx = (okx1 && (!okx0 || abs(X1.z - P.z) < abs(P.z - X0.z))) ? X1 - P : P - X0;
 	vec3 dy = (oky1 && (!oky0 || abs(Y1.z - P.z) < abs(P.z - Y0.z))) ? Y1 - P : P - Y0;
 	vec3 n = cross(dy, dx);
 	if (dot(n, n) < 1e-12)
+	{
+		if (count)
+			atomicAdd(stats.v[kDegenerate], 1u);
+		if (show)
+			imageStore(uColor, X, view_marker(true));
 		return;
+	}
 	n = normalize(n);
 	if (dot(n, P) > 0.0)
 		n = -n;   // towards the camera
+	if (count)
+	{
+		const vec3 m = abs(n);
+		atomicAdd(stats.v[m.y >= m.x && m.y >= m.z ? kNormalY : m.x >= m.z ? kNormalX : kNormalZ], 1u);
+	}
+	if (show && registers.view == 4u)
+	{
+		imageStore(uColor, X, vec4(n * 0.5 + 0.5, 1.0));
+		return;
+	}
 	vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
 	vec3 b = cross(n, t);
 	float noise = fract(52.9829189 * fract(0.06711056 * float(X.x) + 0.00583715 * float(X.y)));
 	const int kCount = 12;
 	float occluded = 0.0;
+	uint samples = 0u, noDepth = 0u, hits = 0u;
 	for (int i = 0; i < kCount; i++)
 	{
 		float a = (float(i) + noise) * 2.39996323;           // golden-angle spiral
@@ -48,13 +103,40 @@ void main()
 			continue;
 		vec2 qp = vec2(registers.fx * q.x / q.z + registers.cx - registers.ofx, registers.fy * q.y / q.z + registers.cy - registers.ofy);
 		float d = view_depth(gs_z(picture_pixel(qp)));
+		samples++;
 		if (d <= 0.0)
+		{
+			noDepth++;
 			continue;
+		}
 		// behind what is drawn there, and that surface near (not a far-away object in front)
 		float range = smoothstep(0.0, 1.0, registers.ao_radius / max(abs(P.z - d), 1e-3));
-		occluded += d < q.z - registers.ao_radius * 0.05 ? range : 0.0;
+		bool behind = d < q.z - registers.ao_radius * 0.05;
+		occluded += behind ? range : 0.0;
+		hits += behind ? 1u : 0u;
 	}
 	float ao = 1.0 - registers.ao_strength * occluded / float(kCount);
+	if (count)
+	{
+		atomicAdd(stats.v[kAoSamples], samples);
+		atomicAdd(stats.v[kAoNoDepth], noDepth);
+		atomicAdd(stats.v[kAoOccluded], hits);
+		if (ao < 0.999)
+		{
+			atomicAdd(stats.v[kAoPixels], 1u);
+			atomicAdd(stats.v[kAoSum], uint((1.0 - ao) * 10000.0 + 0.5));
+			atomicAdd(stats.v[kAoBins + log_bin(1.0 - ao)], 1u);
+			const vec3 c = imageLoad(uColor, X).rgb;
+			if (changes8(c, c * ao))
+				atomicAdd(stats.v[kAoChanged], 1u);
+		}
+	}
+	if (viewing)
+	{
+		if (show && registers.view == 1u)
+			imageStore(uColor, X, vec4(ao, ao, ao, 1.0));
+		return;
+	}
 	if (ao >= 0.999)
 		return;
 	vec4 c = imageLoad(uColor, X);

@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_backend.h"
 #include "image.hpp"   // Vulkan::ImageHandle (Granite)
 #include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
+#include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
 
 #include <cstdint>
@@ -88,6 +89,8 @@ public:
         uint64_t runs = 0, drawCalls = 0;   // runs of draws with one pipeline state; Vulkan draw calls
     };
     const Stats &stats() const { return m_stats; }
+    // DW5XL-DEBUG issue 105 (tests): the last effect view counters printed (native_apply_common.h kDepthMin ...)
+    const std::array<uint32_t, 64> &lastViewStats() const { return m_lastViewStats; }
 
     // Exposed for tests: where sample s sits in the pixel (in pixels, 0 <= x, y < 1), as paraLLEl-GS's ubershader
     // lays out its super samples.
@@ -150,6 +153,21 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
     };
     std::deque<GpuMarks> m_gpuMarks;
+    // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the effect view's counters of each frame, copied to the host and
+    // printed ([effect:view]) when the GPU has them
+    struct ViewReadback
+    {
+        Vulkan::BufferHandle buffer;
+        Vulkan::QueryPoolHandle done;
+        int view = 0;
+        uint32_t width = 0, height = 0;
+        float kx = 1.0f, ky = 1.0f;
+        uint64_t frame = 0;
+    };
+    std::deque<ViewReadback> m_viewReadbacks;
+    uint64_t m_viewFrames = 0;
+    std::array<uint32_t, 64> m_lastViewStats{};
+    void collectViewStats(bool wait);
     static bool gpuTimes();
     void collectGpuTimes();
     void storeTimed(const void *nativePass, void *surface, uint32_t reason);   // a ParallelGS::GSInterface::NativePass, an Impl::Surface
@@ -169,6 +187,7 @@ private:
         bool groundPending = false;  // the ground passes still to do (the first group of the frame)
         bool ao = false;             // ambient occlusion on the ground
         bool gi = false;             // bounce light (screen-space global illumination) on the ground
+        int view = 0;                // DW5XL-DEBUG issue 105: the effect debug view (native::Scene::EffectView)
         float rows[12] = {};         // view -> shadow map x, y (-1..1), depth (0..1)
         float range = 1.0f;          // the casters' depth range (view-space units), for the biases
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)

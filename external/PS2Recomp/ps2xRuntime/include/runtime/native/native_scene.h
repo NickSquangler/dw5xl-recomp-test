@@ -205,6 +205,14 @@ namespace ps2x::native
         // Phase 2: one bounce of light between what is on screen (screen-space global illumination; default on)
         static bool globalIllumination();
         static void setGlobalIllumination(bool on);
+        // DW5XL-DEBUG issue 105 (A1): the effect passes' debug view, PS2X_EFFECT_VIEW=ao|gi|depth|normal (dw5xl_gsrender
+        // --effect-view): at the frame's first character group the picture gets that pass's own result instead of the
+        // passes being applied (0 off, as without the switch: the passes as set). See EffectView.
+        enum class EffectView : int { Off = 0, Occlusion = 1, Bounce = 2, Depth = 3, Normal = 4 };
+        static EffectView effectView();
+        static void setEffectView(EffectView view);
+        static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal; anything else: Off
+        static const char *effectViewName(EffectView view);
         // Issue 101 M2: texture filtering of the native renderer: 0 as the PS2 (the game's filter, level 0 of HD
         // textures), else the game's and the HD textures' mip levels, trilinear, up to this many anisotropic taps
         // (2, 4, 8, 16; default 8)
