@@ -6,6 +6,9 @@
 //   <TEX0 hash>-<CLUT hash>-<bits>.png    palette textures
 //   ...-r<width>x<height>-<bits>.png      a region-clamped part of a texture (PCSX2 GSTextureCache::SourceRegion;
 //                                         older packs write the region's whole 64-bit value: -r<hex>-, also read)
+//   <any of these>.spec.png / .spec.dds   a shine map (specular highlights, not a PCSX2 name): red = how shiny,
+//                                         alpha = how sharp (opaque: the default); a palette texture's map named
+//                                         without the CLUT hash serves every palette of that image
 // where the TEX0 hash is XXH3-64 over the texture's GS memory (whole blocks for 32-bit and 8/4-bit indexed formats;
 // the expanded texels for 24/16-bit, 8H/4HL/4HH and textures smaller than a block), the CLUT hash is XXH3-64 over
 // the 16 or 256 palette colours expanded to 32 bits, and bits packs PSM, TW, TH and (16/24-bit only) TEXA. So a
@@ -56,10 +59,11 @@ struct TextureName
     uint64_t clutHash = 0;   // 0 without a palette
     uint32_t bits = 0;       // PSM:6 TW:4 TH:4 TCC:1 TA0:8 AEM:1 TA1:8
     uint32_t regionWidth = 0, regionHeight = 0;   // a region-clamped part: its size (0 on an axis without a region)
+    bool shine = false;      // the texture's shine map (.spec), not its picture
     bool operator==(const TextureName &o) const
     {
         return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits && regionWidth == o.regionWidth &&
-               regionHeight == o.regionHeight;
+               regionHeight == o.regionHeight && shine == o.shine;
     }
 };
 struct TextureNameHash
@@ -67,7 +71,7 @@ struct TextureNameHash
     size_t operator()(const TextureName &n) const
     {
         return size_t(n.tex0Hash ^ (n.clutHash * 31u) ^ (uint64_t(n.bits) << 7) ^ (uint64_t(n.regionWidth) << 40) ^
-                      (uint64_t(n.regionHeight) << 52));
+                      (uint64_t(n.regionHeight) << 52) ^ (n.shine ? 0x5bd1e995u : 0u));
     }
 };
 
@@ -142,6 +146,18 @@ public:
     // draws the original and asks again). GPU uploads are spread out (a few milliseconds per frame).
     Vulkan::ImageHandle lookup(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
                                uint32_t y, uint32_t w, uint32_t h, bool &pending);
+    // The same texture's shine map (specular highlights): the one for this palette, else the image's map named
+    // without a palette, or null. Loaded as replacements are (pending while it is read).
+    Vulkan::ImageHandle lookupShine(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
+                                    uint32_t y, uint32_t w, uint32_t h, bool &pending);
+    bool hasShineMaps() const { return m_shineFiles != 0; }
+    // Exposed for tests: which shine map a texture of this name uses (false: none).
+    bool shineFor(const TextureName &texture, TextureName &map) const;
+    // For tests: a replacement file known by name (as scan() finds them; not read).
+    void addFileForTest(const TextureName &n)
+    {
+        if (m_files.emplace(n, std::filesystem::path()).second && n.shine) ++m_shineFiles;
+    }
 
     // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
     // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
@@ -161,6 +177,8 @@ private:
     };
     static Parsed parse(const std::filesystem::path &file);
     Parsed read(const TextureName &n);   // from the pack file when it has it, else the loose file
+    bool rectMatches(uint64_t tex0, uint64_t clamp, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    Vulkan::ImageHandle fetch(Vulkan::Device &device, const TextureName &n, bool &pending);   // named: loaded or asked for
     void openOrBuildPack(const std::filesystem::path &folder);
     Vulkan::ImageHandle upload(Vulkan::Device &device, const TextureName &n, Parsed &p);
     void worker();
@@ -177,6 +195,7 @@ private:
     std::filesystem::path m_replacements, m_dumps;
     bool m_dump = false;
     std::unordered_map<TextureName, std::filesystem::path, TextureNameHash> m_files;
+    size_t m_shineFiles = 0;   // how many of m_files are shine maps (none: lookupShine costs nothing)
     // The pack file (all of m_files in one file, ready for the GPU), or null while it is missing/stale (then built by
     // m_packBuilder for the next session).
     std::unique_ptr<TexturePack> m_pack;

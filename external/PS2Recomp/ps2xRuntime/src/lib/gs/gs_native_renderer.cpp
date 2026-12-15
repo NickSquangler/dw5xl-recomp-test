@@ -122,12 +122,12 @@ ResourceLayout shadowVertexLayout()
 ResourceLayout fragmentLayout()
 {
     ResourceLayout l{};
-    l.sets[0].sampler_mask = 1u;         // the HD replacements' sampler
+    l.sets[0].sampler_mask = 0x21u;      // the HD replacements' sampler; 5: the shine maps' (trilinear)
     l.sets[0].sampled_image_mask = 2u;   // the shadow map
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
     l.sets[0].storage_buffer_mask = 0x18u;   // VRAM (texels, CLUTs), the draw states
     l.sets[0].fp_mask = 3u;
-    for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
+    for (int i = 0; i < 6; ++i) l.sets[0].meta[i].array_size = 1;
     // set 1: every HD replacement a group uses, one array (bindless): a texture change does not split the draws
     l.sets[1].separate_image_mask = 1u;
     l.sets[1].fp_mask = 1u;
@@ -194,7 +194,8 @@ struct NativeRenderer::State
     uint32_t tex0, tex1, texa, regionU, regionV;
     uint32_t mip;         // M2 (texture filtering): MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12)
     uint32_t mipBase[6];  // M2: the game's levels 1-6: TBP (14), TBW (6)
-    uint32_t pad[2];      // pad[0]: the HD replacement's index in the group's array (native_draw.frag pad2[0])
+    uint32_t pad[2];      // pad[0]: the HD replacement's index in the group's array (native_draw.frag pad2[0]);
+                          // pad[1]: the shine map's index (16 bits) and the highlight's strength (16 bits, flag 26)
     float hdRect[4];      // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
     float light[4];       // phase 2: per-pixel lighting
     float lightColor[4];
@@ -427,10 +428,12 @@ struct NativeRenderer::Impl
     {
         size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
     };
-    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements;
+    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps;
     // clamp: the draw's CLAMP register. Region-clamped draws (menu text, icons, portraits) use replacements named after
-    // their region, as PCSX2 names them; rect gets the texels the replacement covers.
-    ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t rect[4])
+    // their region, as PCSX2 names them; rect gets the texels the replacement covers. shine: the texture's shine map
+    // (specular highlights) instead of its replacement.
+    ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t rect[4],
+                            bool shine = false)
     {
         if (!textures) return {};
         const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
@@ -438,12 +441,14 @@ struct NativeRenderer::Impl
         const GSMemoryShadow &memory = textures->memory();
         const uint64_t version = memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
                                  memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
-        if (replacements.size() > 8192) replacements.clear();
+        auto &cache = shine ? shineMaps : replacements;
+        if (cache.size() > 8192) cache.clear();
         const uint64_t regionKey = (uint64_t(rect[0]) << 48) ^ (uint64_t(rect[1]) << 32) ^ (uint64_t(rect[2]) << 16) ^ rect[3];
-        Replacement &r = replacements[{tex0 ^ (regionKey * 0x9E3779B97F4A7C15ull), texa}];
+        Replacement &r = cache[{tex0 ^ (regionKey * 0x9E3779B97F4A7C15ull), texa}];
         if (r.version == version) return r.image;
         bool pending = false;
-        ImageHandle hd = textures->lookup(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending);
+        ImageHandle hd = shine ? textures->lookupShine(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending)
+                               : textures->lookup(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending);
         if (hd || !pending)   // while one is still loading, ask again
         {
             r.version = version;
@@ -933,6 +938,22 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             st.maxColor[k] = mesh->maxColor[k];
         }
     }
+    // Specular highlights: a character's texture with a shine map (textures/<serial>/replacements/<name>.spec.png)
+    // gets a highlight from the program's light (flag 26; the map's index and the strength in pad[1])
+    if ((flags & 1u) && (flags & (1u << 16)) && character && !readsPicture && native::Scene::specular() && textures &&
+        textures->hasShineMaps())
+    {
+        uint32_t shineRect[4];
+        if (ImageHandle map = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, shineRect, true))
+        {
+            flags |= 1u << 26;
+            if (!(flags & (1u << 20)))   // without an HD replacement the map covers the same texels one would
+                for (int k = 0; k < 4; ++k) st.hdRect[k] = float(shineRect[k]);
+            const uint32_t strength = uint32_t(std::lround(native::Scene::specularMax() * 65535.0f));
+            st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (strength << 16);
+            ++native::counters().shineDraws;
+        }
+    }
     const uint32_t csel = (c.alpha >> 4) & 3u;
     flags |= csel << 13;
     // Shadows: characters, buildings, trees and fences cast them (the terrain only receives: the ground pass).
@@ -1384,6 +1405,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
             else
                 cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
+            cmd.set_sampler(0, 5, impl.filteredSampler(1));   // shine maps: trilinear, no anisotropic taps
             cmd.set_bindless(1, hdSet);
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);

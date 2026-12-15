@@ -18,15 +18,18 @@
 #include <vector>
 
 namespace ps2x::gs {
+// What a pack entry is: a texture's picture, or its shine map (TextureName::shine).
+constexpr uint8_t kPackTexture = 0, kPackShine = 1;
 // The PCSX2 name fields of a texture (gs_texture_replace.h TextureName, without that header's dependencies).
 struct PackKey
 {
     uint64_t tex0Hash = 0, clutHash = 0;
     uint32_t bits = 0, regionWidth = 0, regionHeight = 0;
+    uint8_t kind = kPackTexture;
     bool operator==(const PackKey &o) const
     {
         return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits && regionWidth == o.regionWidth &&
-               regionHeight == o.regionHeight;
+               regionHeight == o.regionHeight && kind == o.kind;
     }
 };
 struct PackKeyHash
@@ -34,7 +37,7 @@ struct PackKeyHash
     size_t operator()(const PackKey &k) const
     {
         return size_t(k.tex0Hash * 0x9E3779B97F4A7C15ull ^ k.clutHash ^ (uint64_t(k.bits) << 17) ^
-                      (uint64_t(k.regionWidth) << 40) ^ k.regionHeight);
+                      (uint64_t(k.regionWidth) << 40) ^ k.regionHeight ^ (uint64_t(k.kind) << 62));
     }
 };
 

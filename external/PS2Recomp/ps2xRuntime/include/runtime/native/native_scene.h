@@ -98,6 +98,7 @@ namespace ps2x::native
         std::atomic<uint64_t> shadowMaps{0};
         // issue 101 M1: high-resolution pictures read from VRAM / written back to VRAM (each a full copy)
         std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
+        std::atomic<uint64_t> shineDraws{0};      // character draws with a shine map (specular highlights)
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
         // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
@@ -135,6 +136,12 @@ namespace ps2x::native
         // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
         static bool perPixelLighting();
         static void setPerPixelLighting(bool on);
+        // Specular highlights on characters' textures that have a shine map (needs per-pixel lighting; default on).
+        // specularMax: what the strongest map value adds at most, as a share of full brightness (PS2X_SPECULAR_MAX,
+        // default 0.35).
+        static bool specular();
+        static void setSpecular(bool on);
+        static float specularMax();
         // Phase 2: characters cast real-time shadows (default on)
         static bool shadows();
         static void setShadows(bool on);
