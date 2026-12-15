@@ -153,5 +153,27 @@ private:
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
+    // DW5XL-DEBUG issue 103 step 4 (census): PS2X_PICTURE_READ_TRACE=1 logs every accepted draw that samples a
+    // buffer drawn into before (this frame or an earlier one): colour or Z, which buffer, the draw's shape, blend,
+    // alpha test, where it writes and where it sits in the frame. One [picread:frame] line per renderer frame.
+    // PS2X_PICTURE_READ_TRACE=2 also logs every draw ([picread:draw]).
+    struct TraceBuffer
+    {
+        uint32_t base = 0, fbw = 0, psm = 0;   // base in blocks (256 bytes)
+        bool z = false;
+        std::bitset<512> pages;
+        uint64_t frame = 0;                    // the renderer frame that last drew into it
+        uint32_t lastDraw = 0;                 // its draw index in that frame
+        int32_t rect[4] = {};                  // the area drawn (union, this frame)
+    };
+    void traceDraw(const GSContext &c, const GSDrawState &s, const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
+                   const std::bitset<512> &texPages, bool readsPicture, const int32_t rect[4], bool writesColor, bool writesZ,
+                   uint32_t fpsm, uint32_t zpsm);
+    void traceFrameEnd();
+    void traceNote(uint32_t base, uint32_t fbw, uint32_t psm, bool z, const int32_t rect[4], uint32_t index);
+    void traceTransfer(const GSTransferCommand &command);   // uploads drop buffers; local copies from them are reads
+    std::vector<TraceBuffer> m_traceBuffers;
+    uint64_t m_traceFrame = 1;
+    uint32_t m_traceDraws = 0, m_traceFirstCharacter = 0, m_traceLast3D = 0, m_traceReads = 0;
 };
 } // namespace ps2x::gs
