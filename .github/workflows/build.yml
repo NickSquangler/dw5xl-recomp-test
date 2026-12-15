@@ -61,7 +61,7 @@ jobs:
           -DPS2X_PARALLEL_GS_SOURCE_DIR="$PWD/app/deps/parallel-gs"
           -DPS2X_FFMPEG_PREBUILT_URL="/inputs/$FFMPEG_ZIP"
       - name: Build
-        run: cmake --build app/build-win
+        run: cmake --build app/build-win -- -k 0 # every failure in one run
       - name: Build the recompiler for Windows
         run: >
           cmake -S external/PS2Recomp -B build-recomp-win -G Ninja -DCMAKE_BUILD_TYPE=Release
