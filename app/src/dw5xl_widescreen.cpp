@@ -340,6 +340,7 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("upscaler", text)) runtime.setPresentUpscaler(text != "off");   // NIS unless turned off
     if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
     if (ps2x::settings::loadText("smooth_lighting", text)) ps2x::native::Scene::setPerPixelLighting(text != "off");
+    if (ps2x::settings::loadText("specular", text)) ps2x::native::Scene::setSpecular(text != "off");
     if (ps2x::settings::loadText("shadows", text)) ps2x::native::Scene::setShadows(text != "off");
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");

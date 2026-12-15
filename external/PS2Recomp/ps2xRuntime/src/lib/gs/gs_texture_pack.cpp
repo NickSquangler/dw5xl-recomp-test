@@ -4,7 +4,7 @@
 // Layout (little endian): a 64-byte header -- "DW5XLTP1", u32 version, u32 entries, u64 signature, u64 index offset,
 // u64 index bytes, padding -- then the textures (each 4 KB aligned: its levels one after another, as DdsImage::data),
 // then the index: per texture its PackKey (u64 tex0 hash, u64 clut hash, u32 bits, u32 region width, u32 region
-// height), u8 format, u8 levels, u16 0, u32 width, u32 height, u64 offset, u64 bytes. The header is written last, so
+// height), u8 format, u8 levels, u8 kind (PackKey::kind; 0 in packs made before shine maps), u8 0, u32 width, u32 height, u64 offset, u64 bytes. The header is written last, so
 // a pack whose build stopped has no valid header and is ignored.
 #include "gs_texture_pack.h"
 #include "gs_texture_mips.h"
@@ -136,7 +136,7 @@ bool buildTexturePack(const std::filesystem::path &path, const std::vector<PackS
                 const PackKey &k = sources[i].key;
                 put64(e, k.tex0Hash); put64(e + 8, k.clutHash); put32(e + 16, k.bits);
                 put32(e + 20, k.regionWidth); put32(e + 24, k.regionHeight);
-                e[28] = uint8_t(image.format); e[29] = uint8_t(image.levels);
+                e[28] = uint8_t(image.format); e[29] = uint8_t(image.levels); e[30] = k.kind;
                 put32(e + 32, image.width); put32(e + 36, image.height);
                 put64(e + 40, at); put64(e + 48, image.data.size());
                 index.insert(index.end(), e, e + kEntry);
@@ -210,11 +210,12 @@ bool TexturePack::open(const std::filesystem::path &path, uint64_t signature)
         PackKey k;
         k.tex0Hash = get64(e); k.clutHash = get64(e + 8); k.bits = get32(e + 16);
         k.regionWidth = get32(e + 20); k.regionHeight = get32(e + 24);
+        k.kind = e[30];
         Entry en;
         en.format = e[28]; en.levels = e[29];
         en.width = get32(e + 32); en.height = get32(e + 36);
         en.offset = get64(e + 40); en.bytes = get64(e + 48);
-        if (en.format > uint8_t(DdsFormat::BC7) || !en.levels || en.offset + en.bytes > indexAt ||
+        if (en.format > uint8_t(DdsFormat::BC7) || !en.levels || k.kind > kPackShine || en.offset + en.bytes > indexAt ||
             ddsChainBytes(DdsFormat(en.format), en.width, en.height, en.levels) != en.bytes)
         {
             m_index.clear();

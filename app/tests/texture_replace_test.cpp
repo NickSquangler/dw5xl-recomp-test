@@ -69,6 +69,38 @@ int main()
         CHECK(!(q == p));
         CHECK(!GSTextureReplacer::parseFileName("1234abcd-rzz-00004d93.png", back));
         CHECK(!GSTextureReplacer::parseFileName("1234abcd-r0x0-00004d93.png", back));
+        // shine maps (issue: specular highlights): <name>.spec.png / .spec.dds, a separate name from the texture's
+        CHECK(GSTextureReplacer::parseFileName("ffeeddccbbaa9988-102030405060708-00002513.spec.png", back) && back.shine &&
+              back.tex0Hash == p.tex0Hash && back.clutHash == p.clutHash && back.bits == p.bits);
+        CHECK(!(back == p));
+        CHECK(GSTextureReplacer::fileName(back) == "ffeeddccbbaa9988-102030405060708-00002513.spec.png");
+        CHECK(GSTextureReplacer::parseFileName("FFEEDDCCBBAA9988-00002513_upscayl.SPEC.dds", back) && back.shine &&
+              back.clutHash == 0);
+        CHECK(GSTextureReplacer::parseFileName(GSTextureReplacer::fileName(p), back) && !back.shine);
+        CHECK(GSTextureReplacer::parseFileName("1234abcd-00004d93.specular.png", back) && !back.shine);   // only .spec.
+        // which map a texture uses: its palette's, else the image's map named without a palette
+        {
+            auto r = GSTextureReplacer::createForTest();
+            TextureName map;
+            CHECK(!r->hasShineMaps() && !r->shineFor(p, map));
+            TextureName any = p;
+            any.clutHash = 0;
+            any.shine = true;
+            r->addFileForTest(any);
+            CHECK(r->hasShineMaps());
+            TextureName otherPalette = p;
+            otherPalette.clutHash = 0x1111ull;
+            CHECK(r->shineFor(p, map) && map == any);
+            CHECK(r->shineFor(otherPalette, map) && map == any);
+            TextureName own = p;
+            own.shine = true;
+            r->addFileForTest(own);
+            CHECK(r->shineFor(p, map) && map == own);              // this palette's map wins
+            CHECK(r->shineFor(otherPalette, map) && map == any);
+            TextureName otherImage = p;
+            otherImage.tex0Hash ^= 1u;
+            CHECK(!r->shineFor(otherImage, map));
+        }
 
         // PCSX2 SourceRegion::Create
         const uint64_t t9 = tex0(0x3900, 8, 0x14, 9, 9);
