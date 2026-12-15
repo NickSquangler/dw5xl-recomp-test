@@ -426,6 +426,7 @@ void GSTextureReplacer::scan()
             // One file per texture: a DDS wins over a PNG of the same name (smaller on the GPU, as PCSX2 packs ship).
             auto [entry, added] = m_files.emplace(n, it->path());
             if (!added && ext == ".dds") entry->second = it->path();
+            if (added && n.shine) ++m_shineFiles;
         }
         else
             ++skipped;
@@ -437,7 +438,7 @@ void GSTextureReplacer::scan()
 
 std::string GSTextureReplacer::fileName(const TextureName &n)
 {
-    char buf[128];
+    char buf[136];
     const bool region = n.regionWidth || n.regionHeight;   // PCSX2's current region form: -r<width>x<height>-
     if (n.clutHash && region)
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%" PRIx64 "-r%ux%u-%08x.png", n.tex0Hash, n.clutHash, n.regionWidth,
@@ -448,7 +449,9 @@ std::string GSTextureReplacer::fileName(const TextureName &n)
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%" PRIx64 "-%08x.png", n.tex0Hash, n.clutHash, n.bits);
     else
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%08x.png", n.tex0Hash, n.bits);
-    return buf;
+    if (!n.shine) return buf;
+    std::string spec = buf;
+    return spec.insert(spec.size() - 4, ".spec");   // a shine map: <name>.spec.png
 }
 
 bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
@@ -459,6 +462,8 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     // Some packs add text after the name (an upscaler's "_upscayl_8x_..."): PCSX2 skips such files; here the part
     // before the first underscore (never part of a PCSX2 name) is the name.
     const std::string base = file.substr(0, file.find('.'));
+    // <name>.spec.<ext>: the texture's shine map (our own suffix, after the PCSX2 name)
+    const bool shine = lower(file).compare(base.size(), 6, ".spec.") == 0;
     const std::string name = lower(base.substr(0, base.find('_')));
     if (name.find("-mip") != std::string::npos) return false;
     std::vector<std::string> parts;
@@ -510,7 +515,7 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     else if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
         ok = true;
     if (!ok || (region && !regionWidth && !regionHeight)) return false;
-    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight};   // bit 14: the old TCC (see name())
+    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight, shine};   // bit 14: the old TCC (see name())
     return true;
 }
 
@@ -680,7 +685,10 @@ GSTextureReplacer::~GSTextureReplacer()
 
 namespace
 {
-PackKey packKey(const TextureName &n) { return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight}; }
+PackKey packKey(const TextureName &n)
+{
+    return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight, n.shine ? kPackShine : kPackTexture};
+}
 }
 
 void GSTextureReplacer::openOrBuildPack(const std::filesystem::path &folder)
@@ -871,18 +879,8 @@ Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t t
 {
     pending = false;
     ++m_lookups;
-    // A replacement covers exactly the texels the renderer decodes: they must be PCSX2's.
-    const TextureRegion region = TextureRegion::fromClamp(tex0, clamp);
-    uint32_t rx, ry, tw, th;
-    region.rect(tex0, rx, ry, tw, th);
-    if (rx != x || ry != y || tw != w || th != h)
-    {
-        if (++m_rectMismatches <= 8u)
-            std::fprintf(stderr, "[gs:textures] region not matched: renderer %u,%u %ux%u, PCSX2 %u,%u %ux%u (TEX0 %016" PRIx64
-                                 " CLAMP %011" PRIx64 ")%s\n", x, y, w, h, rx, ry, tw, th, tex0, clamp,
-                         m_rectMismatches == 8u ? "; no more of these are logged" : "");
-        return {};
-    }
+    if (!rectMatches(tex0, clamp, x, y, w, h)) return {};
+    const uint32_t tw = w, th = h;
     TextureName n;
     if (!name(tex0, texa, n, nullptr, clamp)) return {};
     if (m_dump && m_dumped.insert(n).second)
@@ -896,6 +894,47 @@ Vulkan::ImageHandle GSTextureReplacer::lookup(Vulkan::Device &device, uint64_t t
                 std::fprintf(stderr, "[gs:textures] cannot write %s\n", path.string().c_str());
         }
     }
+    return fetch(device, n, pending);
+}
+
+bool GSTextureReplacer::rectMatches(uint64_t tex0, uint64_t clamp, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    // A replacement covers exactly the texels the renderer decodes: they must be PCSX2's.
+    const TextureRegion region = TextureRegion::fromClamp(tex0, clamp);
+    uint32_t rx, ry, tw, th;
+    region.rect(tex0, rx, ry, tw, th);
+    if (rx == x && ry == y && tw == w && th == h) return true;
+    if (++m_rectMismatches <= 8u)
+        std::fprintf(stderr, "[gs:textures] region not matched: renderer %u,%u %ux%u, PCSX2 %u,%u %ux%u (TEX0 %016" PRIx64
+                             " CLAMP %011" PRIx64 ")%s\n", x, y, w, h, rx, ry, tw, th, tex0, clamp,
+                     m_rectMismatches == 8u ? "; no more of these are logged" : "");
+    return false;
+}
+
+bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map) const
+{
+    // this palette's map first, then the image's map for every palette (named without the CLUT hash)
+    map = texture;
+    map.shine = true;
+    if (m_files.count(map)) return true;
+    if (!map.clutHash) return false;
+    map.clutHash = 0;
+    return m_files.count(map) != 0;
+}
+
+Vulkan::ImageHandle GSTextureReplacer::lookupShine(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp,
+                                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool &pending)
+{
+    pending = false;
+    if (!m_shineFiles || !rectMatches(tex0, clamp, x, y, w, h)) return {};
+    TextureName n, map;
+    if (!name(tex0, texa, n, nullptr, clamp) || !shineFor(n, map)) return {};
+    return fetch(device, map, pending);
+}
+
+Vulkan::ImageHandle GSTextureReplacer::fetch(Vulkan::Device &device, const TextureName &n, bool &pending)
+{
+    pending = false;
     const auto file = m_files.find(n);
     if (file == m_files.end() || m_failed.count(n)) return {};
     if (const auto loaded = m_loaded.find(n); loaded != m_loaded.end())

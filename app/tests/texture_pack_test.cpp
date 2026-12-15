@@ -111,6 +111,24 @@ int main()
     std::vector<PackSource> fewer(sources.begin(), sources.end() - 1);
     check(packSignature(dir / "replacements", fewer) != sig, "a removed file changes the signature");
 
+    // Shine maps (specular highlights): the same PCSX2 name as a texture, a separate entry (index byte 30)
+    {
+        std::vector<PackSource> withShine = {sources[3], sources[3]};
+        withShine[1].key.kind = ps2x::gs::kPackShine;
+        withShine[1].file = dir / "replacements" / "d.spec.png";
+        std::vector<uint32_t> map(4 * 4, 0xFF404040u);
+        check(savePngRgba8(withShine[1].file.string(), map.data(), 4, 4), "shine map PNG written");
+        const fs::path shinePath = dir / "shine.dw5xltp";
+        const uint64_t shineSig = packSignature(dir / "replacements", withShine);
+        check(buildTexturePack(shinePath, withShine, shineSig, 1, nullptr, nullptr, error), "pack with a shine map built");
+        TexturePack sp;
+        check(sp.open(shinePath, shineSig) && sp.size() == 2, "texture and shine map are two entries");
+        DdsImage tex, shine;
+        check(sp.read(withShine[0].key, tex) && tex.width == 12, "the texture reads as itself");
+        check(sp.read(withShine[1].key, shine) && shine.width == 4 && (shine.data[0] & 0xFFu) == 0x40u,
+              "the shine map reads as itself");
+    }
+
     // Damaged: a cut-off pack is refused.
     fs::resize_file(packPath, fs::file_size(packPath) - 30, ec);
     TexturePack damaged;

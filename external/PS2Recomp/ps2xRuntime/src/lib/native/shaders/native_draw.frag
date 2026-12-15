@@ -17,6 +17,8 @@ layout(location = 5) flat in uint vState;
 layout(set = 0, binding = 0) uniform sampler uHdSampler;
 layout(set = 1, binding = 0) uniform texture2D uHd[];
 #define HD_TEXTURE sampler2D(uHd[nonuniformEXT(ST.pad2[0])], uHdSampler)
+layout(set = 0, binding = 5) uniform sampler uShineSampler;   // shine maps (specular highlights): trilinear
+#define SHINE_MAP sampler2D(uHd[nonuniformEXT(ST.pad2[1] & 0xffffu)], uShineSampler)
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // phase 2: the characters' shadow map (flags bit 17)
 layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // strength, ground bias, texel, character bias
 
@@ -46,7 +48,8 @@ struct DrawState
 	                    // factor (0 As, 2 FIX), 16 per-pixel lighting, 17 shadows, 18 world lighting (the vertex
 	                    // colour is the program's input colour), 19 world drawn after the ground pass: shadowed as the
 	                    // ground is, 20 HD replacement bound, 21 bilinear, 22-23 WMT, 24 texture filtering (M2), 25 the
-	                    // texture is a high-resolution picture of a frame buffer (M1; bound like an HD replacement)
+	                    // texture is a high-resolution picture of a frame buffer (M1; bound like an HD replacement), 26 a
+	                    // shine map (specular highlights; pad2[1]: its index in uHd (16 bits), strength (16 bits))
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -218,6 +221,8 @@ void main()
 	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
 	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
 	vec4 cv = vColor * 255.0;
+	vec3 specN = vec3(0.0);   // specular highlights (flag 26): the unit normal and the lit share (N.L, 0 in shadow)
+	float specLit = 0.0;
 	if (flag(16))
 	{
 		// Phase 2: the character program's lighting, min(vf12 * max(N.L, 0) + vf15, vf29), at every pixel instead of
@@ -227,6 +232,11 @@ void main()
 		float nl = max(dot(n, ST.light.xyz), 0.0);
 		if (flag(17) && !flag(19))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
+		if (flag(26) && len > 1e-6)
+		{
+			specN = vNormal / len;
+			specLit = min(nl, 1.0);
+		}
 		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
 			cv.rgb = min(floor(cv.rgb * (ST.ambient.rgb + ST.light_color.rgb * nl)), ST.max_color.rgb);
 		else
@@ -290,6 +300,17 @@ void main()
 		{
 			c.rgb = min(cv.rgb * ct.rgb / 128.0 + cv.a, 255.0);
 			c.a = tcc ? (tfx == 2u ? min(ct.a + cv.a, 255.0) : ct.a) : cv.a;
+		}
+		if (flag(26))
+		{
+			// Blinn-Phong from the program's light: map red = how shiny, alpha = how sharp (exponent 8..32); the
+			// highlight takes the light's and the texel's colour (metal reflects its own colour), at most the
+			// strength's share of full brightness. A map value of 0 adds exactly nothing.
+			vec4 m = textureGrad(SHINE_MAP, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw);
+			float e = 8.0 * exp2(2.0 * m.a);
+			vec3 h = normalize(normalize(ST.light.xyz) - normalize(vView));
+			float k = float(ST.pad2[1] >> 16u) / 65535.0 * m.r * pow(max(dot(specN, h), 0.0), e) * specLit;
+			c.rgb = min(c.rgb + k * 255.0 * (ST.light_color.rgb / 128.0) * (ct.rgb / 128.0), 255.0);
 		}
 	}
 	if (flag(17) && (!flag(16) || flag(19)))
