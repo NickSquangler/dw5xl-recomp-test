@@ -20,6 +20,7 @@
 
 #include "runtime/native/native_scene.h"
 #include "gs/gs_record_format.h"
+#include "gs/gs_ui_layer_mode.h"   // issue 103 step 4
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
@@ -27,6 +28,7 @@
 #include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
+#include <algorithm>
 #include <cfenv>
 #include <cstdio>
 #include <cstdlib>
@@ -153,6 +155,21 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "shadow_quality")   // issue 106: off|low|medium|high|ultra
+                {
+                    const char *names[5] = {"off", "low", "medium", "high", "ultra"};
+                    int level = -1;
+                    for (int q = 0; q < 5; ++q) if (value == names[q]) level = q;
+                    if (level < 0) throw std::runtime_error("--set shadow_quality=off|low|medium|high|ultra");
+                    ps2x::native::Scene::setShadowQuality(level);
+                    continue;
+                }
+                if (key == "aa")   // issue 101 M3: ANTI-ALIASING off|smaa|taa
+                {
+                    if (value != "off" && value != "smaa" && value != "taa") throw std::runtime_error("--set aa=off|smaa|taa");
+                    ps2x::native::Scene::setAntiAliasing(value == "taa" ? 2 : value == "smaa" ? 1 : 0);
+                    continue;
+                }
                 if (value != "on" && value != "off") throw std::runtime_error("--set " + kv + ": name=on|off");
                 const bool on = value == "on";
                 namespace n = ps2x::native;
@@ -165,7 +182,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|occlusion|bounce|terrain|buildings|props|world");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -437,8 +454,9 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.shownFromSource.load());
                         }
                         if (n.gpuGroups.load())   // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (needs PS2X_GPU_TIMES=1)
-                            std::printf("  gpu: load %.3f ms, shadow map %.3f ms, effects %.3f ms, draws %.3f ms, write-back %.3f ms (%llu groups)\n",
+                            std::printf("  gpu: load %.3f ms, shadow map %.3f ms, effects %.3f ms (shadows on the ground %.3f ms), draws %.3f ms, write-back %.3f ms (%llu groups)\n",
                                         n.gpuNs[0].load() / 1e6, n.gpuNs[1].load() / 1e6, n.gpuNs[2].load() / 1e6,
+                                        n.gpuShadowApplyNs.load() / 1e6,
                                         n.gpuNs[3].load() / 1e6, n.gpuNs[4].load() / 1e6, (unsigned long long)n.gpuGroups.load());
                         // issue 105 (A2): occlusion and bounce light, and where they ran
                         if (n.gpuGroups.load() || n.effectsAt[0].load() + n.effectsAt[1].load() + n.effectsAt[2].load() + n.effectsAt[3].load())
@@ -446,6 +464,13 @@ int main(int argc, char **argv)
                                         n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
                                         (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
+                        if (n.taaPasses.load())   // issue 101 M3 step 2: TAA resolves (GPU time with PS2X_GPU_TIMES=1, part of effects)
+                            std::printf("  taa: resolves %llu, without history %llu, camera motion record/ground/none %llu/%llu/%llu, "
+                                        "depth saved %llu, gpu %.3f ms\n",
+                                        (unsigned long long)n.taaPasses.load(), (unsigned long long)n.taaNoHistory.load(),
+                                        (unsigned long long)n.taaMotion[0].load(), (unsigned long long)n.taaMotion[1].load(),
+                                        (unsigned long long)n.taaMotion[2].load(), (unsigned long long)n.taaDepthSaves.load(),
+                                        n.gpuTaaNs.load() / 1e6);
                         if (const uint64_t looked = n.texHits.load() + n.texMisses.load() + n.texStale.load())
                             // issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE=1)
                             std::printf("  texture cache: hits %llu (%.1f %%), new %llu, changed %llu, decodes %llu, "
@@ -455,9 +480,26 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.texDecodes.load(), (unsigned long long)n.texEvicted.load(),
                                         (unsigned long long)n.texEntries.load(), double(n.texBytes.load()) / 1048576.0);
                         if (n.shadowMaps.load())
+                        {
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
                                         (unsigned long long)n.shadowMaps.load(), (unsigned long long)n.shadowCastersMin.load(),
                                         (unsigned long long)n.shadowCastersMax.load());
+                            // issue 106: the last frame's maps (texel in view units, casters), casters no map drew
+                            const char *levels[5] = {"off", "low", "medium", "high", "ultra"};
+                            std::string maps;
+                            for (uint32_t i = 0; i < std::min<uint32_t>(n.shadowCascades.load(), 4u); ++i)
+                            {
+                                char buf[96];
+                                std::snprintf(buf, sizeof(buf), "%s%.2f units/texel %llu casters", maps.empty() ? "" : "; ",
+                                              double(n.shadowTexel[i].load()), (unsigned long long)n.shadowCasters[i].load());
+                                maps += buf;
+                            }
+                            std::printf("  shadow quality %s: {%s}; left out in view %llu, beyond the last %llu; snapped record/motion/view %llu/%llu/%llu\n",
+                                        levels[std::min<uint32_t>(n.shadowLevel.load(), 4u)], maps.c_str(),
+                                        (unsigned long long)n.shadowLeftOut.load(), (unsigned long long)n.shadowBeyond.load(),
+                                        (unsigned long long)n.shadowSnap[0].load(), (unsigned long long)n.shadowSnap[1].load(),
+                                        (unsigned long long)n.shadowSnap[2].load());
+                        }
                         if (n.blobShadowsSkipped.load())   // issue 103: the game's round shadows left out (SHADOWS on)
                             std::printf("  game blob shadows left out: %llu triangles\n", (unsigned long long)n.blobShadowsSkipped.load());
                         // Issue 103 step 1: frames drawn whole by the frame queue
@@ -471,6 +513,16 @@ int main(int argc, char **argv)
                                     (unsigned long long)n.recordWaits.load(),
                                     (unsigned long long)n.shadowsFromThisFrame.load(), (unsigned long long)n.worldFromRecord.load(),
                                     (unsigned long long)n.worldNotFromRecord.load());
+                        if (ps2x::gs::uiLayerMode())   // issue 103 step 4: the 2D layer (PS2X_UI_LAYER)
+                        {
+                            const ps2x::gs::UiLayerTotals u = ps2x::gs::uiLayerTotals();
+                            std::printf("  ui layer: started %llu, ended %llu (by 3D after it %llu), draws %llu, groups %llu, draw calls %llu, "
+                                        "composites %llu, copies not composited %llu, shown %llu\n",
+                                        (unsigned long long)u.starts, (unsigned long long)u.ends, (unsigned long long)u.endsBy3D,
+                                        (unsigned long long)u.layerDraws, (unsigned long long)u.groups, (unsigned long long)u.drawCalls,
+                                        (unsigned long long)u.composites, (unsigned long long)u.notComposited,
+                                        (unsigned long long)u.shown);
+                        }
                     }
                     if (ticks.empty())
                         return 0;

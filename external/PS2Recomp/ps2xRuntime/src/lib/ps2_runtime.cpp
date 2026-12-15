@@ -10,6 +10,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_present_stats.h"
 #include "gs/gs_trace.h"
+#include "gs/gs_ui_layer_mode.h"   // issue 103 step 4 (the [native:ui] line)
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_device_queue.h"
 #include "runtime/ps2_settings.h"
@@ -821,6 +822,12 @@ namespace ps2x_dev
                                  (unsigned long long)n.recordWaits.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
                                  (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
+                // Issue 103 step 5: runs not executed because the program's packet was built (PS2X_SKIP_NATIVE_VU1=1)
+                if (ps2x::native::Scene::enabled())
+                    std::fprintf(stderr, "[native:skip] on=%d skipped chars=%llu terrain=%llu buildings=%llu props=%llu\n",
+                                 int(ps2x::native::Scene::skipVu1()), (unsigned long long)n.skipped[0].load(),
+                                 (unsigned long long)n.skipped[1].load(), (unsigned long long)n.skipped[2].load(),
+                                 (unsigned long long)n.skipped[3].load());
 
                     {
                         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes in this window, in ms per
@@ -851,6 +858,45 @@ namespace ps2x_dev
                                          static_cast<unsigned long long>(groups),
                                          static_cast<unsigned long long>(fxAt[0]), static_cast<unsigned long long>(fxAt[1]),
                                          static_cast<unsigned long long>(fxAt[2]), static_cast<unsigned long long>(fxAt[3]));
+                        // issue 106: SHADOW QUALITY, the last frame's maps (view units per texel, caster triangles), casters
+                        // no map drew (in the view / beyond the last cascade, totals), how the cascades snapped (totals),
+                        // and the shadows' GPU time per game frame: the maps, and the ground's pass (part of effects)
+                        static uint64_t s_applyNs = 0;
+                        const uint64_t applyNs = n.gpuShadowApplyNs.load() - s_applyNs;
+                        s_applyNs += applyNs;
+                        if (n.shadowLevel.load())
+                        {
+                            static const char *const kLevels[5] = {"off", "low", "medium", "high", "ultra"};
+                            std::string maps;
+                            for (uint32_t i = 0; i < std::min<uint32_t>(n.shadowCascades.load(), 4u); ++i)
+                            {
+                                char buf[64];
+                                std::snprintf(buf, sizeof(buf), "%s%.2f/%llu", maps.empty() ? "" : ",",
+                                              double(n.shadowTexel[i].load()), (unsigned long long)n.shadowCasters[i].load());
+                                maps += buf;
+                            }
+                            std::fprintf(stderr, "[native:shadow] tick=%llu quality=%s maps(texel/casters)=%s leftOut=%llu beyond=%llu "
+                                         "snap record/motion/view=%llu/%llu/%llu ms/frame map=%.3f ground=%.3f\n",
+                                         static_cast<unsigned long long>(tick), kLevels[std::min<uint32_t>(n.shadowLevel.load(), 4u)],
+                                         maps.c_str(), (unsigned long long)n.shadowLeftOut.load(), (unsigned long long)n.shadowBeyond.load(),
+                                         (unsigned long long)n.shadowSnap[0].load(), (unsigned long long)n.shadowSnap[1].load(),
+                                         (unsigned long long)n.shadowSnap[2].load(), ns[1] / 1e6 / double(perFrame),
+                                         applyNs / 1e6 / double(perFrame));
+                        }
+                    }
+                    if (const uint64_t passes = n.taaPasses.load())
+                    {
+                        // issue 101 M3 step 2: TAA resolves in this window, their GPU time (ms per second, part of
+                        // effects) and the camera motion each used (cumulative)
+                        static uint64_t s_taaPasses = 0, s_taaNs = 0;
+                        const uint64_t newPasses = passes - s_taaPasses, ns = n.gpuTaaNs.load() - s_taaNs;
+                        s_taaPasses = passes; s_taaNs += ns;
+                        std::fprintf(stderr, "[native:taa] tick=%llu resolves=%llu gpu=%.2f ms/s total=%llu noHistory=%llu "
+                                     "motion record/ground/none=%llu/%llu/%llu depthSaves=%llu\n",
+                                     static_cast<unsigned long long>(tick), (unsigned long long)newPasses, ns / 1e6 / secs,
+                                     (unsigned long long)passes, (unsigned long long)n.taaNoHistory.load(),
+                                     (unsigned long long)n.taaMotion[0].load(), (unsigned long long)n.taaMotion[1].load(),
+                                     (unsigned long long)n.taaMotion[2].load(), (unsigned long long)n.taaDepthSaves.load());
                     }
                     {
                         // issue 103 A2: pictures written back to VRAM in this window, by who asked (per second), and
@@ -893,6 +939,18 @@ namespace ps2x_dev
                                      (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load(),
                                      (unsigned long long)n.shownCopies.load(), (unsigned long long)n.shownFromSource.load());
                     }
+#if defined(PS2X_HAS_VULKAN_GS)
+                    if (ps2x::gs::uiLayerMode())   // issue 103 step 4: the 2D layer (PS2X_UI_LAYER; cumulative)
+                    {
+                        const ps2x::gs::UiLayerTotals u = ps2x::gs::uiLayerTotals();
+                        std::fprintf(stderr, "[native:ui] mode=%d started=%llu ended=%llu endedBy3D=%llu draws=%llu groups=%llu "
+                                     "drawCalls=%llu composites=%llu notComposited=%llu shown=%llu\n", ps2x::gs::uiLayerMode(),
+                                     (unsigned long long)u.starts, (unsigned long long)u.ends, (unsigned long long)u.endsBy3D,
+                                     (unsigned long long)u.layerDraws, (unsigned long long)u.groups, (unsigned long long)u.drawCalls,
+                                     (unsigned long long)u.composites, (unsigned long long)u.notComposited,
+                                     (unsigned long long)u.shown);
+                    }
+#endif
                     // issue 103 step 3: the texture cache (cumulative; PS2X_TEXTURE_CACHE=1)
                     if (n.texHits.load() + n.texMisses.load() + n.texStale.load())
                         std::fprintf(stderr, "[native:texcache] hits=%llu new=%llu changed=%llu decodes=%llu evicted=%llu images=%llu mb=%.1f\n",

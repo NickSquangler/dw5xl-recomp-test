@@ -10,6 +10,7 @@
 #include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
 #include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
+#include "gs_native_shadows.h"   // issue 106: shadow cascades
 
 #include <cstdint>
 #include <array>
@@ -19,12 +20,14 @@
 #include <unordered_map>
 #include <vector>
 
-namespace Vulkan { class Device; class Image; class Buffer; template <typename T> class IntrusivePtr; }
+namespace Vulkan { class Device; class Image; class Buffer; class CommandBuffer; template <typename T> class IntrusivePtr; }
 namespace ParallelGS { class GSInterface; }
 
 namespace ps2x::gs
 {
 class GSTextureReplacer;
+class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
+class UiLayer;   // issue 103 step 4 (gs_ui_layer.h)
 
 class NativeRenderer
 {
@@ -148,7 +151,7 @@ private:
     // DW5XL-DEBUG issue 103 (perf): GPU timestamps of each group's passes, read when the GPU has them
     struct GpuMarks
     {
-        Vulkan::QueryPoolHandle t[6];   // start, after load, shadow map start/end, draws start/end
+        Vulkan::QueryPoolHandle t[8];   // start, after load, shadow map start/end, draws start/end, shadows on the ground start/end
         float period = 1.0f;            // ns per tick
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
         // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
@@ -180,6 +183,10 @@ private:
     static bool keepBlobShadows();   // issue 103: PS2X_KEEP_BLOB_SHADOWS=1
     void updateDirtyPages();
     Target m_target{};
+    // Issue 103 step 4 (PS2X_UI_LAYER): the 2D layer; the queued group is drawn into it too (all its draws are the
+    // layer's), and starts it
+    std::unique_ptr<UiLayer> m_ui;
+    bool m_uiGroup = false, m_uiStart = false;
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws
     Stats m_stats;
 
@@ -221,6 +228,7 @@ private:
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)
         float ofx = 0, ofy = 0;
         float camera[6] = {};
+        int cascades = 0;            // issue 106: SHADOW QUALITY MEDIUM and up: m_cascades holds the maps (0: LOW's map)
     };
     uint64_t m_field = ~0ull;
     uint64_t m_frameField = 0;    // the field of the latest batch when the current frame started
@@ -248,6 +256,39 @@ private:
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
+    // Issue 106: shadow cascades (SHADOW QUALITY MEDIUM, HIGH, ULTRA; gs_native_shadows.h). The space their texels
+    // snap in, fixed in the world: the collected frame's world-to-view from the game's record, else the last one moved
+    // by the camera's motion (frames not collected: the frame queue off), else this frame's view (carried along by the
+    // camera's motion from then on).
+    shadows::Result m_cascades;
+    float m_anchorToView[3][4] = {};
+    bool m_anchorValid = false;
+    uint32_t m_anchorKind = 2;   // 0 from the record, 1 moved by the camera's motion, 2 this frame's view
+    uint64_t m_frameSeq = 0, m_anchorSeq = 0;   // renderer frames; the one the anchor was last set for
+    void updateShadowAnchor(bool moved, const float motion[3][4]);
+    void buildCascades(const native::Batch &mesh, int quality);
+    void drawCascadeMaps(Vulkan::CommandBuffer &cmd);
+    void cascadeBlock(float *block) const;   // the cascades' part of the shadow block (ShadowBlock after params)
+    // Issue 101 M3 step 2 (ANTI-ALIASING = TAA): the buffers' state (below); the resolve
+    // waiting for the next group (the HUD's first draw: it runs before that group's draws); this frame's camera (the
+    // first decoded batch drawn into m_taaCameraFbp) and the camera motion to the history's frame, found at the HUD
+    std::unique_ptr<NativeTaa> m_taa;
+    // per buffer: nothing yet this frame, 3D drawn since the last resolve, resolved this frame (once per renderer
+    // frame: DW5 draws a 2D glow before its 3D additive effects and the HUD; a second resolve would blend the
+    // history twice a frame)
+    enum : uint8_t { TaaNone = 0, Taa3D = 1, TaaResolved = 2 };
+    std::unordered_map<uint32_t, uint8_t> m_taaState;
+    bool m_taaWasOn = false;
+    uint32_t m_taaCameraFbp = ~0u, m_taaResolveFbp = ~0u;
+    float m_taaCamera[8] = {};          // fx, fy, cx, cy, za, zb, ofx, ofy (this frame, so far)
+    float m_taaResolveCamera[8] = {};   // ... of the frame waiting for its resolve
+    bool m_taaResolveCameraValid = false, m_taaMotionKnown = false;
+    float m_taaMotion[3][4] = {};       // its view space -> the history's
+    // does this draw start the resolve (the first colour-changing 2D draw after 3D, once a frame: a frame of a buffer
+    // starts at its clear, an untextured unblended sprite over its scissor, or the renderer's new frame)? Otherwise
+    // notes 3D and the camera, and marks the draw for jitter. taaStartResolve: the draw is queued, the resolve runs at its group's start.
+    void taaAdd(const native::Batch *mesh, const GSDrawState &s, Draw &d, bool clears, bool &resolveHere);
+    void taaStartResolve(uint32_t fbp);
     // DW5XL-DEBUG issue 103 step 4 (census): PS2X_PICTURE_READ_TRACE=1 logs every accepted draw that samples a
     // buffer drawn into before (this frame or an earlier one): colour or Z, which buffer, the draw's shape, blend,
     // alpha test, where it writes and where it sits in the frame. One [picread:frame] line per renderer frame.
@@ -273,4 +314,7 @@ private:
 };
 // Issue 103 step 1 (tests): world-to-view rows from a screen matrix and a batch projection
 bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4]);
+// Issue 103 step 4 (tests): how the renderer blends PS2 ALPHA (abe on): false if it does not take it; blend false:
+// the colour replaced (writeColor) or kept
+bool blendSetupForTest(uint64_t alpha, bool &blend, bool &writeColor, VkBlendFactor &src, VkBlendFactor &dst, VkBlendOp &op);
 } // namespace ps2x::gs
