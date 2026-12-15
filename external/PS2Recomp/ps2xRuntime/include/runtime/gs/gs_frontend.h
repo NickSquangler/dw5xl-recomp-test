@@ -168,6 +168,8 @@ public:
                                           bool *outOnGpu = nullptr) const;
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
+    // Issue 103 step 1: the game's frame record, on the GS worker in stream order (after the frame's packets)
+    void endGameFrame(const GSGameFrame &frame);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
     uint64_t nativePackedGIFPacketCount() const { return m_nativePackedGIFPacketCount; }
 

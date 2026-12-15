@@ -523,6 +523,16 @@ bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
     Util::register_thread_index(0);
     return m_impl->submitNative(draw);
 }
+void GSVulkanBackend::BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
+{
+    std::unique_lock lock(m_impl->mutex);
+    if (m_impl->native) m_impl->native->beginCollectedFrame(frame, meshes);
+}
+void GSVulkanBackend::EndCollectedFrame()
+{
+    std::unique_lock lock(m_impl->mutex);
+    if (m_impl->native) m_impl->native->endCollectedFrame();
+}
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
 {
     auto lock = m_impl->access(false);   // registers only: queued native draws read their palettes from VRAM

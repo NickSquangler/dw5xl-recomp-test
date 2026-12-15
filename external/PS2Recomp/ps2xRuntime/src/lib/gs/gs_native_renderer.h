@@ -43,6 +43,11 @@ public:
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty() || m_writeBackPages.any(); }
+    // Issue 103 step 1: a whole game frame follows (the frame queue): its record (camera) and its native batches.
+    // The frame starts at its first draw (not at a clear sprite or a field change), and its shadow map is made from
+    // ITS casters (in its own view space) instead of the last frame's.
+    void beginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes);
+    void endCollectedFrame();
     // Draws everything queued (inside the GS stream, through GSInterface::native_draw).
     void flush(ParallelGS::GSInterface &gs);
 
@@ -173,6 +178,15 @@ private:
     // A2 step 2: pieces of ground seen this frame and in the last one (their model-to-view transforms): the last
     // frame's casters are moved by the camera's motion between the two before they make this frame's shadow map
     std::vector<native::WorldPiece> m_pieces, m_piecesBefore;
+    // Issue 103 step 1: a collected frame is being drawn; its first draw starts the frame; its casters (and their
+    // farthest character depth) were taken from its batches before its draws; the shadow map is from this frame
+    bool m_collected = false, m_collectedStart = false, m_shadowFromThisFrame = false;
+    std::vector<float> m_frameCasters;
+    float m_frameCharactersFar = 0;
+    // world-to-view of the collected frame from the game's record (rows; valid when the record's screen matrix
+    // splits into the batches' projection and a rigid view), and the frame before's (motion vectors, TAA later)
+    float m_worldToView[3][4] = {}, m_previousWorldToView[3][4] = {};
+    bool m_worldValid = false, m_previousWorldValid = false;
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
@@ -199,4 +213,6 @@ private:
     uint64_t m_traceFrame = 1;
     uint32_t m_traceDraws = 0, m_traceFirstCharacter = 0, m_traceLast3D = 0, m_traceReads = 0;
 };
+// Issue 103 step 1 (tests): world-to-view rows from a screen matrix and a batch projection
+bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4]);
 } // namespace ps2x::gs

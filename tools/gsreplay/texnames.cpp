@@ -53,7 +53,7 @@ int main(int argc, char **argv)
         char magic[8]{};
         uint32_t header[2]{};
         if (std::fread(magic, 1u, 8u, file) != 8u || std::memcmp(magic, kMagic, 8u) != 0 ||
-            std::fread(header, sizeof(header), 1u, file) != 1u || header[0] != kVersion)
+            std::fread(header, sizeof(header), 1u, file) != 1u || !supportedVersion(header[0]))
             throw std::runtime_error("not a GS recording in format v2");
 
         struct Use { uint64_t draws = 0; bool region = false; };

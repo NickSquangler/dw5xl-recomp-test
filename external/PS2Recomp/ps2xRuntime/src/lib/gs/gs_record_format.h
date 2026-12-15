@@ -1,7 +1,8 @@
 #ifndef PS2X_GS_RECORD_FORMAT_H
 #define PS2X_GS_RECORD_FORMAT_H
 
-// Canonical on-disk format of PS2X_GS_RECORD backend recordings (version 3).
+// Canonical on-disk format of PS2X_GS_RECORD backend recordings (version 4; readers also read version 3, which
+// has no GameFrame records).
 // DW5XL-TEST: shared by the runtime recorder (gs_record.cpp) and the offline
 // tools (tools/gsreplay: dw5xl_gsrec diff/dump, dw5xl_vif1_replay).
 //
@@ -28,7 +29,9 @@
 namespace GSRecord
 {
     inline constexpr char kMagic[8] = {'P', 'S', '2', 'X', 'G', 'S', 'R', '2'};
-    inline constexpr uint32_t kVersion = 3u;   // 3: native batches carry kind, colour limit and vertex colours
+    inline constexpr uint32_t kVersion = 4u;   // 3: native batches carry kind, colour limit and vertex colours;
+                                               // 4 (issue 103): GameFrame records
+    inline bool supportedVersion(uint32_t version) { return version == 3u || version == kVersion; }
 
     enum class Op : uint8_t
     {
@@ -49,15 +52,16 @@ namespace GSRecord
         SnapshotVram,
         SubmitNative,       // issue 101: u8 accepted, i32 FP rounding mode, the GSNativeDraw (see putNative); when
                             // not accepted its triangles follow as Submit records
+        GameFrame,          // issue 103 (v4): u64 id, i32 camera, 16 floats screen, projection, viewport
     };
-    inline constexpr uint8_t kOpCount = 17u; // valid ops are 1..16
+    inline constexpr uint8_t kOpCount = 18u; // valid ops are 1..17
 
     inline const char *opName(uint8_t op)
     {
         static const char *const names[] = {"?", "Initialize", "Reset", "Submit", "LoadClut", "BeginTransfer",
                                             "UploadImage", "Flush", "TextureFlush", "Sync", "Present",
                                             "ClearFramebuffer", "ConsumeLocalToHost", "ReadVram", "WriteVram",
-                                            "SnapshotVram", "SubmitNative"};
+                                            "SnapshotVram", "SubmitNative", "GameFrame"};
         return op < kOpCount ? names[op] : "?";
     }
 
@@ -243,6 +247,22 @@ namespace GSRecord
             for (float f : v.color) w.raw(f);
             w.raw(static_cast<uint8_t>(v.noKick ? 1u : 0u));
         }
+    }
+    template <typename W> inline void putGameFrame(W &w, const GSGameFrame &f)
+    {
+        w.raw(f.id);
+        w.raw(f.camera);
+        for (float v : f.screen) w.raw(v);
+        for (float v : f.projection) w.raw(v);
+        for (float v : f.viewport) w.raw(v);
+    }
+    template <typename R> inline void getGameFrame(R &r, GSGameFrame &f)
+    {
+        r.raw(f.id);
+        r.raw(f.camera);
+        for (float &v : f.screen) r.raw(v);
+        for (float &v : f.projection) r.raw(v);
+        for (float &v : f.viewport) r.raw(v);
     }
     inline void getNative(Reader &r, GSNativeDraw &d)
     {

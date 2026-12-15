@@ -559,6 +559,11 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     // A2 step 2: the casters are the last frame's, in its view space. The camera moves between frames (the battle
     // camera follows the player all the time), so they are moved into this frame's view first; otherwise the shadows
     // sit where the soldiers were on the screen a frame ago and shake against the ground (owner, 2026-12-15).
+    // Issue 103 step 1: a collected frame's casters are its own: nothing to move. Frames not collected whole (other
+    // screens, or a collection ended early) keep the A2 step 2 correction.
+    if (m_shadowFromThisFrame)
+        ++native::counters().shadowsFromThisFrame;
+    else
     {
         float motion[3][4];
         const native::MotionResult found = native::frameMotion(m_piecesBefore, m_pieces, motion);
@@ -606,6 +611,99 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     std::memcpy(m_shadow.rows, rows, sizeof(rows));
     m_shadow.range = range;
     m_shadow.valid = true;
+}
+
+namespace
+{
+// Issue 103 step 1: world-to-view rows from the game's screen matrix (column-major, as the game keeps it: column c
+// at [4c .. 4c+3]) and the batches' projection (screen X = fx x/z + cx, Y = fy y/z + cy, Z = za + zb/z): the screen
+// matrix is that projection after a rigid view. false when it does not split so (not rigid, not that projection).
+bool worldToViewFromScreen(const float screen[16], const native::Camera &cam, float out[3][4])
+{
+    if (!(std::fabs(cam.fx) > 1e-6f) || !(std::fabs(cam.fy) > 1e-6f) || !(std::fabs(cam.zb) > 1e-9f)) return false;
+    float S[4][4];   // S[row][column]
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) S[r][c] = screen[4 * c + r];
+    float check[4];
+    for (int c = 0; c < 4; ++c)
+    {
+        const float z = S[3][c];
+        out[0][c] = (S[0][c] - cam.cx * z) / cam.fx;
+        out[1][c] = (S[1][c] - cam.cy * z) / cam.fy;
+        out[2][c] = z;
+        check[c] = (S[2][c] - cam.za * z) / cam.zb;   // the projection's w row: must be (0, 0, 0, 1)
+    }
+    const float size = std::max({std::fabs(out[0][3]), std::fabs(out[1][3]), std::fabs(out[2][3]), 1.0f});
+    if (!(std::fabs(check[0]) < 1e-3f && std::fabs(check[1]) < 1e-3f && std::fabs(check[2]) < 1e-3f &&
+          std::fabs(check[3] - 1.0f) < 1e-3f * size))
+        return false;
+    // rigid: rows orthogonal and of one length
+    float n[3];
+    for (int r = 0; r < 3; ++r) n[r] = std::sqrt(out[r][0] * out[r][0] + out[r][1] * out[r][1] + out[r][2] * out[r][2]);
+    if (!(n[0] > 1e-6f)) return false;
+    for (int r = 0; r < 3; ++r)
+    {
+        if (!(std::fabs(n[r] - n[0]) <= 1e-3f * n[0])) return false;
+        const int q = (r + 1) % 3;
+        const float dot = out[r][0] * out[q][0] + out[r][1] * out[q][1] + out[r][2] * out[q][2];
+        if (!(std::fabs(dot) <= 1e-3f * n[r] * n[q])) return false;
+    }
+    return true;
+}
+} // namespace
+
+bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &cam, float out[3][4])
+{
+    return worldToViewFromScreen(screen, cam, out);
+}
+
+void NativeRenderer::beginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
+{
+    auto &n = native::counters();
+    m_collected = true;
+    m_collectedStart = true;
+    // this frame's casters, as the queued draws would collect them (natively drawn batches other than the ground)
+    m_frameCasters.clear();
+    m_frameCharactersFar = 0;
+    const native::Batch *first = nullptr;
+    const native::Batch *ground = nullptr;
+    for (const GSNativeDraw *draw : meshes)
+    {
+        const native::Batch *mesh = draw ? draw->mesh.get() : nullptr;
+        if (!mesh || draw->meshIndex.size() != draw->triangles.size()) continue;
+        if (!first && mesh->camera.fx != 0.0f) first = mesh;
+        if (!ground && mesh->kind == native::Kind::Terrain && mesh->modelKey) ground = mesh;
+        if (!native::Scene::shadows() || mesh->kind == native::Kind::Terrain) continue;
+        for (const auto &tri : draw->meshIndex)
+            for (uint16_t k : tri)
+            {
+                if (k >= mesh->vertices.size()) continue;
+                const float *p = mesh->vertices[k].pos;
+                m_frameCasters.insert(m_frameCasters.end(), {p[0], p[1], p[2], 1.0f});
+                if (mesh->kind == native::Kind::Character) m_frameCharactersFar = std::max(m_frameCharactersFar, p[2]);
+            }
+    }
+    // the camera from the game's record: world-to-view, checked against the batches' projection; a piece of ground
+    // drawn in world coordinates (its model-to-view equal to world-to-view) is counted too
+    std::memcpy(m_previousWorldToView, m_worldToView, sizeof(m_worldToView));
+    m_previousWorldValid = m_worldValid;
+    m_worldValid = first && worldToViewFromScreen(frame.screen, first->camera, m_worldToView);
+    ++(m_worldValid ? n.worldFromRecord : n.worldNotFromRecord);
+    if (m_worldValid && ground)
+    {
+        bool same = true;
+        for (int r = 0; r < 3 && same; ++r)
+            for (int c = 0; c < 4 && same; ++c)
+                same = std::fabs(ground->modelToView[r][c] - m_worldToView[r][c]) <=
+                       1e-3f * std::max(1.0f, std::fabs(m_worldToView[r][c]));
+        ++(same ? n.groundInWorld : n.groundNotInWorld);
+    }
+}
+
+void NativeRenderer::endCollectedFrame()
+{
+    m_collected = false;
+    m_collectedStart = false;
 }
 
 namespace
@@ -908,7 +1006,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
     }
     const bool fieldChanged = mesh && mesh->field != m_field;
-    const bool newFrame = clearsScene || (fieldChanged && (!m_sceneClears || mesh->field >= m_frameField + 4u));
+    // Issue 103 step 1: a collected frame starts at its first draw and has no other start inside it
+    const bool newFrame = m_collected ? m_collectedStart
+                                      : clearsScene || (fieldChanged && (!m_sceneClears || mesh->field >= m_frameField + 4u));
     if (newFrame && !m_draws.empty())
     {
         // the previous frame's queued draws use its shadow map: drawn before the new frame replaces it
@@ -925,11 +1025,24 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_recordsThisFrame = 0;
         traceFrameEnd();   // DW5XL-DEBUG issue 103 step 4
         m_frameField = m_field;
-        m_shadowCasters.swap(m_casters);
+        if (m_collected)
+        {
+            // this frame's own casters (taken from its batches before its draws)
+            m_collectedStart = false;
+            m_shadowFromThisFrame = true;
+            m_shadowCasters.swap(m_frameCasters);
+            m_frameCasters.clear();
+            m_shadowCharactersFar = m_frameCharactersFar;
+        }
+        else
+        {
+            m_shadowFromThisFrame = false;
+            m_shadowCasters.swap(m_casters);
+            m_shadowCharactersFar = m_charactersFar;
+        }
         m_casters.clear();
         m_piecesBefore.swap(m_pieces);
         m_pieces.clear();
-        m_shadowCharactersFar = m_charactersFar;
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;

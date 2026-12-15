@@ -15,6 +15,8 @@ public:
     void SerializeState(ps2x::StateArchive &archive) override; // DW5XL (issue 027)
     void Submit(const GSPrimitiveBatch &) override;
     bool SubmitNative(const GSNativeDraw &) override;
+    void BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes) override;   // issue 103
+    void EndCollectedFrame() override;
     void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override;
     void BeginTransfer(const GSTransferCommand &) override;
     void UploadImage(const uint8_t *, uint32_t) override;

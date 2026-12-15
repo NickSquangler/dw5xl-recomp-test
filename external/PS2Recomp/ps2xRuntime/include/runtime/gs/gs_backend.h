@@ -23,6 +23,14 @@ struct GSNativeDraw
     std::vector<std::array<uint16_t, 3>> meshIndex;
 };
 
+// Issue 103 step 1: the game's frame record as the backend receives it (see native::Scene::GameFrame)
+struct GSGameFrame
+{
+    uint64_t id = 0;
+    int32_t camera = -1;
+    float screen[16] = {}, projection[16] = {}, viewport[16] = {};
+};
+
 class GSRasterBackend
 {
 public:
@@ -37,6 +45,18 @@ public:
         (void)draw;
         return false;
     }
+    // Issue 103 step 1: the game's frame record (frame number, camera matrices), in GS stream order after the frame's
+    // packets (sent by the game's battle frame routine). Default: handed to the fork's renderer (native::Scene).
+    virtual void EndGameFrame(const GSGameFrame &frame);
+    // Issue 103 step 1 (the frame queue, gs_frame_queue.h): a whole game frame follows, collected until its record:
+    // `meshes` are its native batches in order (pointers valid until EndCollectedFrame). Then the frame's calls,
+    // then EndCollectedFrame. Default: nothing.
+    virtual void BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
+    {
+        (void)frame;
+        (void)meshes;
+    }
+    virtual void EndCollectedFrame() {}
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

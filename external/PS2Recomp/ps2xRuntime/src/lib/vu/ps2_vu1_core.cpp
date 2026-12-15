@@ -2181,48 +2181,38 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
         }
     }
-    // DW5XL fork, issue 101: the character batches as 3D meshes for the modern renderer.
-    // PS2X_NATIVE_SCENE=2: the run still executes (VU state stays exact), its packet is drawn natively.
-    if (m_unit == Unit::VU1 && memory && !m_verifyShadow && ps2x::native::Scene::enabled() &&
-        ps2x::native::isCharacterProgram(vuCode, m_state.pc, memory->getVU1CodeGeneration()))
+    // DW5XL fork, issue 101: a game's VU1 programs decoded into 3D meshes for the modern renderer (issue 103: the
+    // decoders are the game's, registered with native::registerProgramDecoder). PS2X_NATIVE_SCENE=2: the run still
+    // executes (VU state stays exact), its packet is drawn natively. Characters always; the world kinds each with
+    // their own switch under NEW RENDERER.
+    const ps2x::native::ProgramDecoder *decoder = nullptr;
+    ps2x::native::Kind kind{};
+    if (m_unit == Unit::VU1 && memory && !m_verifyShadow && ps2x::native::Scene::enabled())
+        decoder = ps2x::native::findProgramDecoder(vuCode, m_state.pc, memory->getVU1CodeGeneration(), kind);
+    if (decoder)
     {
+        m_nativeBatch.reset();
+        m_nativeEntryPc = m_state.pc;
+        const bool wanted = kind == ps2x::native::Kind::Character  ? true
+                            : kind == ps2x::native::Kind::Terrain  ? ps2x::native::Scene::nativeTerrain()
+                            : kind == ps2x::native::Kind::Prop     ? ps2x::native::Scene::nativeProps()
+                                                                   : ps2x::native::Scene::nativeBuildings();
         ps2x::native::Batch batch;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
-        m_nativeBatch.reset();
-        const bool decoded = ps2x::native::decodeCharacterBatch(vuData, m_state, batch);
-        (decoded ? ps2x::native::counters().decoded[0] : ps2x::native::counters().decodeFailed)++;
-        if (decoded)
-        {
-            if (ps2x::native::Scene::drawNative())
-                m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
-            else
-                ps2x::native::Scene::instance().add(std::move(batch));
-        }
-    }
-    else if (ps2x::native::Kind kind{}; m_unit == Unit::VU1 && memory && !m_verifyShadow &&
-             ps2x::native::Scene::enabled() &&
-             ps2x::native::isWorldProgram(vuCode, m_state.pc, memory->getVU1CodeGeneration(), kind))
-    {
-        // Phase 3: the terrain and buildings, the same way (each with its own switch under NEW RENDERER).
-        m_nativeBatch.reset();
-        const bool wanted = kind == ps2x::native::Kind::Terrain ? ps2x::native::Scene::nativeTerrain()
-                            : kind == ps2x::native::Kind::Prop  ? ps2x::native::Scene::nativeProps()
-                                                                : ps2x::native::Scene::nativeBuildings();
-        ps2x::native::Batch batch;
-        batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
-        const bool decoded = wanted && ps2x::native::decodeWorldBatch(vuData, m_state, kind, batch);
+        const bool decoded = wanted && decoder->decode(vuData, m_state, kind, batch);
         if (wanted)
             (decoded ? ps2x::native::counters().decoded[int(kind) & 3] : ps2x::native::counters().decodeFailed)++;
         if (decoded)
         {
+            batch.kind = kind;
             if (ps2x::native::Scene::drawNative())
                 m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
             else
                 ps2x::native::Scene::instance().add(std::move(batch));
         }
     }
-    else if (m_unit == Unit::VU1 && m_state.pc != 0x0010u)
-        m_nativeBatch.reset(); // another program, or not a character run: its packets stay on the PS2 path
+    else if (m_unit == Unit::VU1 && m_state.pc != m_nativeEntryPc)
+        m_nativeBatch.reset(); // another program: its packets stay on the PS2 path
     m_lastRunLifted = false;
     if (!m_verifyShadow && runLiftedChecked(vuCode, codeSize, vuData, dataSize, gs, memory))
     {

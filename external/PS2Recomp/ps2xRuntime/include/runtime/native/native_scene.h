@@ -68,21 +68,17 @@ namespace ps2x::native
     enum class MotionResult : uint8_t { Found, NoSharedPiece, Disagree, Singular };
     MotionResult frameMotion(const std::vector<WorldPiece> &before, const std::vector<WorldPiece> &now, float motion[3][4]);
 
-    // Is this the character program, entered at its start (VU1 code image, entry pc)? Cached per code image.
-    bool isCharacterProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration);
-
-    // Decodes one run from the VU1 data memory and registers at its start. false: not decodable.
-    bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out);
-
-    // Phase 3: is this one of the world programs whose inputs are decoded (the terrain program entered at 0x0800,
-    // two building programs at 0x2400, the trees and fences program at 0x0800)? kind: which. Cached per code image.
-    bool isWorldProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
-
-    // Phase 3: decodes one run of a world program (tools/debug/vu1_actor_check.py: at TOP a batch count, then per
-    // batch a GIF tag, positions, normals, colours and texture coordinates; the clip matrix in vf1-vf4, the light
-    // in vf5-vf7 (x), its colour in vf8, the ambient light in vf11; props have no normals and no light: colour =
-    // floor(vertex colour * vf11)). false: not decodable.
-    bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
+    // Issue 103 step 1 (M1): decoders of a game's VU1 programs, registered by the game (DW5's: app/src/
+    // dw5xl_native_decoders.cpp). match: is this run (code image, entry pc) one of its programs, and which kind;
+    // cached per code generation by the decoder. decode: the run's inputs (data memory and registers at its start)
+    // into a Batch; false: not decodable.
+    struct ProgramDecoder
+    {
+        bool (*match)(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind) = nullptr;
+        bool (*decode)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out) = nullptr;
+    };
+    void registerProgramDecoder(const ProgramDecoder &decoder);   // at start, before VU1 runs
+    const ProgramDecoder *findProgramDecoder(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
 
     // Issue 102 step 0: names of Counters::Refusal, for the census line
     inline const char *const kRefusalNames[] = {"empty", "mesh-shape", "vertex-count", "prim-mix", "frame-format",
@@ -121,14 +117,23 @@ namespace ps2x::native
         // A2 step 2: shadow maps whose casters were moved by the camera's motion (found), or not (no shared piece of
         // ground, pieces disagreeing, a transform that does not invert)
         std::atomic<uint64_t> shadowMotion[4] = {};
+        std::atomic<uint64_t> recordsBeforeCharacters{0};
+        // Issue 103 step 1, the frame queue: game frames collected whole (drawn after their record), collections
+        // ended early (a read of VRAM or a reset; a picture shown from pages the queued work writes; settings), the
+        // times collecting stopped for lack of records, and the calls held
+        std::atomic<uint64_t> framesCollected{0}, splitByRead{0}, splitByDisplay{0}, splitOther{0}, collectStops{0};
+        std::atomic<uint64_t> collectedCalls{0};
+        // shadow maps made from the drawn frame's own casters (collected frames; the others use the last frame's,
+        // moved by shadowMotion); collected frames whose record gave a rigid world-to-view with the batches'
+        // projection, or not; and whether a piece of ground was drawn in world coordinates (diagnostic)
+        std::atomic<uint64_t> shadowsFromThisFrame{0}, worldFromRecord{0}, worldNotFromRecord{0};
+        std::atomic<uint64_t> groundInWorld{0}, groundNotInWorld{0};
         // issue 103 (owner: menus at full resolution): pictures of a copy-only buffer taken from its source, and
         // fields shown that way
         std::atomic<uint64_t> shownCopies{0}, shownFromSource{0};
         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes (ns, totals): loading pictures from VRAM, the
         // shadow map, the ground effects and copies, the draws, writing pictures back; and the groups timed
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
-        std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
-                                                                      // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         // Issue 102 step 0 (census, PS2X_STATS line [native:census]): what still needs paraLLEl-GS in normal play

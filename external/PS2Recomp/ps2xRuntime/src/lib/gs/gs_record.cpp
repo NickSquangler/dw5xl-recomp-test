@@ -2,6 +2,7 @@
 #include "../capture_key.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_frame_queue.h"
 #ifdef PS2X_HAS_VULKAN_GS
 #include "runtime/gs/gs_vulkan_backend.h"
 #endif
@@ -84,6 +85,17 @@ namespace
                 end();
             }
             return accepted;
+        }
+
+        void EndGameFrame(const GSGameFrame &frame) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (begin(Op::GameFrame))
+            {
+                GSRecord::putGameFrame(m_writer, frame);
+                end();
+            }
+            m_inner->EndGameFrame(frame);
         }
 
         void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
@@ -430,6 +442,8 @@ std::unique_ptr<GSRasterBackend> makeGsRasterBackend()
     if (vulkan) throw std::runtime_error("This build does not include the Vulkan GS renderer");
 #endif
     if (!backend) backend = std::make_unique<GSCpuBackend>();
+    // Issue 103 step 1: the frame queue in front of the renderer (recordings keep the GS front end's calls as made)
+    if (frameQueueWanted()) backend = makeFrameQueueBackend(std::move(backend));
     static std::atomic<bool> s_recorded{false};
     const char *path = std::getenv("PS2X_GS_RECORD");
     if (path && *path && !s_recorded.exchange(true))
