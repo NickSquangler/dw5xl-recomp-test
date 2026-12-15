@@ -1,5 +1,6 @@
 // Unit test for lifted VU1 microprograms in DW5XL battle.
 #include "runtime/native/native_scene.h"
+#include "../src/dw5xl_native_decoders.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_lift.h"
 #include "ps2_runtime.h"

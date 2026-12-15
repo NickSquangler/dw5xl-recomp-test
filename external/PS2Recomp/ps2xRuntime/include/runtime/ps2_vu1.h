@@ -306,6 +306,7 @@ private:
     bool m_verifyShadow = false;
     // Issue 101 (PS2X_NATIVE_SCENE=2): the mesh of the running character batch; its XGKICK packet is drawn natively.
     std::shared_ptr<const ps2x::native::Batch> m_nativeBatch;
+    uint32_t m_nativeEntryPc = ~0u;   // issue 103: entry pc of the last decoded program (its other runs keep the batch)
     // Issue 101: the batch of the run that started the XGKICK in flight. A kick can finish during the next run, after
     // that run has decoded its own batch, so the batch travels with the kick (kept outside XgkickPipeline, which
     // save states copy byte for byte).
