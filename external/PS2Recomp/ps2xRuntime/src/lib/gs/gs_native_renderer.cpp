@@ -544,6 +544,28 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     const float ul = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
     for (float &x : u) x /= ul;
     const float v[3] = {d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]};
+    // A2 step 2: the casters are the last frame's, in its view space. The camera moves between frames (the battle
+    // camera follows the player all the time), so they are moved into this frame's view first; otherwise the shadows
+    // sit where the soldiers were on the screen a frame ago and shake against the ground (owner, 2026-12-15).
+    {
+        float motion[3][4];
+        const native::MotionResult found = native::frameMotion(m_piecesBefore, m_pieces, motion);
+        ++native::counters().shadowMotion[size_t(found)];
+        if (found == native::MotionResult::Found)
+        {
+            float far = 0.0f;
+            for (size_t i = 0; i + 4 <= m_shadowCasters.size(); i += 4)
+            {
+                float *p = &m_shadowCasters[i];
+                const float x = p[0], y = p[1], z = p[2];
+                for (int r = 0; r < 3; ++r) p[r] = motion[r][0] * x + motion[r][1] * y + motion[r][2] * z + motion[r][3];
+            }
+            // the reach follows: the farthest character moved with the camera too (its depth changes by the
+            // camera's move along the view direction at most)
+            far = m_shadowCharactersFar + std::fabs(motion[2][3]);
+            m_shadowCharactersFar = far;
+        }
+    }
     // Phase 3: the casters near the characters (up to half as far again as the farthest of them) make the map, so
     // its resolution stays on what is around the soldiers; farther buildings and trees cast no shadow.
     const float reach = std::max(m_shadowCharactersFar * 1.5f, 1.0f);
@@ -727,10 +749,19 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_frameField = m_field;
         m_shadowCasters.swap(m_casters);
         m_casters.clear();
+        m_piecesBefore.swap(m_pieces);
+        m_pieces.clear();
         m_shadowCharactersFar = m_charactersFar;
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
+    }
+    if (mesh && mesh->kind == native::Kind::Terrain && mesh->modelKey && m_pieces.size() < 4096u &&
+        (m_pieces.empty() || m_pieces.back().key != mesh->modelKey))
+    {
+        native::WorldPiece piece{mesh->modelKey, {}};
+        std::memcpy(piece.modelToView, mesh->modelToView, sizeof(piece.modelToView));
+        m_pieces.push_back(piece);
     }
     // The ground passes (shadows, occlusion, bounce light) work on what is drawn before the frame's first
     // character: that part of the scene is drawn first, then they run, then the rest of the scene follows.

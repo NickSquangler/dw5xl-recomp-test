@@ -52,8 +52,21 @@ namespace ps2x::native
         // Characters: colour = min(lightColor * max(N.L, 0) + ambient, maxColor) (0-255 units).
         // World (phase 3): colour = min(floor(vertex colour * (ambient + lightColor * max(N.L, 0))), 255).
         uint64_t header[8] = {}; // the program's 4 header qwords (GIF tag and A+D register writes) it sends first
+        // A2 step 2, world programs: the run's model-to-view transform (rows of [rotation*scale | translation]) and a
+        // key for its model-space data (its first vertices as sent), so one piece of ground found in two frames
+        // gives the camera's motion between them. key 0: none.
+        float modelToView[3][4] = {};
+        uint64_t modelKey = 0;
         std::vector<Vertex> vertices;
     };
+
+    // A2 step 2: the camera's motion between two frames, from pieces of the world (same modelKey) seen in both:
+    // motion = M_now * inverse(M_before), so a view-space point of the earlier frame lands where the same world point
+    // is in this one. Two or more shared pieces must agree (tolerance relative to the scene's size). false: no shared
+    // piece, they disagree, or a transform does not invert.
+    struct WorldPiece { uint64_t key; float modelToView[3][4]; };
+    enum class MotionResult : uint8_t { Found, NoSharedPiece, Disagree, Singular };
+    MotionResult frameMotion(const std::vector<WorldPiece> &before, const std::vector<WorldPiece> &now, float motion[3][4]);
 
     // Is this the character program, entered at its start (VU1 code image, entry pc)? Cached per code image.
     bool isCharacterProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration);
@@ -104,6 +117,9 @@ namespace ps2x::native
         // dropped because nothing took them (8 waiting: another screen, NEW RENDERER off)
         std::atomic<uint64_t> gameFrames{0}, gameFramesDropped{0};
         std::atomic<uint64_t> framesWithoutRecord{0}, framesWithOneRecord{0}, framesWithMoreRecords{0};
+        // A2 step 2: shadow maps whose casters were moved by the camera's motion (found), or not (no shared piece of
+        // ground, pieces disagreeing, a transform that does not invert)
+        std::atomic<uint64_t> shadowMotion[4] = {};
         std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};

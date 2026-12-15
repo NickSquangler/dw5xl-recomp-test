@@ -196,6 +196,28 @@ namespace ps2x::native
             }
             p += (normals ? 4u : 3u) * n;
         }
+        // A2 step 2: the transform and a key for the run's model-space data (positions of its first vertices as sent)
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 3; ++k) out.modelToView[r][k] = s.sr[r][k];
+            out.modelToView[r][3] = s.t[r];
+        }
+        {
+            const uint32_t first = top + 2u;   // the first batch's positions
+            uint64_t key = 0xcbf29ce484222325ull;
+            const uint32_t n0 = uint32_t(qw(vuData, top + 1u).i[0]) & 0x7FFFu;
+            for (uint32_t i = 0; i < std::min<uint32_t>(n0, 4u); ++i)
+            {
+                const Q pos = qw(vuData, first + i);
+                for (int k = 0; k < 3; ++k)
+                {
+                    uint32_t bits;
+                    std::memcpy(&bits, &pos.f[k], 4);
+                    key = (key ^ bits) * 0x100000001b3ull;
+                }
+            }
+            out.modelKey = (key ^ uint64_t(kind)) * 0x100000001b3ull | 1u;
+        }
         // The light in model space (vf5-vf7, x) turned into view space: the program lights with N.L in model space,
         // the same number in view space (the rotation keeps lengths and angles).
         const bool lit = kind != Kind::Prop;   // props: colour = floor(vertex colour * vf11), no light
@@ -208,6 +230,75 @@ namespace ps2x::native
             out.maxColor[r] = 255.0f;
         }
         return !out.vertices.empty();
+    }
+
+    namespace
+    {
+        // inverse of an affine 3x4 (rows); false when the 3x3 part does not invert
+        bool invertAffine(const float m[3][4], float out[3][4])
+        {
+            const float a = m[0][0], b = m[0][1], c = m[0][2], d = m[1][0], e = m[1][1], f = m[1][2], g = m[2][0],
+                        h = m[2][1], i = m[2][2];
+            const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+            const float det = a * A + b * B + c * C;
+            const float size = std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(d) + std::fabs(e) + std::fabs(f) +
+                               std::fabs(g) + std::fabs(h) + std::fabs(i);
+            if (!(std::fabs(det) > 1e-9f * size * size * size) || !std::isfinite(det))
+                return false;
+            const float inv[3][3] = {{A / det, -(b * i - c * h) / det, (b * f - c * e) / det},
+                                     {B / det, (a * i - c * g) / det, -(a * f - c * d) / det},
+                                     {C / det, -(a * h - b * g) / det, (a * e - b * d) / det}};
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int k = 0; k < 3; ++k) out[r][k] = inv[r][k];
+                out[r][3] = -(inv[r][0] * m[0][3] + inv[r][1] * m[1][3] + inv[r][2] * m[2][3]);
+            }
+            return true;
+        }
+
+        void multiplyAffine(const float x[3][4], const float y[3][4], float out[3][4])
+        {
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int k = 0; k < 3; ++k) out[r][k] = x[r][0] * y[0][k] + x[r][1] * y[1][k] + x[r][2] * y[2][k];
+                out[r][3] = x[r][0] * y[0][3] + x[r][1] * y[1][3] + x[r][2] * y[2][3] + x[r][3];
+            }
+        }
+    } // namespace
+
+    MotionResult frameMotion(const std::vector<WorldPiece> &before, const std::vector<WorldPiece> &now, float motion[3][4])
+    {
+        bool found = false, singular = false;
+        float first[3][4] = {};
+        for (const WorldPiece &n : now)
+            for (const WorldPiece &b : before)
+            {
+                if (n.key != b.key) continue;
+                float inv[3][4], m[3][4];
+                if (!invertAffine(b.modelToView, inv)) { singular = true; continue; }
+                multiplyAffine(n.modelToView, inv, m);
+                if (!found)
+                {
+                    std::memcpy(first, m, sizeof(first));
+                    found = true;
+                    continue;
+                }
+                // another shared piece: the same motion (rotation within 1e-3; translation within 1e-3 of the
+                // largest translation involved, at least 1e-2 view units: float rounding grows with distance)
+                float size = 10.0f;
+                for (int r = 0; r < 3; ++r)
+                    size = std::max({size, std::fabs(m[r][3]), std::fabs(first[r][3]), std::fabs(n.modelToView[r][3]),
+                                     std::fabs(b.modelToView[r][3])});
+                for (int r = 0; r < 3; ++r)
+                {
+                    for (int k = 0; k < 3; ++k)
+                        if (!(std::fabs(m[r][k] - first[r][k]) <= 1e-3f)) return MotionResult::Disagree;
+                    if (!(std::fabs(m[r][3] - first[r][3]) <= 1e-3f * size)) return MotionResult::Disagree;
+                }
+            }
+        if (!found) return singular ? MotionResult::Singular : MotionResult::NoSharedPiece;
+        std::memcpy(motion, first, sizeof(first));
+        return MotionResult::Found;
     }
 
     bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out)

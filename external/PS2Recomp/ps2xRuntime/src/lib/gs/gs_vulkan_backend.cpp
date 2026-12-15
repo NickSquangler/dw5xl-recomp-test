@@ -103,13 +103,11 @@ struct GSVulkanBackend::Impl
     uint32_t requestedSamples = 1;
     bool cacheLoaded = false;   // issue 101 (perf): the pipeline cache file is used (not on CPU Vulkan drivers)
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-    bool cacheSavedEarly = false;
-    // A first save two minutes in: most of a session's shaders exist by then, and a crash later keeps them
+    ps2x::vulkan_cache::PeriodicSave cacheSave;
+    // Saved soon after new pipelines appear (5 s checks, file written off this thread), and at exit
     void saveCacheEarly()
     {
-        if (!cacheLoaded || cacheSavedEarly || std::chrono::steady_clock::now() - started < std::chrono::minutes(2)) return;
-        cacheSavedEarly = true;
-        ps2x::vulkan_cache::save(device, "vulkan-pipelines-renderer.bin");
+        if (cacheLoaded) cacheSave.tick(device, "vulkan-pipelines-renderer.bin");
     }
     uint32_t maxAASamples() const
     {
@@ -221,6 +219,7 @@ struct GSVulkanBackend::Impl
     {
         Util::register_thread_index(0);
         gs.flush(); device.wait_idle();
+        cacheSave.finish();
         if (cacheLoaded) ps2x::vulkan_cache::save(device, "vulkan-pipelines-renderer.bin");
         const char *stats = std::getenv("PS2X_STATS");
         if (stats && *stats && *stats != '0')

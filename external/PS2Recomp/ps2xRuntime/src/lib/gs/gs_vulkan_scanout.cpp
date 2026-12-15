@@ -383,6 +383,29 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                       width, height, hostWidth * outputScale, hostHeight * outputScale);
         throw VulkanGsScanoutUnsupported(msg);
     }
+    // DW5XL-DEBUG issue 101 (menu jitter, 2026-12-15): PS2X_PRESENT_TRACE=1 logs each field's picture: which source
+    // (the native renderer's picture or paraLLEl-GS's scanout), the circuits' buffers and display registers, and the
+    // size handed to the window. One line per field: cheap enough for normal play.
+    {
+        static const bool s_trace = [] { const char *v = std::getenv("PS2X_PRESENT_TRACE"); return v && *v && *v != '0'; }();
+        if (s_trace)
+        {
+            const auto circuit = [](const Circuit &c, char *out, size_t size) {
+                if (!c.enabled) { std::snprintf(out, size, "off"); return; }
+                std::snprintf(out, size, "fbp=%u fbw=%u psm=%u dbx=%u dby=%u dx=%u dy=%u magh=%u magv=%u dw=%u dh=%u %ux%u",
+                              unsigned(c.framebuffer.FBP), unsigned(c.framebuffer.FBW), unsigned(c.framebuffer.PSM),
+                              unsigned(c.framebuffer.DBX), unsigned(c.framebuffer.DBY), unsigned(c.display.DX),
+                              unsigned(c.display.DY), unsigned(c.display.MAGH), unsigned(c.display.MAGV),
+                              unsigned(c.display.DW), unsigned(c.display.DH), c.width, c.height);
+            };
+            char c1[160], c2[160];
+            circuit(first, c1, sizeof(c1));
+            circuit(second, c2, sizeof(c2));
+            std::fprintf(stderr, "[present:trace] tick=%llu phase=%u frameFields=%d src=%s %ux%u (of %ux%u, k=%.3f,%.3f) c1={%s} c2={%s}\n",
+                         static_cast<unsigned long long>(request.vsyncTick), info.phase, int(frameFields),
+                         picture ? "picture" : "scanout", width, height, fullWidth, fullHeight, pictureKx, pictureKy, c1, c2);
+        }
+    }
     if (shown->get_create_info().format != VK_FORMAT_R8G8B8A8_UNORM)
         throw std::runtime_error("ParallelGS GPU scanout returned an unexpected pixel format");
 

@@ -568,6 +568,51 @@ void shadowChecks(bool building = false)
 // and points must light the GS's pixels (a line's end may differ by one pixel: the GS leaves its last pixel out).
 // A slanted line is a smooth quad one pixel thick, not the GS's one-pixel staircase: it must cover every pixel the
 // GS lit and, where it crosses between rows, at most the neighbour too (and its ends, as above).
+// A2 step 2: the camera's motion between two frames from pieces of ground seen in both
+void motionChecks()
+{
+    using ps2x::native::WorldPiece;
+    using ps2x::native::MotionResult;
+    // a camera: view = R(yaw) * (world - eye); pieces at their own world offsets (model = translation)
+    const auto camera = [](float yaw, float ex, float ey, float ez, float ox, float oy, float oz, uint64_t key) {
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        const float R[3][3] = {{c, 0, -s}, {0, 1, 0}, {s, 0, c}};
+        WorldPiece p{key, {}};
+        const float o[3] = {ox - ex, oy - ey, oz - ez};
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 3; ++k) p.modelToView[r][k] = R[r][k] * 2.0f;   // the model's own scale: cancels
+            p.modelToView[r][3] = R[r][0] * o[0] + R[r][1] * o[1] + R[r][2] * o[2];
+        }
+        return p;
+    };
+    // one world point, seen from both cameras
+    const auto view = [](float yaw, float ex, float ey, float ez, const float w[3], float out[3]) {
+        const float c = std::cos(yaw), s = std::sin(yaw), d[3] = {w[0] - ex, w[1] - ey, w[2] - ez};
+        out[0] = c * d[0] - s * d[2]; out[1] = d[1]; out[2] = s * d[0] + c * d[2];
+    };
+    std::vector<WorldPiece> before{camera(0.10f, 100, -20, 300, 2000, 0, 4000, 11), camera(0.10f, 100, -20, 300, 2500, 0, 4100, 12)};
+    std::vector<WorldPiece> now{camera(0.13f, 140, -20, 310, 2500, 0, 4100, 12), camera(0.13f, 140, -20, 310, 2000, 0, 4000, 11),
+                                camera(0.13f, 140, -20, 310, 900, 0, 900, 13)};
+    float m[3][4];
+    CHECK(ps2x::native::frameMotion(before, now, m) == MotionResult::Found);
+    const float w[3] = {2600.0f, -50.0f, 4300.0f};
+    float a[3], b[3];
+    view(0.10f, 100, -20, 300, w, a);
+    view(0.13f, 140, -20, 310, w, b);
+    for (int r = 0; r < 3; ++r)
+    {
+        const float moved = m[r][0] * a[0] + m[r][1] * a[1] + m[r][2] * a[2] + m[r][3];
+        CHECK(std::fabs(moved - b[r]) < 0.05f);
+    }
+    // no piece in both frames; a piece that moved on its own (pieces disagree)
+    CHECK(ps2x::native::frameMotion(before, {camera(0.13f, 140, -20, 310, 900, 0, 900, 13)}, m) == MotionResult::NoSharedPiece);
+    std::vector<WorldPiece> moved = now;
+    moved[1] = camera(0.13f, 140, -20, 310, 2050, 0, 4000, 11);
+    CHECK(ps2x::native::frameMotion(before, moved, m) == MotionResult::Disagree);
+    std::printf("motion checks done\n");
+}
+
 void lineChecks()
 {
     ps2x::native::Scene::setPerPixelLighting(false);
@@ -643,6 +688,7 @@ int main()
     // PS2); filtering changes perspective-textured pixels on purpose and is checked by replaying a recorded frame.
     ps2x::native::Scene::setTextureFilter(0);
     frontendChecks();
+    motionChecks();
     PS2Runtime::IoPaths paths = PS2Runtime::getIoPaths();   // textures are read once a game is "loaded"
     paths.elfPath = "native_draw_test.elf";
     PS2Runtime::setIoPaths(paths);

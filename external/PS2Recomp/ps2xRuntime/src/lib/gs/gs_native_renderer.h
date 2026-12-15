@@ -147,6 +147,9 @@ private:
     // xyzw per vertex, 3 per triangle: this frame's casters (characters; phase 3 also buildings, trees and fences),
     // last frame's, and those of last frame's that make this frame's shadow map (near the characters)
     std::vector<float> m_casters, m_shadowCasters, m_shadowDraw;
+    // A2 step 2: pieces of ground seen this frame and in the last one (their model-to-view transforms): the last
+    // frame's casters are moved by the camera's motion between the two before they make this frame's shadow map
+    std::vector<native::WorldPiece> m_pieces, m_piecesBefore;
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;

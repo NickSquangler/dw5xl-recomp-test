@@ -781,7 +781,8 @@ namespace ps2x_dev
                     std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu "
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
                                  "accepted=%llu refused=%llu (last at line %u) plain=%llu fallback=%llu groups=%llu drawCalls=%llu "
-                                 "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu\n",
+                                 "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
+                                 "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
                                  (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
@@ -794,7 +795,9 @@ namespace ps2x_dev
                                  (unsigned long long)n.pictureStores.load(), (unsigned long long)n.gameFrames.load(),
                                  (unsigned long long)n.gameFramesDropped.load(), (unsigned long long)n.framesWithoutRecord.load(),
                                  (unsigned long long)n.framesWithOneRecord.load(), (unsigned long long)n.framesWithMoreRecords.load(),
-                                 (unsigned long long)n.recordsBeforeCharacters.load());
+                                 (unsigned long long)n.recordsBeforeCharacters.load(), (unsigned long long)n.shadowMotion[0].load(),
+                                 (unsigned long long)n.shadowMotion[1].load(), (unsigned long long)n.shadowMotion[2].load(),
+                                 (unsigned long long)n.shadowMotion[3].load());
 
                     {
                         // issue 102 step 0: what still needs paraLLEl-GS (cumulative)
@@ -4218,8 +4221,12 @@ void PS2Runtime::run()
             dstWidth,
             dstHeight};
         // DW5XL-DEBUG issue 023: PS2X_WEAVE_TRACE=1 logs the window size and the picture rectangle whenever they change.
+        // Issue 101 (menu jitter): PS2X_PRESENT_TRACE=1 logs it too, without the weave trace's cost.
         {
-            static const bool s_rectTrace = [] { const char *v = std::getenv("PS2X_WEAVE_TRACE"); return v && *v && *v != '0'; }();
+            static const bool s_rectTrace = [] {
+                const char *v = std::getenv("PS2X_WEAVE_TRACE"), *p = std::getenv("PS2X_PRESENT_TRACE");
+                return (v && *v && *v != '0') || (p && *p && *p != '0');
+            }();
             static float s_lastRect[6] = {};
             const float rect[6] = {screenWidth, screenHeight, dstRect.x, dstRect.y, dstRect.width, dstRect.height};
             if (s_rectTrace && std::memcmp(rect, s_lastRect, sizeof(rect)) != 0)

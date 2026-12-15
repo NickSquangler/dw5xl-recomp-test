@@ -70,6 +70,7 @@ struct SdlPresenter::Impl
     Vulkan::ImageHandle picture;
     bool vsync = true;
     bool pipelineCache = false;
+    ps2x::vulkan_cache::PeriodicSave cacheSave;
     std::map<uint64_t, Vulkan::ImageHandle> imported;   // A3.3: the renderer's shared pictures, by id
     // A3.4: ImGui (overlays, PC SETTINGS, the F1 panel) drawn over the picture
     SDL_Window *window = nullptr;
@@ -269,6 +270,7 @@ SdlPresenter::~SdlPresenter()
     if (impl && impl->program)
     {
         impl->wsi.get_device().wait_idle();
+        impl->cacheSave.finish();
         if (impl->pipelineCache) ps2x::vulkan_cache::save(impl->wsi.get_device(), "vulkan-pipelines-window.bin");
     }
 }
@@ -475,5 +477,6 @@ void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t 
     cmd->end_render_pass();
     device.submit(cmd);
     impl->wsi.end_frame();
+    if (impl->pipelineCache) impl->cacheSave.tick(device, "vulkan-pipelines-window.bin");
 }
 }
