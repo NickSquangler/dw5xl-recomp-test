@@ -5,7 +5,8 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, rgba8) uniform image2D uColor;
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
-layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // strength, ground bias, texel, character bias
+#define SHADOW_CMP_BINDING 5
+#include "native_shadow_cascades.h"   // issue 106: the shadow block (binding 2) and SHADOW QUALITY's cascades
 layout(set = 0, binding = 3) uniform sampler2D uShadow;
 layout(std430, set = 0, binding = 4) buffer Scratch { uint data[]; } scratch;   // native_gi.comp: the gathered light
 

@@ -9,6 +9,7 @@
 #include "image.hpp"   // Vulkan::ImageHandle (Granite)
 #include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
 #include "runtime/native/native_scene.h"
+#include "gs_native_shadows.h"   // issue 106: shadow cascades
 
 #include <cstdint>
 #include <array>
@@ -18,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace Vulkan { class Device; class Image; class Buffer; template <typename T> class IntrusivePtr; }
+namespace Vulkan { class Device; class Image; class Buffer; class CommandBuffer; template <typename T> class IntrusivePtr; }
 namespace ParallelGS { class GSInterface; }
 
 namespace ps2x::gs
@@ -145,7 +146,7 @@ private:
     // DW5XL-DEBUG issue 103 (perf): GPU timestamps of each group's passes, read when the GPU has them
     struct GpuMarks
     {
-        Vulkan::QueryPoolHandle t[6];   // start, after load, shadow map start/end, draws start/end
+        Vulkan::QueryPoolHandle t[8];   // start, after load, shadow map start/end, draws start/end, shadows on the ground start/end
         float period = 1.0f;            // ns per tick
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
     };
@@ -174,6 +175,7 @@ private:
         int32_t frame[4] = {};       // the frame's rectangle (the first draw's scissor)
         float ofx = 0, ofy = 0;
         float camera[6] = {};
+        int cascades = 0;            // issue 106: SHADOW QUALITY MEDIUM and up: m_cascades holds the maps (0: LOW's map)
     };
     uint64_t m_field = ~0ull;
     uint64_t m_frameField = 0;    // the field of the latest batch when the current frame started
@@ -201,6 +203,19 @@ private:
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
     ShadowFrame m_shadow;
+    // Issue 106: shadow cascades (SHADOW QUALITY MEDIUM, HIGH, ULTRA; gs_native_shadows.h). The space their texels
+    // snap in, fixed in the world: the collected frame's world-to-view from the game's record, else the last one moved
+    // by the camera's motion (frames not collected: the frame queue off), else this frame's view (carried along by the
+    // camera's motion from then on).
+    shadows::Result m_cascades;
+    float m_anchorToView[3][4] = {};
+    bool m_anchorValid = false;
+    uint32_t m_anchorKind = 2;   // 0 from the record, 1 moved by the camera's motion, 2 this frame's view
+    uint64_t m_frameSeq = 0, m_anchorSeq = 0;   // renderer frames; the one the anchor was last set for
+    void updateShadowAnchor(bool moved, const float motion[3][4]);
+    void buildCascades(const native::Batch &mesh, int quality);
+    void drawCascadeMaps(Vulkan::CommandBuffer &cmd);
+    void cascadeBlock(float *block) const;   // the cascades' part of the shadow block (ShadowBlock after params)
     // DW5XL-DEBUG issue 103 step 4 (census): PS2X_PICTURE_READ_TRACE=1 logs every accepted draw that samples a
     // buffer drawn into before (this frame or an earlier one): colour or Z, which buffer, the draw's shape, blend,
     // alpha test, where it writes and where it sits in the frame. One [picread:frame] line per renderer frame.

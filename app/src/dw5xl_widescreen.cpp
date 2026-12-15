@@ -348,7 +348,9 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
     if (ps2x::settings::loadText("smooth_lighting", text)) ps2x::native::Scene::setPerPixelLighting(text != "off");
     if (ps2x::settings::loadText("specular", text)) ps2x::native::Scene::setSpecular(text != "off");
-    if (ps2x::settings::loadText("shadows", text)) ps2x::native::Scene::setShadows(text != "off");
+    if (ps2x::settings::loadText("shadows", text)) ps2x::native::Scene::setShadows(text != "off");   // older builds: on = MEDIUM
+    if (ps2x::settings::loadText("shadow_quality", text))   // issue 106: off, low, medium, high, ultra
+        ps2x::native::Scene::setShadowQuality(text == "off" ? 0 : text == "low" ? 1 : text == "high" ? 3 : text == "ultra" ? 4 : 2);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");

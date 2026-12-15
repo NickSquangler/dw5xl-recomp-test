@@ -595,7 +595,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 2, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 2, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -1079,7 +1079,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {18, "SOUND TEST"}, {19, "SAVE"}, {20, "LOAD"}, {22, "ENDING - WEI"}, {23, "ENDING - WU"}, {24, "ENDING - SHU"},
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
-                                                     "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOWS", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
+                                                     "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOW QUALITY", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
                                                      "FILTERING", "SPECULAR"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
@@ -1093,7 +1093,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Your character's running speed.",
                             "Draws the characters with the PC renderer (test: they should look as before).",
                             "Lights the characters at every pixel, not only at their corners (NEW RENDERER).",
-                            "Characters cast shadows from the sun on the ground and each other (NEW RENDERER).",
+                            "Shadows from the sun (NEW RENDERER). LOW: near the soldiers only. MEDIUM and up: sharper, farther.",
                             "Soft darkening in corners and where things meet (NEW RENDERER).",
                             "Light bounces off nearby surfaces and tints them (NEW RENDERER).",
                             "Draws the ground, buildings, trees and fences with the PC renderer too (NEW RENDERER).",
@@ -1102,6 +1102,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
+const char *const kShadowQualityNames[5] = {"off", "low", "medium", "high", "ultra"};   // dw5xl.ini shadow_quality (issue 106)
 
 struct Tex { ps2x::host::OverlayTexture t{}; int w = 0, h = 0; };      // w, h: the picture's size in its source texels
 struct Assets {
@@ -1112,6 +1113,7 @@ struct Assets {
     Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex number[2][5][2];                              // [resolution / anti-aliasing][value][white / yellow]
+    Tex shadowQuality[5][2];                          // issue 106: LOW, MEDIUM, HIGH, ULTRA (OFF: the OFF picture)
     Tex glow, help[kRows];
     uint8_t line[4] = {};                             // separator colour (already tinted as the game draws it)
     Tex title, icon[3], barText[3];                   // in play: the screen title and the bar (Select, Change, Back)
@@ -1275,6 +1277,8 @@ void buildAssets()
     const char *res[5] = {"NATIVE", "1080P", "1440P", "4K", "PS2"}, *aa[5] = {"OFF", "2X", "4X", "8X", "16X"};
     for (int v = 0; v < 5; ++v) { const MImage n = numberText(res[v]); A.number[0][v][0] = upload(n); A.number[0][v][1] = upload(tinted(n, k)); }
     for (int v = 1; v < 5; ++v) { const MImage n = numberText(aa[v]); A.number[1][v][0] = upload(n); A.number[1][v][1] = upload(tinted(n, k)); }
+    const char *quality[5] = {"OFF", "LOW", "MEDIUM", "HIGH", "ULTRA"};
+    for (int v = 1; v < 5; ++v) { const MImage n = numberText(quality[v]); A.shadowQuality[v][0] = upload(n); A.shadowQuality[v][1] = upload(tinted(n, k)); }
     const char *aspects[dw5xl::widescreen::kAspects] = {"4:3", "16:9", "21:9"};
     for (int v = 0; v < dw5xl::widescreen::kAspects; ++v) { const MImage n = numberText(aspects[v]); A.aspect[v][0] = upload(n); A.aspect[v][1] = upload(tinted(n, k)); }
     for (int v = 0; v < dw5xl::pcsettings::kFovValues; ++v) A.fov[v] = upload(tinted(numberText(std::to_string(80 + v * 5) + "%"), k));
@@ -1532,8 +1536,10 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("smooth_lighting", s.values.lighting == 0 ? "on" : "off");
     ps2x::native::Scene::setSpecular(s.values.specular == 0);
     ps2x::settings::saveText("specular", s.values.specular == 0 ? "on" : "off");
-    ps2x::native::Scene::setShadows(s.values.shadows == 0);
-    ps2x::settings::saveText("shadows", s.values.shadows == 0 ? "on" : "off");
+    // issue 106: SHADOW QUALITY; "shadows" stays for older builds (on: any level but OFF)
+    ps2x::native::Scene::setShadowQuality(s.values.shadows);
+    ps2x::settings::saveText("shadow_quality", kShadowQualityNames[std::clamp(s.values.shadows, 0, 4)]);
+    ps2x::settings::saveText("shadows", s.values.shadows == 0 ? "off" : "on");
     ps2x::native::Scene::setAmbientOcclusion(s.values.occlusion == 0);
     ps2x::settings::saveText("occlusion", s.values.occlusion == 0 ? "on" : "off");
     ps2x::native::Scene::setGlobalIllumination(s.values.bounce == 0);
@@ -1598,7 +1604,7 @@ void drawOverlay()
         v.runSpeed = index(dw5xl::playerspeed::run(), kRunValues);
         v.newRenderer = ps2x::native::Scene::drawNative() ? 0 : 1;
         v.lighting = ps2x::native::Scene::perPixelLighting() ? 0 : 1;
-        v.shadows = ps2x::native::Scene::shadows() ? 0 : 1;
+        v.shadows = ps2x::native::Scene::shadowQuality();
         v.specular = ps2x::native::Scene::specular() ? 0 : 1;
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
@@ -1691,14 +1697,14 @@ void drawOverlay()
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
+        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
                 const Tex &t = A.fast[cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
-            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
-                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter ? 1 : v][cur];
+            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter || r == RowShadows) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing, filtering and shadow quality)
+                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {
                 // A3.5: three words; narrowed together if they would pass the screen's right edge (640, less 16)
@@ -1709,6 +1715,10 @@ void drawOverlay()
                 image(dl, m, t, x - 4 * k, y + 14.0f * (1.0f - k), float(t.w) * k, 28 * k); x += (float(t.w) - 8 + 12) * k;   // built words carry a 4-texel margin
             } else if (r == RowAspect) {
                 const Tex &t = A.aspect[v][cur];
+                const float w = 12.0f * float(t.w) / 16.0f;
+                image(dl, m, t, x, y + 4, w, 20); x += w + 12;
+            } else if (r == RowShadows) {             // issue 106: LOW .. ULTRA in the number font
+                const Tex &t = A.shadowQuality[v][cur];
                 const float w = 12.0f * float(t.w) / 16.0f;
                 image(dl, m, t, x, y + 4, w, 20); x += w + 12;
             } else {

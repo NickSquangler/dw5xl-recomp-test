@@ -20,10 +20,13 @@ layout(set = 1, binding = 0) uniform texture2D uHd[];
 layout(set = 0, binding = 5) uniform sampler uShineSampler;   // shine maps (specular highlights): trilinear
 #define SHINE_MAP sampler2D(uHd[nonuniformEXT(ST.pad2[1] & 0xffffu)], uShineSampler)
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // phase 2: the characters' shadow map (flags bit 17)
-layout(std140, set = 0, binding = 2) uniform Shadow { vec4 rows[3]; vec4 params; } shadow;   // strength, ground bias, texel, character bias
+#define SHADOW_CMP_BINDING 6
+#include "native_shadow_cascades.h"   // issue 106: the shadow block (binding 2) and SHADOW QUALITY's cascades
 
 float shadow_lit()   // 1 in the light, 0 fully in a shadow
 {
+	if (shadow.cascade.x > 0.5)
+		return shadow_cascades_lit(vView, true);
 	vec4 p = vec4(vView, 1.0);
 	vec3 l = vec3(dot(shadow.rows[0], p), dot(shadow.rows[1], p), dot(shadow.rows[2], p));
 	if (any(greaterThan(abs(l.xy), vec2(1.0))))

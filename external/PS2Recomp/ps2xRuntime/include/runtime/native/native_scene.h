@@ -149,6 +149,15 @@ namespace ps2x::native
         std::atomic<uint64_t> texHits{0}, texMisses{0}, texStale{0}, texDecodes{0}, texEvicted{0};
         std::atomic<uint64_t> texEntries{0}, texBytes{0};
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};
+        // Issue 106 ([native:shadow], gsrender "shadow maps"): the last frame's SHADOW QUALITY and maps (LOW: 1), each
+        // map's texel (view units) and caster triangles; totals of caster triangles no map drew while inside the view
+        // (LOW: beyond 1.5 x the farthest character; cascades: none expected) and beyond the last cascade; cascade
+        // frames whose texels snapped in the world from the game's record, carried by the camera's motion, or in a
+        // space started from that frame's view; GPU time of the shadows on the ground (ns)
+        std::atomic<uint32_t> shadowLevel{0}, shadowCascades{0};
+        std::atomic<float> shadowTexel[4] = {};
+        std::atomic<uint64_t> shadowCasters[4] = {};
+        std::atomic<uint64_t> shadowLeftOut{0}, shadowBeyond{0}, shadowSnap[3] = {}, gpuShadowApplyNs{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         // Issue 102 step 0 (census, PS2X_STATS line [native:census]): what still needs paraLLEl-GS in normal play
         enum Refusal : uint32_t
@@ -197,8 +206,12 @@ namespace ps2x::native
         static void setSpecular(bool on);
         static float specularMax();
         // Phase 2: characters cast real-time shadows (default on)
+        // Issue 106: SHADOW QUALITY 0 OFF, 1 LOW (one map, as phase 3), 2 MEDIUM (3 cascades, the default), 3 HIGH (4),
+        // 4 ULTRA (4 at 4096 texels). shadows(): not OFF; setShadows(true) gives MEDIUM unless a level is already on.
         static bool shadows();
         static void setShadows(bool on);
+        static int shadowQuality();
+        static void setShadowQuality(int quality);
         // Phase 2: ambient occlusion on what the GS drew before the characters (default on)
         static bool ambientOcclusion();
         static void setAmbientOcclusion(bool on);
