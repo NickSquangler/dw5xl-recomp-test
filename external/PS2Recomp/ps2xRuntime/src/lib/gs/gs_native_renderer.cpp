@@ -249,6 +249,13 @@ struct NativeRenderer::Impl
         uint32_t W = 0, H = 0;
         ImageHandle color, depth;
         ImageHandle copy;             // the picture as a group started, for draws that read the picture they draw into
+        // Issue 103 (owner 2026-12-15, "sharper picture"): a buffer the game fills only by copying another picture
+        // (the menus' 448-line picture copied down to the 224-line displayed buffer with a flicker filter, the
+        // battle's present copy) is shown as that source picture, taken when the copy is drawn
+        ImageHandle shown;
+        bool shownValid = false;
+        float shownKx = 1.0f, shownKy = 1.0f;   // shown pixels per source texel (the source picture's kx, ky)
+        double shownSpanU = 0.0, shownSpanV = 0.0;   // the source texels the copies covered, from (0, 0)
         bool valid = false;           // holds VRAM's content (or newer)
         bool dirty = false;           // newer than VRAM
         std::bitset<512> pages;       // its colour and Z pages
@@ -965,6 +972,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     uint32_t flags = 0;
     std::bitset<512> texPages;
     bool readsPicture = false, readsOwnPicture = false;
+    uint32_t pictureSource = ~0u;   // issue 103: the picture a copy sprite reads, and its texel span
+    double pictureSpan[4] = {};
     if (s.prim.tme)
     {
         const uint32_t psm = c.tex0.psm & 0x3Fu;
@@ -1029,6 +1038,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         // M1 step 2b: a texture that is one of the pictures (the game reading what it drew: screen effects, the copy
         // to the displayed buffer) is read from the high-resolution picture, not from VRAM
         const Impl::Surface *pic = nullptr;
+        pictureSource = ~0u;
         if (psm == kCT32)
             for (const Impl::Surface &sf : m_impl->surfaces)
                 if (sf.color && sf.valid && sf.fpsm == kCT32 && c.tex0.tbp0 == sf.fbp * 32u && c.tex0.tbw == sf.fbw)
@@ -1056,6 +1066,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
                 }
             const double padding = d.linear ? 1.0 : 0.5;
+            pictureSource = pic->fbp;
+            if (spanKnown && u1 >= u0 && v1 >= v0) { pictureSpan[0] = u0; pictureSpan[1] = v0; pictureSpan[2] = u1; pictureSpan[3] = v1; }
+            else pictureSource = ~0u;
             if (spanKnown && u1 >= u0 && v1 >= v0)
             {
                 const uint32_t x0 = uint32_t(std::clamp(std::floor(u0 - padding), 0.0, double(pic->pw - 1u)));
@@ -1325,6 +1338,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     }
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
     m_texPages |= texPages;
+    noteCopy(c.frame.fbp, sprite && readsPicture && !readsOwnPicture && !zWrite ? pictureSource : ~0u, pictureSpan);
     if (readsOwnPicture) m_copyTarget = true;
     if (readsPicture) ++native::counters().pictureTextures;
     {
@@ -1531,6 +1545,38 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             }
         }
 
+        // issue 103: a buffer filled only by copies of another picture keeps that picture, as it is now
+        if (auto it = m_copies.find(t.fbp); it != m_copies.end())
+        {
+            CopyState &cs = it->second;
+            const Impl::Surface *src = nullptr;
+            if (cs.source != ~0u && !cs.broken && showCopySource())
+                for (const Impl::Surface &sf : impl.surfaces)
+                    if (sf.color && sf.valid && sf.fbp == cs.source && sf.fpsm == kCT32) src = &sf;
+            if (src && cs.pending && cs.span[0] <= 1.0 && cs.span[1] <= 1.0)
+            {
+                if (!s.shown || s.shown->get_width() != src->W || s.shown->get_height() != src->H)
+                {
+                    ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(src->W, src->H, VK_FORMAT_R8G8B8A8_UNORM);
+                    info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                    info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+                    info.layout = ImageLayout::General;
+                    info.misc = 0;
+                    s.shown = cmd.get_device().create_image(info);
+                }
+                fullBarrier();
+                cmd.copy_image(*s.shown, *src->color);
+                fullBarrier();
+                s.shownValid = true;
+                s.shownKx = src->kx; s.shownKy = src->ky;
+                s.shownSpanU = cs.span[2] - cs.span[0]; s.shownSpanV = cs.span[3] - cs.span[1];   // texel centres: the texels covered
+                ++native::counters().shownCopies;
+            }
+            else if (cs.broken || !src || cs.span[0] > 1.0 || cs.span[1] > 1.0)
+                s.shownValid = false;
+            cs.pending = false;
+        }
+
         if (m_copyTarget)   // draws that read the picture they draw into read it as the group started
         {
             cmd.copy_image(*s.copy, *s.color);
@@ -1674,13 +1720,56 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
         if (s.color && s.valid && s.fbp == fbp && s.fbw == fbw && (s.fpsm & 0xFu) == (psm & 0xFu) && width <= s.pw &&
             height <= s.ph)
         {
+            m_shownFbp = fbp;
+            auto it = m_copies.find(fbp);
+            if (it != m_copies.end()) it->second.displayed = true;   // the next draw into it starts a new round
+            // issue 103: shown as the picture it was copied from (the source texels the copies covered fill the
+            // displayed area: the menus' 448 lines in 224 displayed rows)
+            // Only copies that shrink the picture (the menus: 448 lines into 224): a 1:1 copy (the battle's present
+            // copy) shows the same pixels anyway, and keeps the PS2's placement (its half-line offset)
+            if (s.shownValid && s.shown && showCopySource() && s.shownSpanU >= 1.0 && s.shownSpanV >= 1.0 &&
+                (s.shownSpanU > 1.5 * double(width) || s.shownSpanV > 1.5 * double(height)) &&
+                s.shownSpanU * s.shownKx <= double(s.shown->get_width()) + 1.0 &&
+                s.shownSpanV * s.shownKy <= double(s.shown->get_height()) + 1.0)
+            {
+                kx = float(double(s.shownKx) * s.shownSpanU / double(width));
+                ky = float(double(s.shownKy) * s.shownSpanV / double(height));
+                ++native::counters().shownFromSource;
+                return s.shown;
+            }
             kx = s.kx;
             ky = s.ky;
-            m_shownFbp = fbp;
             return s.color;
         }
     m_shownFbp = ~0u;
     return {};
+}
+
+bool NativeRenderer::showCopySource()
+{
+    // DW5XL-DEBUG issue 103: PS2X_SHOW_COPY_SOURCE=0 shows the copied-into buffer as the PS2 does (A/B)
+    static const bool on = [] { const char *v = std::getenv("PS2X_SHOW_COPY_SOURCE"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
+void NativeRenderer::noteCopy(uint32_t fbp, uint32_t source, const double span[4])
+{
+    CopyState &cs = m_copies[fbp];
+    if (cs.displayed) cs = CopyState{};   // a new round of drawing into the buffer
+    // anything but a copy of one picture drawn into the buffer breaks the round (the copies, often in strips,
+    // must together start at the source's corner (0, 0): checked when the picture is taken)
+    if (source == ~0u || (cs.source != ~0u && cs.source != source))
+    {
+        cs.broken = true;
+        return;
+    }
+    if (cs.source == ~0u) { cs.span[0] = span[0]; cs.span[1] = span[1]; }
+    cs.source = source;
+    cs.span[0] = std::min(cs.span[0], span[0]);
+    cs.span[1] = std::min(cs.span[1], span[1]);
+    cs.span[2] = std::max(cs.span[2], span[2]);
+    cs.span[3] = std::max(cs.span[3], span[3]);
+    cs.pending = true;
 }
 
 void NativeRenderer::updateDirtyPages()
@@ -1740,7 +1829,7 @@ void NativeRenderer::invalidatePages(const std::bitset<512> &pages)
         std::bitset<512> own;
         markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
         if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
-        if ((own & pages).any()) s.valid = false;
+        if ((own & pages).any()) { s.valid = false; s.shownValid = false; }   // issue 103: no longer a copy only
     }
 }
 
@@ -1785,7 +1874,7 @@ void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCom
         std::bitset<512> own;
         markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
         if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
-        if ((own & pages).any()) s.valid = false;   // read again from VRAM when next drawn into
+        if ((own & pages).any()) { s.valid = false; s.shownValid = false; }   // read again from VRAM when next drawn into
     }
 }
 } // namespace ps2x::gs

@@ -807,7 +807,7 @@ namespace ps2x_dev
                                 refusals += std::string(refusals.empty() ? "" : ",") + ps2x::native::kRefusalNames[r] + "=" + std::to_string(k);
                         std::fprintf(stderr, "[native:census] fallback=%llu refused={%s} transfers up/read/copy=%llu/%llu/%llu "
                                      "formats ct32/ct24/ct16/8bit/4bit/other=%llu/%llu/%llu/%llu/%llu/%llu clut=%llu cpuReads=%llu "
-                                     "shown picture/scanout/cpu=%llu/%llu/%llu twoCircuits=%llu offsets=%llu\n",
+                                     "shown picture/scanout/cpu=%llu/%llu/%llu twoCircuits=%llu offsets=%llu copySource taken/shown=%llu/%llu\n",
                                      (unsigned long long)n.fallback.load(), refusals.c_str(),
                                      (unsigned long long)n.transfers[0].load(), (unsigned long long)n.transfers[1].load(),
                                      (unsigned long long)n.transfers[2].load(), (unsigned long long)n.transferFormats[0].load(),
@@ -816,7 +816,8 @@ namespace ps2x_dev
                                      (unsigned long long)n.transferFormats[5].load(), (unsigned long long)n.clutLoads.load(),
                                      (unsigned long long)n.cpuVramReads.load(), (unsigned long long)n.shownPicture.load(),
                                      (unsigned long long)n.shownScanout.load(), (unsigned long long)n.shownCpu.load(),
-                                     (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load());
+                                     (unsigned long long)n.twoCircuits.load(), (unsigned long long)n.displayOffsets.load(),
+                                     (unsigned long long)n.shownCopies.load(), (unsigned long long)n.shownFromSource.load());
                     }
             }
             statsStart = now;

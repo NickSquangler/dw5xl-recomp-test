@@ -117,6 +117,16 @@ private:
     float m_scaleX = 1.0f, m_scaleY = 1.0f;   // the RESOLUTION setting's pixels per PS2 pixel
     uint32_t m_grid = 1;                      // the largest paraLLEl-GS sample grid seen
     uint32_t m_shownFbp = ~0u;                // the buffer whose picture the window shows
+    // Issue 103: per buffer, whether everything drawn into it since it was last shown copies one other picture
+    struct CopyState
+    {
+        uint32_t source = ~0u;
+        bool broken = false, pending = false, displayed = false;
+        double span[4] = {};   // the source texels covered (only the far corner is used)
+    };
+    std::unordered_map<uint32_t, CopyState> m_copies;
+    void noteCopy(uint32_t fbp, uint32_t source, const double span[4]);
+    static bool showCopySource();
     void updateDirtyPages();
     Target m_target{};
     int32_t m_rect[4] = {};   // x0, y0, x1, y1 (inclusive) of the queued draws

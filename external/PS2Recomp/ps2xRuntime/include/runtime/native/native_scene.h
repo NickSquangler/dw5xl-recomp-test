@@ -120,6 +120,9 @@ namespace ps2x::native
         // A2 step 2: shadow maps whose casters were moved by the camera's motion (found), or not (no shared piece of
         // ground, pieces disagreeing, a transform that does not invert)
         std::atomic<uint64_t> shadowMotion[4] = {};
+        // issue 103 (owner: menus at full resolution): pictures of a copy-only buffer taken from its source, and
+        // fields shown that way
+        std::atomic<uint64_t> shownCopies{0}, shownFromSource{0};
         std::atomic<uint64_t> recordsBeforeCharacters{0};   // of those records: arrived before the frame's first character   // draws reading a picture; GPU copies for those
                                                                       // reading the one they draw into
         std::atomic<uint64_t> shadowCastersMin{~0ull}, shadowCastersMax{0};

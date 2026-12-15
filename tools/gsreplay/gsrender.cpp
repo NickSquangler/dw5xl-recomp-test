@@ -339,11 +339,12 @@ int main(int argc, char **argv)
                                 if (const uint64_t k = n.refusedBy[r].load())
                                     refusals += std::string(refusals.empty() ? "" : ", ") + ps2x::native::kRefusalNames[r] + " " + std::to_string(k);
                             std::printf("  census: refused {%s}; transfers up %llu, read %llu, copy %llu; palettes %llu; "
-                                        "shown picture %llu, scanout %llu, cpu %llu\n", refusals.c_str(),
+                                        "shown picture %llu, scanout %llu, cpu %llu; copy source taken %llu, shown %llu\n", refusals.c_str(),
                                         (unsigned long long)n.transfers[0].load(), (unsigned long long)n.transfers[1].load(),
                                         (unsigned long long)n.transfers[2].load(), (unsigned long long)n.clutLoads.load(),
                                         (unsigned long long)n.shownPicture.load(), (unsigned long long)n.shownScanout.load(),
-                                        (unsigned long long)n.shownCpu.load());
+                                        (unsigned long long)n.shownCpu.load(), (unsigned long long)n.shownCopies.load(),
+                                        (unsigned long long)n.shownFromSource.load());
                         }
                         if (n.shadowMaps.load())
                             std::printf("  shadow maps %llu, casters per map %llu .. %llu triangles\n",
