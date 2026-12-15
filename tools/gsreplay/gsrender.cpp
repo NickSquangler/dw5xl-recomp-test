@@ -23,6 +23,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 
@@ -374,6 +375,9 @@ int main(int argc, char **argv)
                                  frame.strideBytes ? frame.strideBytes : frame.width * 4u);
                     writeFb(stem + ".fb.ppm", *backend, fb.set ? fb : lastTarget);
                     ticks.erase(request.vsyncTick);
+                    // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built so far (all devices; times are this PC's)
+                    std::printf("tick %lu: pipelines: %s\n", (unsigned long)request.vsyncTick,
+                                ps2x::vkpipe::format(ps2x::vkpipe::totals()).c_str());
                     if (nativeRecords)
                         std::printf("tick %lu: native batches %llu, drawn natively %llu, game frames %llu\n", (unsigned long)request.vsyncTick,
                                     (unsigned long long)nativeRecords, (unsigned long long)nativeDrawn, (unsigned long long)gameFrames);
