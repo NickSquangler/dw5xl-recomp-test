@@ -222,6 +222,7 @@ int main(int argc, char **argv)
             if (size && std::fread(payload.data(), 1u, size, file) != size)
                 break;
             Reader in{payload.data(), payload.data() + payload.size()};
+            ps2x::native::counters().replayRecord = index;   // DW5XL-DEBUG issue 103 A2 (PS2X_WRITEBACK_TRACE)
             if (index == stopAt)
             {
                 const FbSpec &target = fb.set ? fb : lastTarget;
@@ -395,6 +396,14 @@ int main(int argc, char **argv)
                         std::printf("  pictures: loaded from VRAM %llu, written back %llu, read as textures %llu, copied %llu\n",
                                     (unsigned long long)n.pictureLoads.load(), (unsigned long long)n.pictureStores.load(),
                                     (unsigned long long)n.pictureTextures.load(), (unsigned long long)n.pictureCopies.load());
+                        {
+                            // issue 103 A2: pictures written back, by who asked
+                            std::string reasons;
+                            for (uint32_t r = 0; r < ps2x::native::Counters::WbCount; ++r)
+                                if (const uint64_t k = n.writeBacks[r].load())
+                                    reasons += std::string(reasons.empty() ? "" : ", ") + ps2x::native::kWriteBackNames[r] + " " + std::to_string(k);
+                            std::printf("  written back by: {%s}\n", reasons.c_str());
+                        }
                         {
                             // issue 102 step 0: what still needs paraLLEl-GS
                             std::string refusals;

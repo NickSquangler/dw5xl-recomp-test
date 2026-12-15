@@ -285,13 +285,15 @@ struct GSVulkanBackend::Impl
     // flush false: for calls that neither read nor write what queued native draws work on (issue 101 scene pass)
     // keepShown (issue 101 M1): for calls that do not read VRAM (present, flush, finish): the picture the window
     // shows stays on the GPU only.
-    std::unique_lock<std::mutex> access(bool flush = true, bool keepShown = false)
+    // reason (issue 103 A2): who would read the pictures written back (native::Counters::WriteBack)
+    std::unique_lock<std::mutex> access(bool flush = true, bool keepShown = false,
+                                        uint32_t reason = ps2x::native::Counters::WbOther)
     {
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex);
         Util::register_thread_index(0);
-        if (flush) syncNative(keepShown);   // issue 101: queued native draws and their pictures come before anything else
+        if (flush) syncNative(keepShown, reason);   // issue 101: queued native draws and their pictures come before anything else
         return lock;
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
@@ -319,7 +321,7 @@ struct GSVulkanBackend::Impl
     }
     // Issue 101 M1: the queue drawn and every high-resolution picture newer than VRAM written back (before
     // paraLLEl-GS draws, reads VRAM or shows it)
-    void syncNative(bool keepShown = false)
+    void syncNative(bool keepShown = false, uint32_t reason = ps2x::native::Counters::WbOther)
     {
         flushNative();
         // Issue 101 (perf, 2026-12-15): present, flush and finish read no VRAM: pictures stay on the GPU. Before,
@@ -328,7 +330,7 @@ struct GSVulkanBackend::Impl
         if (keepShown) return;
         if (native && native->hasNewerPictures())
         {
-            native->writeBack(gs, keepShown);
+            native->writeBack(gs, keepShown, reason);
             dirty = true;
         }
     }
@@ -508,7 +510,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &b)
     auto lock = m_impl->access(false);
     if (m_impl->submitPlainNative(b)) return;   // issue 101: the scene pass
     ps2x::native::counters().endReason = 2u;
-    m_impl->syncNative();
+    m_impl->syncNative(false, ps2x::native::Counters::WbGsDraw);
     if (m_impl->native) m_impl->native->drawnElsewhere(b);   // issue 101 M1: our pictures there read VRAM again
     m_impl->submit(b);
 }
@@ -557,7 +559,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
     // Issue 101 M1: a read of VRAM sees the high-resolution pictures; an upload into one makes it read VRAM again
     if (p.native && c.direction != 0)
     {
-        p.syncNative();
+        p.syncNative(false, c.direction == 1 ? ps2x::native::Counters::WbTransferRead : ps2x::native::Counters::WbLocalCopy);
         if (c.direction == 2) p.native->uploadInto(p.gs, c);   // a local copy changes its destination like an upload
     }
     else if (p.native) { p.native->uploadInto(p.gs, c); p.dirty = true; }
@@ -614,15 +616,15 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
 }
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
-    auto lock = m_impl->access(); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); out = m_impl->snapshot;
+    auto lock = m_impl->access(true, false, ps2x::native::Counters::WbCpuRead); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); out = m_impl->snapshot;
 }
 uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
-    auto lock = m_impl->access(); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); return m_impl->scanout.ReadVram(psm, base, bw, x, y);
+    auto lock = m_impl->access(true, false, ps2x::native::Counters::WbCpuRead); ++ps2x::native::counters().cpuVramReads; m_impl->readSnapshot(); return m_impl->scanout.ReadVram(psm, base, bw, x, y);
 }
 void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
-    auto lock = m_impl->access(); auto &p = *m_impl; p.readSnapshot();
+    auto lock = m_impl->access(true, false, ps2x::native::Counters::WbCpuRead); auto &p = *m_impl; p.readSnapshot();
     p.scanout.WriteVram(psm, base, bw, x, y, value);
     auto *mapped = p.gs.map_vram_write(0, vramBytes); std::memcpy(mapped, p.snapshot.data(), vramBytes);
     p.gs.end_vram_write(0, vramBytes);
@@ -631,12 +633,12 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 }
 GSTransferSnapshot GSVulkanBackend::GetTransferSnapshot() const
 {
-    auto lock = m_impl->access(); return m_impl->transferState;
+    auto lock = m_impl->access(false); return m_impl->transferState;   // (status only: no VRAM read, issue 103 A2)
 }
 uint32_t GSVulkanBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     if (!dst || !maxBytes) return 0;
-    auto lock = m_impl->access(); auto &p = *m_impl;
+    auto lock = m_impl->access(false); auto &p = *m_impl;   // (the bytes were read at BeginTransfer, issue 103 A2)
     const auto count = uint32_t(std::min<size_t>(maxBytes, p.fifo.size() - p.fifoRead));
     if (dst && count) std::memcpy(dst, p.fifo.data() + p.fifoRead, count);
     p.fifoRead += count; p.transferState.localToHostPendingBytes = p.fifo.size() - p.fifoRead; return count;
@@ -681,7 +683,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
         // the bounded GPU scanout bridge (native size). Rasterization remains Vulkan.
         std::fprintf(stderr, "[gs:vulkan] CPU display conversion: %s\n", error.what());
         ++ps2x::native::counters().shownCpu;   // issue 102 step 0
-        p.syncNative();   // the CPU conversion reads all of VRAM
+        p.syncNative(false, ps2x::native::Counters::WbCpuRead);   // the CPU conversion reads all of VRAM
         p.readSnapshot();
         out = p.scanout.PresentFromLocalMemory(request, &p.fieldWeaver);
         updated = static_cast<bool>(out);
@@ -765,7 +767,10 @@ bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 }
 bool GSVulkanBackend::CollectFieldScanouts(PresentationFrame &out, uint64_t waitForField, uint64_t maxField)
 {
-    auto lock = m_impl->access(); auto &p = *m_impl;
+    // Issue 103 A2: the reads were submitted with the fields (SubmitFieldScanout); collecting them reads no VRAM and
+    // draws nothing: the native queue and its pictures stay as they are (before, every window frame wrote every newer
+    // picture back, about 3 a game frame in battle, and split the native groups from the window thread)
+    auto lock = m_impl->access(false); auto &p = *m_impl;
     p.scanoutState.recycleRetired();
     if (waitForField != UINT64_MAX)
     {
