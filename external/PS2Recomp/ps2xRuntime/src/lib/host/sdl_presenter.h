@@ -16,7 +16,7 @@ public:
     SdlPresenter();
     ~SdlPresenter();
     bool init(SDL_Window *window, bool vsync);
-    void setVsync(bool vsync);
+    void setPresentMode(int mode);   // host::PresentMode (A3.5)
     // Issue 101 A3.3: the window's Vulkan device (the renderer shares pictures with it only on the same GPU)
     void deviceIds(uint8_t deviceUuid[16], uint8_t driverUuid[16]) const;
     bool canImport() const;

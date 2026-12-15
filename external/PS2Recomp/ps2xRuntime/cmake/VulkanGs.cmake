@@ -40,7 +40,9 @@ if(PS2X_ENABLE_VULKAN_GS)
     set(GRANITE_TOOLS OFF CACHE BOOL "" FORCE)
     set(GRANITE_RENDERDOC_CAPTURE OFF CACHE BOOL "" FORCE)
     set(GRANITE_INSTALL_TARGETS OFF CACHE BOOL "" FORCE)
-    set(GRANITE_VULKAN_DXGI_INTEROP OFF CACHE BOOL "" FORCE)
+    # Issue 101 A3.5 (owner 2026-12-15): the SDL window presents through DXGI's flip model on Windows (VRR in a
+    # borderless window, tearing with VSync off, a frame-latency wait); PS2X_DXGI=0 at run time keeps Vulkan's swapchain
+    set(GRANITE_VULKAN_DXGI_INTEROP ON CACHE BOOL "" FORCE)
     if(MSVC)
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()

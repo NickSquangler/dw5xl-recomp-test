@@ -30,9 +30,11 @@ namespace
 struct Platform : Vulkan::WSIPlatform
 {
     SDL_Window *window = nullptr;
+    bool vulkanSurface = false;   // a Vulkan swapchain is used (Granite's DXGI path makes no surface)
 
     VkSurfaceKHR create_surface(VkInstance instance, VkPhysicalDevice) override
     {
+        vulkanSurface = true;
         VkSurfaceKHR surface = VK_NULL_HANDLE;
         if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface))
         {
@@ -51,6 +53,19 @@ struct Platform : Vulkan::WSIPlatform
     uint32_t get_surface_width() override { int w = 0, h = 0; SDL_GetWindowSizeInPixels(window, &w, &h); return uint32_t(w); }
     uint32_t get_surface_height() override { int w = 0, h = 0; SDL_GetWindowSizeInPixels(window, &w, &h); return uint32_t(h); }
     bool alive(Vulkan::WSI &) override { return true; }
+    // Issue 101 A3.5: the window's HWND lets Granite present through DXGI's flip model on Windows (VRR in a borderless
+    // window, tearing when VSync is off, a frame-latency wait); PS2X_DXGI=0 keeps the Vulkan swapchain
+    uintptr_t get_native_window() override
+    {
+#ifdef _WIN32
+        const char *off = std::getenv("PS2X_DXGI");
+        if (off && off[0] == '0') return 0;
+        return reinterpret_cast<uintptr_t>(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+#else
+        return 0;
+#endif
+    }
     void poll_input() override {}
     void poll_input_async(Granite::InputTrackerHandler *) override {}
     // the window changed size: a new swapchain at the next frame
@@ -68,7 +83,7 @@ struct SdlPresenter::Impl
     Vulkan::WSI wsi;
     Vulkan::Program *program = nullptr;
     Vulkan::ImageHandle picture;
-    bool vsync = true;
+    int presentMode = 0;   // host::PresentMode
     bool pipelineCache = false;
     ps2x::vulkan_cache::PeriodicSave cacheSave;
     std::map<uint64_t, Vulkan::ImageHandle> imported;   // A3.3: the renderer's shared pictures, by id
@@ -275,14 +290,29 @@ SdlPresenter::~SdlPresenter()
     }
 }
 
+namespace
+{
+// Issue 101 A3.5: VSYNC ON / OFF / FAST (host::PresentMode 0 / 1 / 2) as Granite's present modes. FAST waits for the
+// refresh like ON, in Granite's low-latency present mode (no picture waiting ahead: the CPU waits for the previous
+// present; two swapchain images) and the GPU's low-latency mode (NVIDIA's VK_NV_low_latency2, where present). ON keeps
+// Granite's default (one picture ahead).
+void applyPresentMode(Vulkan::WSI &wsi, int mode)
+{
+    wsi.set_present_mode(mode == 1 ? Vulkan::PresentMode::UnlockedForceTearing : Vulkan::PresentMode::SyncToVBlank);
+    wsi.set_present_low_latency_mode(mode == 2);
+    wsi.set_gpu_submit_low_latency_mode(mode == 2);
+}
+const char *presentModeName(int mode) { return mode == 1 ? "off" : mode == 2 ? "fast" : "on"; }
+} // namespace
+
 bool SdlPresenter::init(SDL_Window *window, bool vsync)
 {
     if (!Vulkan::Context::init_loader(nullptr)) return false;
     impl->platform.window = window;
     impl->window = window;
-    impl->vsync = vsync;
+    impl->presentMode = vsync ? 0 : 1;
     impl->wsi.set_platform(&impl->platform);
-    impl->wsi.set_present_mode(vsync ? Vulkan::PresentMode::SyncToVBlank : Vulkan::PresentMode::UnlockedMaybeTear);
+    applyPresentMode(impl->wsi, impl->presentMode);
     impl->wsi.set_backbuffer_format(Vulkan::BackbufferFormat::UNORM);   // the picture is already in display colours
     Vulkan::Context::SystemHandles handles{};
     if (!impl->wsi.init_context_from_platform(1, handles) || !impl->wsi.init_device() || !impl->wsi.init_surface_swapchain())
@@ -303,7 +333,9 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync)
     impl->program = device.request_program(device.request_shader(k_present_vert, sizeof(k_present_vert), &vl),
                                            device.request_shader(k_present_frag, sizeof(k_present_frag), &fl));
     const auto &gpu = device.get_gpu_properties();
-    std::fprintf(stderr, "[window:sdl] Vulkan presents on %s, vsync %s\n", gpu.deviceName, vsync ? "on" : "off");
+    std::fprintf(stderr, "[window:sdl] Vulkan presents on %s through %s, vsync %s\n", gpu.deviceName,
+                 impl->platform.vulkanSurface ? "a Vulkan swapchain" : "DXGI (flip model)",
+                 presentModeName(impl->presentMode));
 #ifdef PS2X_HAS_IMGUI
     g_impl = impl.get();
     ps2x::host::setSdlOverlayHooks(&kHooks);
@@ -404,11 +436,12 @@ bool SdlPresenter::readPicture(std::vector<uint8_t> &rgba, uint32_t &width, uint
     return true;
 }
 
-void SdlPresenter::setVsync(bool vsync)
+void SdlPresenter::setPresentMode(int mode)
 {
-    if (vsync == impl->vsync) return;
-    impl->vsync = vsync;
-    impl->wsi.set_present_mode(vsync ? Vulkan::PresentMode::SyncToVBlank : Vulkan::PresentMode::UnlockedMaybeTear);
+    if (mode == impl->presentMode) return;
+    impl->presentMode = mode;
+    applyPresentMode(impl->wsi, mode);
+    std::fprintf(stderr, "[window:sdl] vsync %s\n", presentModeName(mode));
 }
 
 void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t imageHeight, uint32_t sourceWidth,

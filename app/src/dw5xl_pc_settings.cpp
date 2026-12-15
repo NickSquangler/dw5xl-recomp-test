@@ -595,7 +595,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {2, 5, 5, 2, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 2, 2, 2, 2, 5, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -1085,8 +1085,8 @@ const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
                                                           "The PC renderer: characters drawn with modern lighting and shadows."};
-const char *kHelp[kRows] = {"Waits for each display refresh: no tearing.", "How sharp the picture is. NATIVE: your screen's size.",
-                            "Smooths the edges of the picture.", "Plays in a window or fullscreen.",
+const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: no tearing, less delay.", "How sharp the picture is. NATIVE: your screen's size.",
+                            "Smooths the edges of the picture.", "BORDERLESS: a window over the screen. FULLSCREEN: the screen's own mode.",
                             "Shows the frame rate in the top left corner (also F2).",
                             "The shape of the whole game. Choose your screen's shape; in battle you see more.", "How far you see in battle.", "NVIDIA Image Scaling: a sharper picture when it is enlarged to your screen.",
                             "Charge attack 1 (Triangle from standing or running): its speed, hits included.",
@@ -1108,7 +1108,8 @@ struct Assets {
     Tex label[dw5xl::pcsettings::kLabelRows], pageLabel[dw5xl::pcsettings::kMenuChoices], pageHelp[dw5xl::pcsettings::kMenuChoices], labelDefault, onOff[2][2];   // onOff[ON/OFF][white/yellow]
     Tex percent[dw5xl::pcsettings::kC1Values];        // 100 %..200 %: C1 SPEED and RUN SPEED (yellow)
     Tex aspect[dw5xl::widescreen::kAspects][2], fov[dw5xl::pcsettings::kFovValues];   // aspect: white / yellow
-    Tex word[2][2];                                   // WINDOW / FULLSCREEN, white / yellow
+    Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
+    Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex number[2][5][2];                              // [resolution / anti-aliasing][value][white / yellow]
     Tex glow, help[kRows];
     uint8_t line[4] = {};                             // separator colour (already tinted as the game draws it)
@@ -1257,8 +1258,11 @@ void buildAssets()
     for (size_t i = 0; i < yellow.rgba.size(); i += 4) if (yellow.rgba[i + 3] > 200) { for (int c = 0; c < 3; ++c) ys[c] += yellow.rgba[i + c]; ++yn; }
     for (size_t i = 0; i < white.rgba.size(); i += 4) if (white.rgba[i + 3] > 200) { for (int c = 0; c < 3; ++c) ws[c] += white.rgba[i + c]; ++wn; }
     float k[3]; for (int c = 0; c < 3; ++c) k[c] = float((ys[c] / std::max(yn, 1)) / std::max(1.0, ws[c] / std::max(wn, 1)));
-    const char *words[2] = {"WINDOW", "FULLSCREEN"};
-    for (int i = 0; i < 2; ++i) { const MImage w = word(words[i]); if (!w.w) return; A.word[i][0] = upload(w); A.word[i][1] = upload(tinted(w, k)); }
+    // A3.5: the borderless window was called FULLSCREEN; FULLSCREEN now means exclusive fullscreen (the game's letters
+    // have no X for EXCLUSIVE). dw5xl.ini keeps display=fullscreen for the borderless window, display=exclusive.
+    const char *words[3] = {"WINDOW", "BORDERLESS", "FULLSCREEN"};
+    for (int i = 0; i < 3; ++i) { const MImage w = word(words[i]); if (!w.w) return fail(words[i]); A.word[i][0] = upload(w); A.word[i][1] = upload(tinted(w, k)); }
+    { const MImage w = word("FAST"); if (!w.w) return fail("FAST"); A.fast[0] = upload(w); A.fast[1] = upload(tinted(w, k)); }
     const char *answers[2] = {"YES", "NO"};
     for (int i = 0; i < 2; ++i) { const MImage w = word(answers[i]); if (!w.w) return fail(answers[i]); A.yesNo[i][0] = upload(w); A.yesNo[i][1] = upload(tinted(w, k)); }
     // the number font, the separator line, the glow and the bar icons: the boot pictures
@@ -1506,12 +1510,13 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     const uint32_t gsScale = s.values.resolution == 4 ? 1u : s.values.newRenderer == 0 ? 1u : s.values.resolution == 1 ? 2u : 4u;
     if (gs.getResolutionScale() != gsScale) ps2x::settings::setResolutionScale(gs, gsScale);
     if (gs.getAASamples() != kSamples[s.values.antiAliasing]) ps2x::settings::setAntiAliasing(gs, kSamples[s.values.antiAliasing]);
-    const bool vsync = s.values.vsync == 0;
-    if (vsync != ps2x::host::vsync()) ps2x::host::setVsync(vsync);
-    ps2x::settings::saveText("vsync", vsync ? "on" : "off");
-    const bool full = s.values.display == 1, isFull = ps2x::host::borderless();
-    if (full != isFull && !ps2x::host::hidden()) ps2x::host::toggleBorderless();
-    ps2x::settings::saveText("display", full ? "fullscreen" : "window");
+    // A3.5: VSYNC ON / OFF / FAST, DISPLAY WINDOW / FULLSCREEN / EXCLUSIVE
+    const auto present = ps2x::host::PresentMode(s.values.vsync);
+    if (present != ps2x::host::presentMode()) ps2x::host::setPresentMode(present);
+    ps2x::settings::saveText("vsync", s.values.vsync == 2 ? "fast" : s.values.vsync == 1 ? "off" : "on");
+    const auto display = ps2x::host::DisplayMode(s.values.display);
+    if (display != ps2x::host::displayMode() && !ps2x::host::hidden()) ps2x::host::setDisplayMode(display);
+    ps2x::settings::saveText("display", s.values.display == 2 ? "exclusive" : s.values.display == 1 ? "fullscreen" : "window");
     g_runtime->setShowFps(s.values.showFps == 0);
     ps2x::settings::saveText("show_fps", s.values.showFps == 0 ? "on" : "off");
     g_runtime->setPresentUpscaler(s.values.upscaler == 0);
@@ -1573,11 +1578,11 @@ void drawOverlay()
     if (s.needsInit) {
         Values v;
         const uint32_t scale = g_runtime->gs().getResolutionScale(), samples = g_runtime->gs().getAASamples();
-        v.vsync = ps2x::host::vsync() ? 0 : 1;
+        v.vsync = int(ps2x::host::presentMode());
         v.resolution = ps2x::native::Scene::resolution();
         (void)scale;
         v.antiAliasing = samples >= 16 ? 4 : samples >= 8 ? 3 : samples >= 4 ? 2 : samples >= 2 ? 1 : 0;
-        v.display = ps2x::host::borderless() ? 1 : 0;
+        v.display = int(ps2x::host::displayMode());
         v.showFps = g_runtime->showFps() ? 0 : 1;
         v.aspect = dw5xl::widescreen::aspect();
         v.fov = (dw5xl::widescreen::fov() - 80) / 5;
@@ -1679,15 +1684,22 @@ void drawOverlay()
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowAspect ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
+        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
-            if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
+            if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
+                const Tex &t = A.fast[cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowShadows || r == RowOcclusion || r == RowBounce || r == RowWorld || ((r == RowAntiAliasing || r == RowFilter) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing and filtering)
                 const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {
+                // A3.5: three words; narrowed together if they would pass the screen's right edge (640, less 16)
+                float total = 0.0f;
+                for (int k = 0; k < 3; ++k) total += float(A.word[k][0].w) - 8.0f + 12.0f;
+                const float k = std::min(1.0f, (624.0f - valueX) / std::max(total, 1.0f));
                 const Tex &t = A.word[v][cur];
-                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;   // built words carry a 4-texel margin
+                image(dl, m, t, x - 4 * k, y + 14.0f * (1.0f - k), float(t.w) * k, 28 * k); x += (float(t.w) - 8 + 12) * k;   // built words carry a 4-texel margin
             } else if (r == RowAspect) {
                 const Tex &t = A.aspect[v][cur];
                 const float w = 12.0f * float(t.w) / 16.0f;

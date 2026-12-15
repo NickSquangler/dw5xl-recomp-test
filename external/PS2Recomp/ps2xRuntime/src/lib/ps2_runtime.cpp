@@ -1112,14 +1112,22 @@ static bool parseOnOff(const std::string &v, bool &on)
     if (v == "off" || v == "0" || v == "false") { on = false; return true; }
     return false;
 }
-static bool loadVsyncSetting(const char *&source)
+// Issue 101 A3.5: vsync=fast too (no tearing, least delay; the SDL window). Returns host::PresentMode as int:
+// 0 on, 1 off, 2 fast.
+static int loadVsyncSetting(const char *&source)
 {
     bool on = false;
-    if (const char *env = std::getenv("PS2X_VSYNC"); env && parseOnOff(env, on)) { source = "PS2X_VSYNC"; return on; }
+    const auto parse = [&](const std::string &v, int &mode) {
+        if (v == "fast") { mode = 2; return true; }
+        if (parseOnOff(v, on)) { mode = on ? 0 : 1; return true; }
+        return false;
+    };
+    int mode = 1;
+    if (const char *env = std::getenv("PS2X_VSYNC"); env && parse(env, mode)) { source = "PS2X_VSYNC"; return mode; }
     std::string v;
-    if (loadIniString("vsync", v) && parseOnOff(v, on)) { source = "dw5xl.ini"; return on; }
+    if (loadIniString("vsync", v) && parse(v, mode)) { source = "dw5xl.ini"; return mode; }
     source = "default";
-    return false;
+    return 1;
 }
 // Issue 023 3S: the F2 frame rate overlay is a player setting too, `show_fps=on|off` (off by default); PS2X_FPS=1
 // turns it on for a run.
@@ -1130,10 +1138,17 @@ static bool loadShowFpsSetting()
     bool on = false;
     return loadIniString("show_fps", v) && parseOnOff(v, on) && on;
 }
-static bool loadFullscreenSetting()
+// display=window|fullscreen|exclusive (A3.5: exclusive fullscreen; refresh=<Hz> or auto) -> host::DisplayMode
+static int loadDisplaySetting()
 {
     std::string v;
-    return loadIniString("display", v) && v == "fullscreen";
+    if (!loadIniString("display", v)) return 0;
+    return v == "exclusive" ? 2 : v == "fullscreen" ? 1 : 0;
+}
+static double loadRefreshSetting()
+{
+    std::string v;
+    return loadIniString("refresh", v) && v != "auto" ? std::atof(v.c_str()) : 0.0;
 }
 } // namespace
 
@@ -1278,12 +1293,16 @@ static void UploadFrame(FrameSink &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             s_lastNs = now;
             if (now - s_windowStartNs >= 1000000000ull)
             {
-                std::fprintf(stderr, "[present:stats] tick=%llu frames=%llu newPictures=%llu readsCopied=%llu multiReadCopies=%llu slow=%llu maxMs=%.1f\n",
+                // A3.5: the monitor's refresh rate and the window mode (vsync 0 on / 1 off / 2 fast; display 0 window /
+                // 1 borderless / 2 fullscreen): frames - newPictures = pictures shown twice
+                std::fprintf(stderr, "[present:stats] tick=%llu frames=%llu newPictures=%llu readsCopied=%llu multiReadCopies=%llu slow=%llu maxMs=%.1f "
+                             "refresh=%.2f vsync=%d display=%d\n",
                              static_cast<unsigned long long>(currentTick), static_cast<unsigned long long>(s_frames),
                              static_cast<unsigned long long>(s_newPictures),
                              static_cast<unsigned long long>(g_dw5xlReadsCopied.exchange(0u)),
                              static_cast<unsigned long long>(g_dw5xlMultiReadCopies.exchange(0u)),
-                             static_cast<unsigned long long>(s_slow), s_maxMs);
+                             static_cast<unsigned long long>(s_slow), s_maxMs, ps2x::host::refreshRate(),
+                             int(ps2x::host::presentMode()), int(ps2x::host::displayMode()));
                 s_frames = s_slow = s_newPictures = 0u;
                 s_maxMs = 0.0;
                 s_windowStartNs = now;
@@ -2099,9 +2118,10 @@ bool PS2Runtime::initialize(const char *title)
             // Issue 023 step 3S: with vsync on the window swaps on a display refresh (swap interval 1) instead of
             // immediately; with field pacing (the default) that is one picture per PS2 field, shown on a refresh.
             const char *vsyncSource = "default";
-            const bool vsyncOn = loadVsyncSetting(vsyncSource);
+            const int vsyncMode = loadVsyncSetting(vsyncSource);
+            const bool vsyncOn = vsyncMode != 1;
             const bool hiddenWindow = hidden && *hidden && *hidden != '0';
-            std::fprintf(stderr, "[window] vsync %s (%s)\n", vsyncOn ? "on" : "off", vsyncSource);
+            std::fprintf(stderr, "[window] vsync %s (%s)\n", vsyncMode == 2 ? "fast" : vsyncOn ? "on" : "off", vsyncSource);
             // Issue 101 A3: the SDL3 window Vulkan presents to is the default (owner 2026-12-15); PS2X_WINDOW=raylib
             // opens raylib's OpenGL window instead
             const char *windowKind = std::getenv("PS2X_WINDOW");
@@ -2114,9 +2134,11 @@ bool PS2Runtime::initialize(const char *title)
                 sdlOpen = ps2x::host::openSdlWindow(title, HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, hiddenWindow);
                 if (sdlOpen)
                 {
-                    ps2x::host::sdl::setVsync(vsyncOn);
+                    ps2x::host::sdl::setPresentMode(vsyncMode);
                     g_sdlPresenter = std::make_unique<ps2x::host::SdlPresenter>();
-                    if (!g_sdlPresenter->init(ps2x::host::sdl::window(), vsyncOn))
+                    if (g_sdlPresenter->init(ps2x::host::sdl::window(), vsyncOn))
+                        g_sdlPresenter->setPresentMode(vsyncMode);
+                    else
                     {
                         g_sdlPresenter.reset();
                         ps2x::host::closeSdlWindow();
@@ -2155,8 +2177,9 @@ bool PS2Runtime::initialize(const char *title)
             }
         }
         ps2x::present_feedback::start(ps2x::host::nativeHandle()); // DW5XL-DEBUG issue 023 3S: PS2X_PRESENT_LOG
-        if (loadFullscreenSetting() && !ps2x::host::hidden())   // issue 023 3S: display=fullscreen (borderless)
-            ps2x::host::toggleBorderless();
+        ps2x::host::setExclusiveRefresh(loadRefreshSetting());   // issue 101 A3.5
+        if (const int display = loadDisplaySetting(); display != 0 && !ps2x::host::hidden())   // issue 023 3S / 101 A3.5
+            ps2x::host::setDisplayMode(ps2x::host::DisplayMode(display));
         InitAudioDevice();
         // DW5XL-DEBUG (issue 025): PS2X_MUTE=1 silences the output for test runs where no silent sink exists
         // (Windows); the audio device and stream keep running exactly as in normal play, only the volume is 0.
@@ -4492,7 +4515,7 @@ void PS2Runtime::run()
 #ifdef PS2X_HAS_SDL_WINDOW
         else if (g_sdlPresenter)
         {
-            g_sdlPresenter->setVsync(ps2x::host::vsync());
+            g_sdlPresenter->setPresentMode(int(ps2x::host::presentMode()));
             const float rect[4] = {dstRect.x, dstRect.y, dstRect.width, dstRect.height};
             g_sdlPresenter->present(pixelSink.pixels, pixelSink.width(), pixelSink.height(), presentWidth, presentHeight,
                                     rect, smoothPicture);

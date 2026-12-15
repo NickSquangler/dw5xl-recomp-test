@@ -73,6 +73,43 @@ namespace ps2x::host
         if (on) SetWindowState(FLAG_VSYNC_HINT);
         else ClearWindowState(FLAG_VSYNC_HINT);
     }
+    PresentMode presentMode()
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        if (g_backend == Backend::Sdl) return PresentMode(sdl::presentMode());
+#endif
+        return IsWindowState(FLAG_VSYNC_HINT) ? PresentMode::On : PresentMode::Off;
+    }
+    void setPresentMode(PresentMode mode)
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        if (g_backend == Backend::Sdl) { sdl::setPresentMode(int(mode)); return; }
+#endif
+        setVsync(mode != PresentMode::Off);
+    }
+    DisplayMode displayMode()
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        if (g_backend == Backend::Sdl) return DisplayMode(sdl::displayMode());
+#endif
+        return borderless() ? DisplayMode::Borderless : DisplayMode::Window;
+    }
+    void setDisplayMode(DisplayMode mode)
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        if (g_backend == Backend::Sdl) { sdl::setDisplayMode(int(mode)); return; }
+#endif
+        if ((mode != DisplayMode::Window) != borderless()) toggleBorderless();
+    }
+    void setExclusiveRefresh(double hz)
+    {
+#ifdef PS2X_HAS_SDL_WINDOW
+        sdl::setExclusiveRefresh(hz);
+#else
+        (void)hz;
+#endif
+    }
+    double refreshRate() { PS2X_HOST_CALL(refreshRate(), double(GetMonitorRefreshRate(GetCurrentMonitor()))); }
     int renderWidth() { PS2X_HOST_CALL(renderWidth(), GetRenderWidth()); }
     int renderHeight() { PS2X_HOST_CALL(renderHeight(), GetRenderHeight()); }
     int screenWidth() { PS2X_HOST_CALL(screenWidth(), GetScreenWidth()); }

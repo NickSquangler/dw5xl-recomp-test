@@ -157,6 +157,29 @@ int keys()
             std::printf("FAIL key %d -> %d, expected %d\n", c.key, ps2x::host::sdl::scancodeForKey(c.key), c.scancode);
             ++failures;
         }
+    // A3.5: the exclusive fullscreen's refresh choice
+    {
+        const float r60[] = {59.94f, 60.0f, 50.0f}, r144[] = {60.0f, 100.0f, 120.0f, 144.0f}, r165[] = {60.0f, 144.0f, 165.0f},
+                    r240[] = {60.0f, 119.88f, 144.0f, 239.76f}, rOdd[] = {75.0f, 100.0f};
+        const struct { const float *rates; int count; float wanted, expect; } refresh[] = {
+            {r60, 3, 0.0f, 59.94f},     // 59.94 before 60 (both a multiple within 0.5 %)
+            {r144, 4, 0.0f, 120.0f},    // 120, not 144 (144 shows 59.94 unevenly)
+            {r165, 3, 0.0f, 60.0f},     // 60 (the only multiple)
+            {r240, 4, 0.0f, 239.76f},
+            {rOdd, 2, 0.0f, 100.0f},    // none is a multiple: the highest
+            {r144, 4, 144.0f, 144.0f},  // refresh=144 asked
+            {r144, 4, 110.0f, 100.0f},  // closest to what was asked
+        };
+        for (const auto &c : refresh)
+        {
+            const float got = ps2x::host::sdl::chooseRefresh(c.rates, c.count, c.wanted);
+            if (got != c.expect)
+            {
+                std::printf("FAIL refresh choice %.2f, expected %.2f (asked %.0f)\n", got, c.expect, c.wanted);
+                ++failures;
+            }
+        }
+    }
     std::printf("%s keys: %zu keys checked\n", failures ? "FAIL" : "PASS", sizeof(all) / sizeof(all[0]));
     return failures ? 1 : 0;
 }
@@ -179,8 +202,10 @@ int present()
         return 77;
     }
     std::vector<uint8_t> picture(size_t(640) * 512 * 4);
-    for (int frame = 0; frame < 4; ++frame)
+    for (int frame = 0; frame < 6; ++frame)
     {
+        // A3.5: VSYNC ON, OFF and FAST switched between frames (a new swapchain where the present mode changes)
+        presenter->setPresentMode(frame < 2 ? 0 : frame < 4 ? 1 : 2);
         for (size_t i = 0; i < picture.size(); i += 4)
         {
             picture[i] = uint8_t(frame * 60);
@@ -195,7 +220,7 @@ int present()
     const int w = ps2x::host::renderWidth(), h = ps2x::host::renderHeight();
     presenter.reset();
     ps2x::host::closeSdlWindow();
-    std::printf("PASS present: 4 frames to a %dx%d swapchain\n", w, h);
+    std::printf("PASS present: 6 frames to a %dx%d swapchain (vsync on, off, fast)\n", w, h);
     return 0;
 }
 // The renderer's side on a device of its own: a shared picture filled with a pattern, released to the window, which

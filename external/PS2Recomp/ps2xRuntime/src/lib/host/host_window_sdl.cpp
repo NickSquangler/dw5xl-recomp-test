@@ -3,8 +3,12 @@
 // buttons and axes follow raylib's order; L2/R2 are pressed above raylib's threshold (trigger axis > 0.1 of -1..1).
 #include "host_window_sdl.h"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace ps2x::host::sdl
 {
@@ -17,7 +21,9 @@ struct State
 {
     SDL_Window *window = nullptr;
     bool quit = false;
-    bool vsync = true;
+    int presentMode = 0;          // host::PresentMode: On
+    bool exclusive = false;       // the fullscreen window has its own display mode
+    float refreshWanted = 0.0f;   // dw5xl.ini refresh=<Hz>, 0: auto
     std::array<bool, SDL_SCANCODE_COUNT> keys{}, previousKeys{}, repeated{};
     std::array<SDL_Gamepad *, kPads> pads{};
     std::array<std::array<bool, kButtons>, kPads> buttons{}, previousButtons{};
@@ -220,14 +226,85 @@ bool hidden() { return !g.window || (SDL_GetWindowFlags(g.window) & SDL_WINDOW_H
 bool focused() { return g.window && (SDL_GetWindowFlags(g.window) & SDL_WINDOW_INPUT_FOCUS); }
 bool maximized() { return g.window && (SDL_GetWindowFlags(g.window) & SDL_WINDOW_MAXIMIZED); }
 bool borderless() { return g.window && (SDL_GetWindowFlags(g.window) & SDL_WINDOW_FULLSCREEN); }
-void toggleBorderless()
+void toggleBorderless() { setDisplayMode(borderless() ? 0 : 1); }
+bool vsync() { return g.presentMode != 1; }
+void setVsync(bool on) { g.presentMode = on ? 0 : 1; }
+int presentMode() { return g.presentMode; }
+void setPresentMode(int mode) { g.presentMode = mode >= 0 && mode <= 2 ? mode : 0; }
+
+float chooseRefresh(const float *rates, int count, float wanted)
+{
+    // a named rate: the closest one; else a rate within 0.5 % of a whole multiple of 59.94 Hz (the game's pictures
+    // then each stay the same number of refreshes); else the highest
+    float best = 0.0f;
+    if (wanted > 0.0f)
+    {
+        for (int i = 0; i < count; ++i)
+            if (best == 0.0f || std::fabs(rates[i] - wanted) < std::fabs(best - wanted)) best = rates[i];
+        return best;
+    }
+    // among those, the most refreshes per picture first, then the rate nearest the exact multiple (59.94 before 60:
+    // at 60.00 Hz one picture in about 1000 is shown twice, a small hitch every 17 seconds)
+    float bestK = 0.0f, bestOff = 0.0f;
+    for (int i = 0; i < count; ++i)
+    {
+        const float k = std::round(rates[i] / 59.94f), off = std::fabs(rates[i] - k * 59.94f);
+        if (k < 1.0f || off > 0.005f * rates[i]) continue;
+        if (k > bestK || (k == bestK && off < bestOff)) { best = rates[i]; bestK = k; bestOff = off; }
+    }
+    if (best == 0.0f)
+        for (int i = 0; i < count; ++i) best = std::max(best, rates[i]);
+    return best;
+}
+
+int displayMode() { return !borderless() ? 0 : g.exclusive ? 2 : 1; }
+void setDisplayMode(int mode)
 {
     if (!g.window) return;
+    if (mode == 2)
+    {
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(g.window);
+        const SDL_DisplayMode *desktop = SDL_GetDesktopDisplayMode(display);
+        int count = 0;
+        SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(display, &count);
+        std::vector<float> rates;
+        for (int i = 0; modes && i < count; ++i)
+            if (desktop && modes[i]->w == desktop->w && modes[i]->h == desktop->h) rates.push_back(modes[i]->refresh_rate);
+        float wanted = 0.0f;
+        if (const char *env = std::getenv("PS2X_REFRESH"); env && *env) wanted = float(std::atof(env));
+        else wanted = g.refreshWanted;
+        const float rate = rates.empty() ? 0.0f : chooseRefresh(rates.data(), int(rates.size()), wanted);
+        SDL_DisplayMode chosen{};
+        const bool found = desktop && rate > 0.0f &&
+                           SDL_GetClosestFullscreenDisplayMode(display, desktop->w, desktop->h, rate, true, &chosen);
+        SDL_free(modes);
+        if (!found || !SDL_SetWindowFullscreenMode(g.window, &chosen))
+        {
+            std::fprintf(stderr, "[window:sdl] exclusive fullscreen not available (%s): borderless\n", SDL_GetError());
+            mode = 1;
+        }
+        else
+        {
+            g.exclusive = true;
+            SDL_SetWindowFullscreen(g.window, true);
+            SDL_SyncWindow(g.window);
+            std::fprintf(stderr, "[window:sdl] exclusive fullscreen %dx%d at %.2f Hz (%s)\n", chosen.w, chosen.h,
+                         chosen.refresh_rate, wanted > 0.0f ? "asked" : "auto: a multiple of 59.94 Hz");
+            return;
+        }
+    }
+    g.exclusive = false;
     SDL_SetWindowFullscreenMode(g.window, nullptr);   // the desktop's mode: borderless, like raylib's
-    SDL_SetWindowFullscreen(g.window, !borderless());
+    SDL_SetWindowFullscreen(g.window, mode == 1);
+    SDL_SyncWindow(g.window);
 }
-bool vsync() { return g.vsync; }
-void setVsync(bool on) { g.vsync = on; }
+void setExclusiveRefresh(double hz) { g.refreshWanted = hz > 0.0 ? float(hz) : 0.0f; }
+double refreshRate()
+{
+    if (!g.window) return 0.0;
+    const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g.window));
+    return mode ? double(mode->refresh_rate) : 0.0;
+}
 int renderWidth() { int w = 0, h = 0; if (g.window) SDL_GetWindowSizeInPixels(g.window, &w, &h); return w; }
 int renderHeight() { int w = 0, h = 0; if (g.window) SDL_GetWindowSizeInPixels(g.window, &w, &h); return h; }
 int screenWidth() { int w = 0, h = 0; if (g.window) SDL_GetWindowSize(g.window, &w, &h); return w; }

@@ -28,8 +28,22 @@ namespace ps2x::host
     bool maximized();
     bool borderless(); // the borderless fullscreen window
     void toggleBorderless();
-    bool vsync();
+    bool vsync();      // presentMode() != Off
     void setVsync(bool on);
+    // Issue 101 A3.5: how pictures reach the screen. On: wait for the refresh, no tearing. Fast: no tearing, at most
+    // one picture waiting (less delay; the SDL window only, raylib's acts as On). Off: at once, tearing allowed.
+    enum class PresentMode { On, Off, Fast };
+    PresentMode presentMode();
+    void setPresentMode(PresentMode mode);
+    // Issue 101 A3.5: a window, the borderless fullscreen window at the desktop's mode, or exclusive fullscreen at a
+    // chosen refresh rate (SDL window only; raylib's falls back to borderless). Exclusive picks the display mode at
+    // the desktop's size whose refresh is closest to a whole multiple of 59.94 Hz (the game's rate), highest first,
+    // unless dw5xl.ini `refresh=<Hz>` names one.
+    enum class DisplayMode { Window, Borderless, Exclusive };
+    DisplayMode displayMode();
+    void setDisplayMode(DisplayMode mode);
+    double refreshRate();   // the monitor's refresh rate now (Hz), 0 if unknown
+    void setExclusiveRefresh(double hz);   // dw5xl.ini refresh=<Hz>; 0: auto
     int renderWidth(), renderHeight();   // the window's picture area in pixels
     int screenWidth(), screenHeight();   // the size asked for (logical)
     int monitorWidth();                  // the width of the monitor the window is on, 0 if unknown

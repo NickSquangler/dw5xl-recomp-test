@@ -22,6 +22,14 @@ namespace ps2x::host::sdl
     void toggleBorderless();
     bool vsync();
     void setVsync(bool on);
+    int presentMode();            // host::PresentMode
+    void setPresentMode(int mode);
+    int displayMode();            // host::DisplayMode
+    void setDisplayMode(int mode);
+    double refreshRate();
+    void setExclusiveRefresh(double hz);
+    // the exclusive mode's refresh: the mode list's rates at the desktop size -> the one chosen (tests)
+    float chooseRefresh(const float *rates, int count, float wanted);
     int renderWidth(), renderHeight();
     int screenWidth(), screenHeight();
     int monitorWidth();
