@@ -24,6 +24,16 @@ constexpr float kFarDetail = 6000.0f, kFarDetailFlagged = 14000.0f;
 constexpr uint32_t kMaxBodies = 168u;
 uint32_t farBudget(uint32_t ps2);
 
+// Stage objects' cull margin (issue 123 step 5, owner 2026-12-16: "part of far, at 15%"): the game culls stage
+// objects (buildings, walls, trees, fences, props) by clipping their box's 8 corners against a copy of the picture's
+// projection (VU0 vf1-vf4) in FUN_0019BCF0 (US) and drops the object when every corner is outside one plane. FAR
+// widens that test only, by kObjectMargin per side (x and y; near and far unchanged), so objects about to come into
+// the picture are sent a few frames early (cached, casting shadows, textures loaded). The picture's own matrices and
+// the characters' test are untouched.
+constexpr float kObjectMargin = 0.15f;
+// the clip flags the test leaves in v0 (8 corners, 6 bits each: +x -x +y -y +z -z): true = the object is dropped
+bool clipCulled(uint64_t flags);
+
 // The guard: the game builds each frame's display list in one of two fixed buffers (0x70800 bytes each, no bounds
 // check; one past the other, the second ends at the lists' own control words). A frame's use is known when the game
 // switches lists. FAR starts only after a frame drawn with the game's values used at most kEngage of a buffer, and

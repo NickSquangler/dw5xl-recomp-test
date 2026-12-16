@@ -30,6 +30,15 @@
 //     display list). The bodies drawn per frame are counted by the calls of the character draw FUN_001A7A20 between two
 //     camera-0 calls (all made by the chooser; the recompiled chooser returns after its first piece):
 //       [crowd] budget=N bodies avg=N max=N atBudget=N/N (calls)   (PS2X_STATS, once a second)
+//   - stage objects' cull margin (issue 123 step 5, owner 2026-12-16: part of FAR, 15 %): FUN_0019BCF0 (US) clips an
+//     object's 8 box corners (vf9-vf16) against vf1-vf4, a copy of the picture's projection loaded once per pass
+//     (FUN_00198F60 copies camera N's 0x472AE0 + N*0x40 to 0x4A4C00); FUN_0019B9C0 drops the object only when all
+//     corners are outside one plane. With FAR (single player) the x and y outputs of vf1-vf4 are scaled by
+//     1/(1 + kObjectMargin) for that call and put back after it (the function is a leaf), so the planes lie 15 %
+//     wider. Its other callers (0x197cf8, 0x197e24, 0x19a340, 0x19a7b0, 0x19b44c) are the other stage-object passes
+//     with the same test. With PS2X_STATS:
+//       [objects] tests=N keptByMargin=N   (objects the game's test drops that FAR keeps; once a second)
+//     DW5XL-DEBUG: PS2X_OBJECT_MARGIN=0 leaves the test the game's with FAR (A/B measurements).
 #include "dw5xl_draw_distance.h"
 #include "dw5xl_region.h"
 #include "game_overrides.h"
@@ -49,6 +58,12 @@
 namespace dw5xl::drawdistance {
 FogRow farRow(FogRow ps2) { return {ps2.nearDistance * 2.0f, ps2.farDistance * 2.0f}; }
 uint32_t farBudget(uint32_t ps2) { return std::min(ps2 * 2u, kMaxBodies); }
+bool clipCulled(uint64_t flags)
+{
+    uint64_t all = 0x3Fu;
+    for (int corner = 0; corner < 8; ++corner) all &= flags >> (corner * 6);
+    return (all & 0x3Fu) != 0;
+}
 
 void Guard::frameEnd(uint32_t usedBytes, bool drawnFar)
 {
@@ -87,9 +102,13 @@ constexpr Addr kDetail{0x0035AF78u};       // gp-0x79F8
 constexpr Addr kDetailFlagged{0x0035AF74u};   // gp-0x79FC
 constexpr Addr kChooser{0x001A6CC0u};      // US 0x1A64E0: (camera, budget)
 constexpr Addr kCharacterDraw{0x001A8210u};   // US 0x1A7A20
+constexpr Addr kObjectClip{0x0019C470u};   // US 0x19BCF0: clip 8 corners against vf1-vf4, flags in v0
 constexpr uint32_t kCameraSize = 0x24u, kStages = 73u;
 
-PS2Runtime::RecompiledFunction originalFogStep, originalListReset, originalCameraInit, originalChooser, originalCharacterDraw;
+PS2Runtime::RecompiledFunction originalFogStep, originalListReset, originalCameraInit, originalChooser, originalCharacterDraw,
+    originalObjectClip;
+struct ObjectStats { uint64_t tests = 0, kept = 0; } g_objects;   // game thread only
+bool g_objectMargin = true;    // DW5XL-DEBUG: PS2X_OBJECT_MARGIN=0 turns the margin off
 // characters: game thread only
 // The recompiled chooser is split into pieces: the call returns after the first piece and the rest runs from the
 // dispatcher, so its draws are counted from one camera-0 call to the next (all of them are made by the chooser).
@@ -196,6 +215,10 @@ void listReset(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
                 std::fprintf(stderr, "[crowd] budget=%u bodies avg=%.1f max=%u atBudget=%llu/%llu\n", g_crowd.budget,
                              double(g_crowd.bodies) / double(g_crowd.calls), g_crowd.max, (unsigned long long)g_crowd.atBudget,
                              (unsigned long long)g_crowd.calls);
+            if (g_objects.tests)
+                std::fprintf(stderr, "[objects] tests=%llu keptByMargin=%llu\n", (unsigned long long)g_objects.tests,
+                             (unsigned long long)g_objects.kept);
+            g_objects = {};
             g_crowd = {};
             g_peak = 0;
             g_frames = 0;
@@ -232,6 +255,32 @@ void chooser(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     originalChooser(ram, ctx, runtime);
 }
 
+void objectClip(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (!g_objectMargin || !wantFar() || twoPlayers(ram)) {
+        originalObjectClip(ram, ctx, runtime);
+        return;
+    }
+    bool ps2Culled = false;
+    if (g_stats) {   // the game's own answer, for the count only
+        originalObjectClip(ram, ctx, runtime);
+        ps2Culled = clipCulled(GPR_U64(ctx, 2));
+    }
+    __m128 saved[4];
+    const float k = 1.0f / (1.0f + kObjectMargin);
+    const __m128 scale = _mm_set_ps(1.0f, 1.0f, k, k);   // w z y x
+    for (int i = 0; i < 4; ++i) {
+        saved[i] = ctx->vu0_vf[1 + i];
+        ctx->vu0_vf[1 + i] = _mm_mul_ps(saved[i], scale);
+    }
+    originalObjectClip(ram, ctx, runtime);
+    for (int i = 0; i < 4; ++i) ctx->vu0_vf[1 + i] = saved[i];
+    if (g_stats) {
+        ++g_objects.tests;
+        if (ps2Culled && !clipCulled(GPR_U64(ctx, 2))) ++g_objects.kept;
+    }
+}
+
 void cameraInit(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     g_guard.newBattle();
@@ -247,19 +296,21 @@ void install(PS2Runtime &runtime)
         {kFogStep.pal, 0x27BDFFA0u}, {kFogStep.pal + 4, 0x3C023F80u}, {kFogStep.pal + 8, 0xFFBF0040u},
         {kListReset.pal, 0x8C820004u}, {kListReset.pal + 4, 0xAC800008u}, {kListReset.pal + 8, 0x03E00008u},
         {kCameraInit.pal, 0x3C03477Fu}, {kCameraInit.pal + 8, 0x3464BF00u},
-        {kChooser.pal, 0x27BDF0F0u}, {kChooser.pal + 4, 0x240200FFu}, {kChooser.pal + 8, 0xFFBF00A0u}};
+        {kChooser.pal, 0x27BDF0F0u}, {kChooser.pal + 4, 0x240200FFu}, {kChooser.pal + 8, 0xFFBF00A0u},
+        {kObjectClip.pal, 0x4BE909BCu}, {kObjectClip.pal + 4, 0x4BE910BDu}, {kObjectClip.pal + 8, 0x4BE918BEu}};
     for (const auto &e : expected)
         if (!dw5xl::region::expect(runtime, e.pal, e.word)) {
             std::fprintf(stderr, "[drawdist] declined: unexpected code at 0x%X\n", dw5xl::region::at(e.pal));
             return;
         }
     if (!runtime.hasFunction(kFogStep) || !runtime.hasFunction(kListReset) || !runtime.hasFunction(kCameraInit) ||
-        !runtime.hasFunction(kChooser) || !runtime.hasFunction(kCharacterDraw)) {
+        !runtime.hasFunction(kChooser) || !runtime.hasFunction(kCharacterDraw) || !runtime.hasFunction(kObjectClip)) {
         std::fprintf(stderr, "[drawdist] declined: functions not found\n");
         return;
     }
     std::string text;
     if (ps2x::settings::loadText("draw_distance", text)) g_far = text == "far";
+    g_objectMargin = [] { const char *v = std::getenv("PS2X_OBJECT_MARGIN"); return !(v && *v == '0'); }();
     g_stats = [] { const char *v = std::getenv("PS2X_STATS"); return v && *v && *v != '0'; }();
     originalFogStep = runtime.lookupFunction(kFogStep);
     originalListReset = runtime.lookupFunction(kListReset);
@@ -271,7 +322,10 @@ void install(PS2Runtime &runtime)
     originalCharacterDraw = runtime.lookupFunction(kCharacterDraw);
     runtime.replaceFunction(kChooser, &chooser);
     runtime.replaceFunction(kCharacterDraw, &characterDraw);
-    std::fprintf(stderr, "[drawdist] installed: %s\n", g_far.load() ? "far" : "ps2");
+    originalObjectClip = runtime.lookupFunction(kObjectClip);
+    runtime.replaceFunction(kObjectClip, &objectClip);
+    std::fprintf(stderr, "[drawdist] installed: %s, object margin %s\n", g_far.load() ? "far" : "ps2",
+                 g_objectMargin ? "15 %" : "off (PS2X_OBJECT_MARGIN=0)");
 }
 } // namespace
 
