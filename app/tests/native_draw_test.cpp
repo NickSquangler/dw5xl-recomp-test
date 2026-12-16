@@ -31,6 +31,11 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#ifdef _WIN32
+// windows.h (through the Vulkan headers) defines near and far as empty macros; the checks below use both as names
+#undef near
+#undef far
+#endif
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
