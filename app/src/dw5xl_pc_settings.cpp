@@ -1125,6 +1125,7 @@ struct Assets {
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex smoothing[2][2];                              // SMOOTHING SMAA / TAA, white / yellow (issue 101 M3; OFF is the OFF picture)
     Tex skyWords[2][2];                               // SKY GAME / NEW, white / yellow (issue 114)
+    Tex rayTraced;                                    // RAY TRACED after a row ray tracing has taken over (issue 116)
     Tex effectWords[2][2];                            // EFFECT LIGHTS LIGHTS / NEW FIRE, white / yellow (issue 112)
     Tex distance[2][2];                               // DRAW DISTANCE NORMAL / FAR, white / yellow (issue 101 M4)
     Tex number[2][5][2];                              // [resolution / anti-aliasing][value][white / yellow]
@@ -1285,6 +1286,11 @@ void buildAssets()
     const char *effectWords[2] = {"LIGHTS", "NEW FIRE"};   // issue 112
     const char *skyWords[2] = {"GAME", "NEW"};   // issue 114
     for (int i = 0; i < 2; ++i) { const MImage w = word(skyWords[i]); if (!w.w) return fail(skyWords[i]); A.skyWords[i][0] = upload(w); A.skyWords[i][1] = upload(tinted(w, k)); }
+    {   // issue 116: a light blue RAY TRACED
+        const MImage w = word("RAY TRACED"); if (!w.w) return fail("RAY TRACED");
+        const float blue[3] = {0.55f, 0.85f, 1.0f};
+        A.rayTraced = upload(tinted(w, blue));
+    }
     for (int i = 0; i < 2; ++i) { const MImage w = word(effectWords[i]); if (!w.w) return fail(effectWords[i]); A.effectWords[i][0] = upload(w); A.effectWords[i][1] = upload(tinted(w, k)); }
     const char *distances[2] = {"NORMAL", "FAR"};
     for (int i = 0; i < 2; ++i) { const MImage w = word(distances[i]); if (!w.w) return fail(distances[i]); A.distance[i][0] = upload(w); A.distance[i][1] = upload(tinted(w, k)); }
@@ -1794,6 +1800,14 @@ void drawOverlay()
                 const float w = 12.0f * float(t.w) / 16.0f;
                 image(dl, m, t, x, y + 4, w, 20); x += w + 12;
             }
+        }
+        // issue 116: rows whose effect ray tracing now draws say so (while the row is on and ray tracing runs)
+        const uint32_t traced = r == RowShadows ? ps2x::native::Scene::RtShadows : r == RowOcclusion ? ps2x::native::Scene::RtOcclusion
+                              : r == RowBounce ? ps2x::native::Scene::RtBounce : 0u;
+        if (traced && values[r] != (r == RowShadows ? 0 : 1) && s.values.rayTracing == 0 && s.values.newRenderer == 0 &&
+            ps2x::native::Scene::rayTracingSupported() && ps2x::native::Scene::rayTraced(traced) && A.rayTraced.w > 0) {
+            const float k = std::clamp((624.0f - x) / float(A.rayTraced.w), 0.4f, 0.75f);
+            image(dl, m, A.rayTraced, x - 4 * k, y + 14.0f * (1.0f - k), float(A.rayTraced.w) * k, 28 * k);
         }
     }
     help(kHelp[rows[s.row]]);
