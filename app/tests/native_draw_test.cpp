@@ -1541,6 +1541,120 @@ void blobShadowChecks()
 // steps), only next to the edges; the HUD drawn after the scene, alpha, and a buffer with only 2D draws (a menu) stay
 // exactly as with it OFF. OFF is also checked against the same draws with the HUD in a group of its own (the split
 // that SMAA makes changes no pixel by itself).
+// Issue 111 (bloom): frame A: a dark scene in 3D, an additive 2D sprite (Cs*As+Cd, grey 230, as the battle's glows)
+// and the HUD (a white 2D box); frame B: the scene with a bright 3D quad (grey 230), no additive draw, and the HUD.
+// With BLOOM MEDIUM, A's pixels 8 PS2 pixels outside the additive sprite get brighter (the glow), the HUD box is the
+// same, B is the same as with OFF (bright 3D does not glow); OFF runs no bloom pass.
+void bloomChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    ps2x::native::Scene::setAntiAliasing(0);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t aOff = 0, aOn = 50, bOff = 100, bOn = 150;   // (Z at page 200, unused)
+    const auto frame = [&](uint32_t fb, int bloom, bool additive) {
+        ps2x::native::Scene::setBloom(bloom);
+        GSDrawState s = drawState(fb, 200);
+        s.context.test = 0;   // no Z
+        s.prim.iip = true;
+        const auto submit = [&](GSPrimType type, bool fst, std::initializer_list<StripVertex> v) {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = type;
+            p.state.prim.fst = fst;
+            p.vertexCount = uint8_t(v.size());
+            size_t i = 0;
+            for (const StripVertex &x : v) p.vertices[i++] = gsVertex(x);
+            b.Submit(p);
+        };
+        submit(GS_PRIM_SPRITE, false, {{0, 0, 0, 40, 40, 40, 128}, {256, 192, 0, 40, 40, 40, 128}});   // the background
+        // the scene in 3D (STQ): a dark triangle on the left
+        submit(GS_PRIM_TRIANGLE, false, {{10, 10, 0, 60, 60, 60, 128}, {120, 30, 0, 60, 60, 60, 128}, {10, 130, 0, 60, 60, 60, 128}});
+        if (!additive)   // a bright 3D quad (two triangles), x 150..170, y 80..100
+        {
+            submit(GS_PRIM_TRIANGLE, false, {{150, 80, 0, 230, 230, 230, 128}, {170, 80, 0, 230, 230, 230, 128}, {150, 100, 0, 230, 230, 230, 128}});
+            submit(GS_PRIM_TRIANGLE, false, {{170, 80, 0, 230, 230, 230, 128}, {170, 100, 0, 230, 230, 230, 128}, {150, 100, 0, 230, 230, 230, 128}});
+        }
+        else   // the effect: an additive FST sprite at the same place
+        {
+            GSDrawState e = s;
+            s.prim.abe = true;
+            s.context.alpha = 0u | (2u << 2) | (0u << 4) | (1u << 6);
+            submit(GS_PRIM_SPRITE, true, {{150, 80, 0, 230, 230, 230, 128}, {170, 100, 0, 230, 230, 230, 128}});
+            s = e;
+        }
+        // the HUD (2D): a white box, away from the effect
+        submit(GS_PRIM_SPRITE, true, {{200, 150, 0, 255, 255, 255, 128}, {240, 180, 0, 255, 255, 255, 128}});
+        if (additive)   // after the HUD started: an additive 3D triangle (DW5's minimap dots): no glow
+        {
+            GSDrawState e = s;
+            s.prim.abe = true;
+            s.context.alpha = 0u | (2u << 2) | (0u << 4) | (1u << 6);
+            submit(GS_PRIM_TRIANGLE, false, {{20, 150, 0, 230, 230, 230, 128}, {60, 150, 0, 230, 230, 230, 128}, {20, 185, 0, 230, 230, 230, 128}});
+            s = e;
+        }
+    };
+    const uint64_t passes0 = ps2x::native::counters().bloomPasses.load();
+    frame(aOff, 0, true);
+    frame(bOff, 0, false);
+    b.Flush();
+    const uint64_t passesOff = ps2x::native::counters().bloomPasses.load();
+    frame(aOn, 2, true);
+    b.Flush();
+    const uint64_t passesA = ps2x::native::counters().bloomPasses.load();
+    frame(bOn, 2, false);
+    b.Flush();
+    const uint64_t passesB = ps2x::native::counters().bloomPasses.load();
+    ps2x::native::Scene::setBloom(0);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto px = [&](uint32_t page, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    // 8 PS2 pixels outside the sprite (x 150..169, y 80..99), on each side
+    const int ring[4][2] = {{141, 90}, {177, 90}, {160, 71}, {160, 107}};
+    uint32_t brighter = 0;
+    int glowMin = 255;
+    for (const auto &q : ring)
+    {
+        const int g = int(px(aOn, q[0], q[1]) & 0xFFu) - int(px(aOff, q[0], q[1]) & 0xFFu);
+        brighter += g > 0;
+        glowMin = std::min(glowMin, g);
+    }
+    uint32_t afterHudChanged = 0;   // around the additive triangle drawn after the HUD
+    for (const auto &q : {std::array<int, 2>{12, 160}, std::array<int, 2>{30, 142}, std::array<int, 2>{40, 175}})
+        afterHudChanged += px(aOn, q[0], q[1]) != px(aOff, q[0], q[1]);
+    uint32_t hudChanged = 0, bChanged = 0, alphaChanged = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            if (x >= 200 && x < 240 && y >= 150 && y < 180) hudChanged += px(aOn, x, y) != px(aOff, x, y);
+            bChanged += px(bOn, x, y) != px(bOff, x, y);
+            alphaChanged += (px(aOn, x, y) >> 24) != (px(aOff, x, y) >> 24);
+        }
+    std::printf("bloom: 8 px outside the additive sprite %u/4 brighter (least %+d); HUD box %u pixels changed; around "
+                "additive 3D after the HUD %u/3 changed; bright 3D without an additive draw %u pixels changed; alpha %u "
+                "changed; passes OFF %llu, with the effect %llu, without %llu\n", brighter, glowMin, hudChanged,
+                afterHudChanged, bChanged, alphaChanged,
+                (unsigned long long)(passesOff - passes0), (unsigned long long)(passesA - passesOff),
+                (unsigned long long)(passesB - passesA));
+    CHECK(brighter == 4u);
+    CHECK(hudChanged == 0u);
+    CHECK(afterHudChanged == 0u);
+    CHECK(bChanged == 0u);
+    CHECK(alphaChanged == 0u);
+    CHECK(passesOff == passes0);
+    CHECK(passesA - passesOff == 1u);
+    CHECK(passesB == passesA);
+}
+
 void smaaChecks()
 {
     ps2x::native::Scene::setPerPixelLighting(false);
@@ -2896,6 +3010,7 @@ int main()
         uiLayerChecks();
         taaChecks();
         smaaChecks();   // issue 101 M3 step 1
+        bloomChecks();   // issue 111
         specularChecks();   // last: it points the textures folder at a temporary one
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();

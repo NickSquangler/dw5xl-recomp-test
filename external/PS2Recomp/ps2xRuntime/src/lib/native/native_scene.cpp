@@ -166,6 +166,9 @@ namespace ps2x::native
         else if (g_shadowQuality.load(std::memory_order_relaxed) == 0) g_shadowQuality.store(2, std::memory_order_relaxed);
     }
     int Scene::shadowQuality() { return g_shadowQuality.load(std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_bloom{0}; }   // issue 111: OFF until the owner has looked
+    int Scene::bloom() { return g_bloom.load(std::memory_order_relaxed); }
+    void Scene::setBloom(int level) { g_bloom.store(std::clamp(level, 0, 3), std::memory_order_relaxed); }
     namespace { std::atomic<int> g_shadowAngle{45}; }   // issue 110 step 2
     int Scene::shadowAngle() { return g_shadowAngle.load(std::memory_order_relaxed); }
     void Scene::setShadowAngle(int degrees) { g_shadowAngle.store(std::clamp(degrees, 0, 90), std::memory_order_relaxed); }

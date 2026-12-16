@@ -4,6 +4,7 @@
 #include "gs_scene_phase.h"
 #include "runtime/wait_times.h"
 #include "gs_native_taa.h"
+#include "gs_native_bloom.h"   // issue 111
 #include "gs_texture_replace.h"
 #include "gs_ui_layer.h"
 #include "runtime/native/native_scene.h"
@@ -857,7 +858,8 @@ struct NativeRenderer::Impl
 };
 
 NativeRenderer::NativeRenderer(Vulkan::Device &device)
-    : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)) {}
+    : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)),
+      m_bloom(std::make_unique<NativeBloom>(device)) {}
 NativeRenderer::~NativeRenderer()
 {
     if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
@@ -2299,11 +2301,25 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // it is drawn, then the scene passes (SMAA) run at the start of the HUD's group, then the HUD is drawn over the
     // result, sharp. Menus (2D only) never reach it.
     const auto sceneBuffer = std::find(m_sceneBuffers.begin(), m_sceneBuffers.end(), c.frame.fbp);
+    // Issue 111 (bloom): the first additive draw (Cs * As + Cd, the battle's glows: mostly 3D triangles with a Z test,
+    // some 2D sprites) into a buffer drawn in 3D (or this draw being 3D): its group starts with a copy of the picture;
+    // at the HUD's start the glow is what was added since
+    if (native::Scene::bloom() && addsLight(s) && d.blend.writeColor &&
+        (sceneBuffer != m_sceneBuffers.end() || mesh || (!quad && !s.prim.fst)) &&
+        !m_bloom->captured(c.frame.fbp) && m_bloomCaptureFbp != c.frame.fbp &&
+        std::find(m_bloomClosed.begin(), m_bloomClosed.end(), c.frame.fbp) == m_bloomClosed.end())
+    {
+        if (!m_draws.empty()) return Add::Flush;
+        m_bloomCaptureFbp = c.frame.fbp;
+    }
     if (startsHud(s, d.blend.writeColor) && sceneBuffer != m_sceneBuffers.end() && sceneDonePasses())
     {
         if (!m_draws.empty()) return Add::Flush;
         m_sceneBuffers.erase(sceneBuffer);
         m_sceneDoneFbp = c.frame.fbp;
+        if (native::Scene::bloom() &&   // issue 111: its glow is taken here; the HUD's additive draws are no glow
+            std::find(m_bloomClosed.begin(), m_bloomClosed.end(), c.frame.fbp) == m_bloomClosed.end())
+            m_bloomClosed.push_back(c.frame.fbp);
     }
 
     // ... or draws into VRAM under a newer picture of another buffer (other base, width or format over the same
@@ -2430,6 +2446,22 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if ((mesh || (!quad && !s.prim.fst)) && d.blend.writeColor &&
         std::find(m_sceneBuffers.begin(), m_sceneBuffers.end(), c.frame.fbp) == m_sceneBuffers.end())
         m_sceneBuffers.push_back(c.frame.fbp);
+    // issue 111: solid 3D (writing Z, not adding light; nearly every DW5 draw has blending on) ...
+    if (native::Scene::bloom() && (mesh || (!quad && !s.prim.fst)) && d.blend.writeColor && zWrite && !addsLight(s))
+    {
+        const auto closed = std::find(m_bloomClosed.begin(), m_bloomClosed.end(), c.frame.fbp);
+        if (closed != m_bloomClosed.end())
+            m_bloomClosed.erase(closed);   // ... after the buffer's HUD: the next frame's scene, open for glow again
+                                           // (the HUD's own additive draws, DW5's minimap dots drawn as 3D, never glow)
+        else if (m_bloom->captured(c.frame.fbp) || m_bloomCaptureFbp == c.frame.fbp)
+        {
+            // ... after the bloom's copy, before the HUD: it would count as glow where it is brighter: the copy is
+            // dropped (the next additive draw copies again); blended effects among the glows stay
+            m_bloom->drop(c.frame.fbp);
+            if (m_bloomCaptureFbp == c.frame.fbp) m_bloomCaptureFbp = ~0u;
+            ++native::counters().bloomDropped;
+        }
+    }
     m_texPages |= texPages;
     noteCopy(c.frame.fbp, sprite && readsPicture && !readsOwnPicture && !zWrite ? pictureSource : ~0u, pictureSpan);
     if (readsOwnPicture) m_copyTarget = true;
@@ -2879,6 +2911,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
     if (NativeTaa::gpuTimes()) m_taa->collectGpuTimes();
+    if (NativeTaa::gpuTimes()) m_bloom->collectGpuTimes();   // issue 111
     if (!m_viewReadbacks.empty()) collectViewStats(false);
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
@@ -3022,6 +3055,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             fullBarrier();
         };
         if (ground) impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
+        // issue 111: the HUD's group: the bloom's glow taken (before occlusion and bounce light change the picture)
+        if (m_sceneDoneFbp == t.fbp && native::Scene::bloom()) m_bloom->blur(cmd, t.fbp, s.color);
         // issue 105 (A2): the HUD's group: occlusion and bounce light over the finished 3D scene first
         if (m_fx.atGroupStart && t.fbp == m_fx.fbp && t.fbw == m_fx.fbw && t.fpsm == m_fx.fpsm)
             runEffects(&pass, &s, gpuTimes() ? &marks : nullptr);
@@ -3137,6 +3172,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cs.pending = false;
         }
 
+        // issue 111: the glow added (after TAA, before SMAA: SMAA sees the final edges; the HUD is drawn over it)
+        if (m_sceneDoneFbp == t.fbp && native::Scene::bloom())
+            m_bloom->add(cmd, t.fbp, s.color, NativeBloom::strength(native::Scene::bloom()));
+        // issue 111: this group starts with the frame's first additive draw: the picture before it
+        if (m_bloomCaptureFbp == t.fbp && native::Scene::bloom()) m_bloom->capture(cmd, t.fbp, s.color);
         // Issue 101 M3, the scene-done hook: passes over the finished 3D scene, before this group's draws (the HUD)
         if (m_sceneDoneFbp == t.fbp && native::Scene::antiAliasing() == 1)
         {
@@ -3376,6 +3416,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_impl->endGroup();   // issue 103 step 3
     m_copyTarget = false;
     m_sceneDoneFbp = ~0u;
+    m_bloomCaptureFbp = ~0u;   // issue 111
     if (m_fx.alone) runEffectsAlone(gs);   // issue 105 (A2): after the queue, before the draw that asked
     writeBackAsked(gs);   // a draw waits for a picture to reach VRAM (the queue is empty now)
 }
@@ -3432,7 +3473,8 @@ Vulkan::ImageHandle NativeRenderer::displayPicture(uint32_t fbp, uint32_t fbw, u
 
 bool NativeRenderer::sceneDonePasses()
 {
-    return native::Scene::antiAliasing() == 1;   // issue 101 M3: SMAA (other passes over the finished scene: add here)
+    return native::Scene::antiAliasing() == 1 ||   // issue 101 M3: SMAA (other passes over the finished scene: add here)
+           native::Scene::bloom() != 0;             // issue 111: bloom
 }
 
 bool NativeRenderer::keepBlobShadows()

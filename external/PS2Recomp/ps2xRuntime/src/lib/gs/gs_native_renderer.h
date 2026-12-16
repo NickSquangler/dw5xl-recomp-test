@@ -27,6 +27,7 @@ namespace ps2x::gs
 {
 class GSTextureReplacer;
 class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
+class NativeBloom;   // issue 111 (gs_native_bloom.h)
 class UiLayer;   // issue 103 step 4 (gs_ui_layer.h)
 
 class NativeRenderer
@@ -298,6 +299,9 @@ private:
     // waiting for the next group (the HUD's first draw: it runs before that group's draws); this frame's camera (the
     // first decoded batch drawn into m_taaCameraFbp) and the camera motion to the history's frame, found at the HUD
     std::unique_ptr<NativeTaa> m_taa;
+    std::unique_ptr<NativeBloom> m_bloom;   // issue 111
+    uint32_t m_bloomCaptureFbp = ~0u;       // the buffer whose picture the next group's start copies (its first additive draw)
+    std::vector<uint32_t> m_bloomClosed;    // buffers whose HUD started: no glow until opaque 3D (the next frame's scene)
     // per buffer: nothing yet this frame, 3D drawn since the last resolve, resolved this frame (once per renderer
     // frame: DW5 draws a 2D glow before its 3D additive effects and the HUD; a second resolve would blend the
     // history twice a frame)

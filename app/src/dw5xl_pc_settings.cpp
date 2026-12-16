@@ -596,7 +596,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 2, 2, 3, 3, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 2, 2, 3, 3, 4, 0};
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -627,7 +627,7 @@ bool input(Input in)
     const Snapshot before = s;
     int *value[kRows] = {&s.values.vsync, &s.values.resolution, &s.values.antiAliasing, &s.values.display, &s.values.showFps, &s.values.aspect, &s.values.fov, &s.values.upscaler,
                          &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, &s.values.world, &s.values.filter, &s.values.specular, &s.values.drawDistance, &s.values.smaa,
-                         &s.values.shadowAngle, nullptr};
+                         &s.values.shadowAngle, &s.values.bloom, nullptr};
     const int rows = s.page == PageMenu ? kMenuChoices : pageRows(s.page);
     int *current = s.page == PageMenu ? nullptr : value[kPages[s.page - 1][s.row]];
     const int count = s.page == PageMenu ? 0 : kValueCount[kPages[s.page - 1][s.row]];
@@ -647,7 +647,7 @@ bool input(Input in)
                     : row == RowShadows ? defaults.shadows : row == RowOcclusion ? defaults.occlusion
                     : row == RowBounce ? defaults.bounce : row == RowWorld ? defaults.world
                     : row == RowFilter ? defaults.filter : row == RowSpecular ? defaults.specular : row == RowDrawDistance ? defaults.drawDistance
-                    : row == RowSmaa ? defaults.smaa : row == RowShadowAngle ? defaults.shadowAngle : defaults.upscaler;
+                    : row == RowSmaa ? defaults.smaa : row == RowShadowAngle ? defaults.shadowAngle : row == RowBloom ? defaults.bloom : defaults.upscaler;
             s.changed = true;
         }
         break;
@@ -1083,7 +1083,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOW QUALITY", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1105,6 +1105,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "FAR: buildings, trees and fences seen twice as far (if the game has room for them).",
                             "Smooths the 3D scene's edges: SMAA (one picture), TAA (steadier, uses earlier pictures). Menus and HUD stay sharp (NEW RENDERER).",
                             "How high the sun stands for shadows. GAME: the game's light (long shadows). 45, 60: shorter (NEW RENDERER).",
+                            "A soft glow around fire, sparks and musou effects (NEW RENDERER).",
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
@@ -1557,6 +1558,8 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::native::Scene::setShadowQuality(s.values.shadows);
     ps2x::settings::saveText("shadow_quality", kShadowQualityNames[std::clamp(s.values.shadows, 0, 4)]);
     ps2x::settings::saveText("shadows", s.values.shadows == 0 ? "off" : "on");
+    ps2x::native::Scene::setBloom(s.values.bloom);   // issue 111
+    ps2x::settings::saveText("bloom", s.values.bloom == 3 ? "high" : s.values.bloom == 2 ? "medium" : s.values.bloom == 1 ? "low" : "off");
     ps2x::native::Scene::setShadowAngle(s.values.shadowAngle == 0 ? 0 : s.values.shadowAngle == 2 ? 60 : 45);   // issue 110
     ps2x::settings::saveText("shadow_angle", s.values.shadowAngle == 0 ? "game" : s.values.shadowAngle == 2 ? "60" : "45");
     ps2x::native::Scene::setAmbientOcclusion(s.values.occlusion == 0);
@@ -1628,6 +1631,7 @@ void drawOverlay()
         v.shadowAngle = ps2x::native::Scene::shadowAngle() <= 0 ? 0 : ps2x::native::Scene::shadowAngle() >= 60 ? 2 : 1;
         v.specular = ps2x::native::Scene::specular() ? 0 : 1;
         v.smaa = ps2x::native::Scene::antiAliasing();
+        v.bloom = ps2x::native::Scene::bloom();   // issue 111
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
         v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() || ps2x::native::Scene::nativeProps() ? 0 : 1;
@@ -1705,13 +1709,13 @@ void drawOverlay()
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
-                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle};
+                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle, s.values.bloom};
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
         // SPECULAR needs SHADING (and the new renderer): dimmed while either is off
         const bool inactive = (r == RowSpecular && (s.values.lighting != 0 || s.values.newRenderer != 0)) ||
-                              (r == RowSmaa && s.values.newRenderer != 0);   // SMAA: the new renderer's
+                              ((r == RowSmaa || r == RowBloom) && s.values.newRenderer != 0);   // SMAA, BLOOM: the new renderer's
         const ImU32 labelTint = inactive ? IM_COL32(96, 96, 96, 255) : i == s.row ? IM_COL32_WHITE : IM_COL32(160, 160, 160, 255);
         if (r == RowDefault) { image(dl, m, A.labelDefault, 24, y, float(A.labelDefault.w), 28, labelTint); separator(dl, m, y + 27, 136, 184); continue; }
         image(dl, m, A.label[r], 24 - 4, y, float(A.label[r].w), 28, labelTint);
@@ -1722,7 +1726,7 @@ void drawOverlay()
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowSmaa || r == RowShadowAngle ? 3 : r == RowScale || r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 5 : 2;
+        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowSmaa || r == RowShadowAngle ? 3 : r == RowBloom ? 4 : r == RowScale || r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
@@ -1734,8 +1738,8 @@ void drawOverlay()
             } else if (r == RowDrawDistance) {                // issue 101 M4: NORMAL / FAR, built words
                 const Tex &t = A.distance[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
-            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing, filtering and shadow quality)
-                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa ? 1 : v][cur];
+            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || ((r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa || r == RowBloom) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing, filtering and shadow quality)
+                const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa || r == RowBloom ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {
                 // A3.5: three words; narrowed together if they would pass the screen's right edge (640, less 16)
@@ -1752,7 +1756,7 @@ void drawOverlay()
                 const Tex &t = A.shadowAngle[v][cur];
                 const float w = 12.0f * float(t.w) / 16.0f;
                 image(dl, m, t, x, y + 4, w, 20); x += w + 12;
-            } else if (r == RowShadows) {             // issue 106: LOW .. ULTRA in the number font
+            } else if (r == RowShadows || r == RowBloom) {   // issue 106: LOW .. ULTRA in the number font (issue 111: BLOOM LOW .. HIGH)
                 const Tex &t = A.shadowQuality[v][cur];
                 const float w = 12.0f * float(t.w) / 16.0f;
                 image(dl, m, t, x, y + 4, w, 20); x += w + 12;

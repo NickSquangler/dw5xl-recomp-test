@@ -351,6 +351,8 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("shadows", text)) ps2x::native::Scene::setShadows(text != "off");   // older builds: on = MEDIUM
     if (ps2x::settings::loadText("shadow_quality", text))   // issue 106: off, low, medium, high, ultra
         ps2x::native::Scene::setShadowQuality(text == "off" ? 0 : text == "low" ? 1 : text == "high" ? 3 : text == "ultra" ? 4 : 2);
+    if (ps2x::settings::loadText("bloom", text))   // issue 111: off, low, medium, high
+        ps2x::native::Scene::setBloom(text == "low" ? 1 : text == "medium" ? 2 : text == "high" ? 3 : 0);
     if (ps2x::settings::loadText("shadow_angle", text))   // issue 110 step 2: game, 45, 60
         ps2x::native::Scene::setShadowAngle(text == "game" ? 0 : text == "60" ? 60 : 45);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");

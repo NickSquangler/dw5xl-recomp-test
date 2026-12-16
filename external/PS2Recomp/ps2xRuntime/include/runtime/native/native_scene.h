@@ -162,6 +162,8 @@ namespace ps2x::native
         // game's records (frame queue), 1 pieces of ground seen in both frames, 2 none: the history taken where it is),
         // depth saved before the game's mid-frame Z reset, and the resolve's GPU time (ns; part of the effects share)
         std::atomic<uint64_t> taaPasses{0}, taaNoHistory{0}, taaMotion[3] = {}, taaDepthSaves{0}, gpuTaaNs{0};
+        // issue 111: bloom: pictures copied at a frame's first additive 2D draw, glows added, GPU time of both
+        std::atomic<uint64_t> bloomCaptures{0}, bloomPasses{0}, bloomDropped{0}, gpuBloomNs{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -241,6 +243,9 @@ namespace ps2x::native
         static int shadowQuality();
         // Issue 110 step 2: SHADOW ANGLE, the least height of the shadow light above the ground in degrees (0: GAME,
         // the game's character light as it is; 45 the default; 60)
+        // Issue 111: BLOOM 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH (a glow from the frame's additive light effects)
+        static int bloom();
+        static void setBloom(int level);
         static int shadowAngle();
         static void setShadowAngle(int degrees);
         static void setShadowQuality(int quality);

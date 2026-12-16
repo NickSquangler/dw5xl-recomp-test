@@ -155,6 +155,15 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "bloom")   // issue 111: off|low|medium|high
+                {
+                    const char *names[4] = {"off", "low", "medium", "high"};
+                    int level = -1;
+                    for (int q = 0; q < 4; ++q) if (value == names[q]) level = q;
+                    if (level < 0) throw std::runtime_error("--set bloom=off|low|medium|high");
+                    ps2x::native::Scene::setBloom(level);
+                    continue;
+                }
                 if (key == "shadow_angle")   // issue 110 step 2: game|45|60
                 {
                     if (value != "game" && value != "45" && value != "60") throw std::runtime_error("--set shadow_angle=game|45|60");
@@ -188,7 +197,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -472,6 +481,11 @@ int main(int argc, char **argv)
                                         n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
                                         (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
+                        if (n.bloomCaptures.load() || n.bloomPasses.load())   // issue 111
+                            std::printf("  bloom: level %d, captures %llu, passes %llu, dropped %llu, gpu %.3f ms\n",
+                                        ps2x::native::Scene::bloom(), (unsigned long long)n.bloomCaptures.load(),
+                                        (unsigned long long)n.bloomPasses.load(), (unsigned long long)n.bloomDropped.load(),
+                                        n.gpuBloomNs.load() / 1e6);
                         if (n.taaPasses.load())   // issue 101 M3 step 2: TAA resolves (GPU time with PS2X_GPU_TIMES=1, part of effects)
                             std::printf("  taa: resolves %llu, without history %llu, camera motion record/ground/none %llu/%llu/%llu, "
                                         "depth saved %llu, gpu %.3f ms\n",

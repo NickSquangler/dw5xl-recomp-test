@@ -910,6 +910,19 @@ namespace ps2x_dev
                                          (unsigned long long)n.casterCutout.load());
                         }
                     }
+                    if (const uint64_t passes = n.bloomPasses.load() + n.bloomCaptures.load())
+                    {
+                        // issue 111: bloom: pictures copied at the first additive 2D draw, glows added, copies dropped
+                        // (3D after them), GPU ms per second of the passes
+                        static uint64_t s_bloomNs = 0;
+                        const uint64_t ns = n.gpuBloomNs.load() - s_bloomNs;
+                        s_bloomNs += ns;
+                        std::fprintf(stderr, "[native:bloom] tick=%llu level=%d captures=%llu passes=%llu dropped=%llu gpu=%.2f ms/s\n",
+                                     static_cast<unsigned long long>(tick), ps2x::native::Scene::bloom(),
+                                     (unsigned long long)n.bloomCaptures.load(), (unsigned long long)n.bloomPasses.load(),
+                                     (unsigned long long)n.bloomDropped.load(), ns / 1e6 / secs);
+                        (void)passes;
+                    }
                     if (const uint64_t passes = n.taaPasses.load())
                     {
                         // issue 101 M3 step 2: TAA resolves in this window, their GPU time (ms per second, part of

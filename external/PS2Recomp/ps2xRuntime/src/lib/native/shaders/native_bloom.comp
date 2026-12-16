@@ -1,0 +1,86 @@
+#version 450
+// DW5XL fork, issue 111: bloom for the game's light effects, without HDR. The glow is what the frame's additive draws
+// (Cs * As + Cd, its fire, sparks and musou effects) added to the picture: max(picture - copy, 0), the copy taken at
+// the first such draw after the 3D. It is blurred over a chain of half-size steps and added back before the HUD.
+// One shader, four steps (registers.mode):
+//   0  glow: the picture and the copy (full size) -> the first level (half size), a 2x2 box of the per-pixel glow
+//   1  down: a level -> the next (half size), Granite's 9-tap filter
+//   2  up:   the next level's result (smaller) blurred up, plus this level's own -> this level's result
+//   3  add:  picture.rgb += level 0's result / levels * strength (alpha as drawn: the game blends with it later)
+// The down and up filters are ported from Granite's assets/shaders/post/bloom_downsample.comp and bloom_upsample.comp:
+//   Copyright (c) 2017-2026 Hans-Kristian Arntzen. MIT licence: permission is hereby granted, free of charge, to any
+//   person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the
+//   Software without restriction, including without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions: The above copyright notice and this permission notice
+//   shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+//   WITHOUT WARRANTY OF ANY KIND (see licenses/ and THIRD_PARTY.md).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uA;   // 0: the picture; 1: the level above; 2: the smaller result; 3: level 0's result
+layout(set = 0, binding = 1) uniform sampler2D uB;   // 0: the copy; 2: this level (down)
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOut;   // 0-2
+layout(set = 0, binding = 3, rgba8) uniform image2D uPicture;           // 3
+
+layout(push_constant, std430) uniform Registers
+{
+	uvec2 size;          // the output's (3: the picture's)
+	vec2 inv_out;        // 1 / size
+	vec2 inv_in;         // 1 / the input's size (uA)
+	uint mode;
+	float strength;      // 3: added per unit of glow (already divided by the number of levels)
+} registers;
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(gl_GlobalInvocationID.xy, registers.size)))
+		return;
+	vec2 uv = (vec2(X) + 0.5) * registers.inv_out;
+	if (registers.mode == 0u)
+	{
+		vec3 g = vec3(0.0);
+		ivec2 lim = textureSize(uA, 0) - 1;
+		for (int dy = 0; dy < 2; ++dy)
+			for (int dx = 0; dx < 2; ++dx)
+			{
+				ivec2 p = min(2 * X + ivec2(dx, dy), lim);
+				g += max(texelFetch(uA, p, 0).rgb - texelFetch(uB, p, 0).rgb, vec3(0.0));
+			}
+		imageStore(uOut, X, vec4(0.25 * g, 1.0));
+	}
+	else if (registers.mode == 1u)
+	{
+		vec2 d = 1.75 * registers.inv_in;
+		vec3 v = 0.25 * textureLod(uA, uv, 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(-d.x, +d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(0.0, +d.y), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(+d.x, +d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(-d.x, 0.0), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(+d.x, 0.0), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(-d.x, -d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(0.0, -d.y), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(+d.x, -d.y), 0.0).rgb;
+		imageStore(uOut, X, vec4(v, 1.0));
+	}
+	else if (registers.mode == 2u)
+	{
+		vec2 d = 0.875 * registers.inv_in;
+		vec3 v = 0.25 * textureLod(uA, uv, 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(-d.x, +d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(0.0, +d.y), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(+d.x, +d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(-d.x, 0.0), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(+d.x, 0.0), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(-d.x, -d.y), 0.0).rgb;
+		v += 0.125 * textureLod(uA, uv + vec2(0.0, -d.y), 0.0).rgb;
+		v += 0.0625 * textureLod(uA, uv + vec2(+d.x, -d.y), 0.0).rgb;
+		imageStore(uOut, X, vec4(v + texelFetch(uB, X, 0).rgb, 1.0));
+	}
+	else
+	{
+		vec4 c = imageLoad(uPicture, X);
+		vec3 g = textureLod(uA, uv, 0.0).rgb * registers.strength;
+		imageStore(uPicture, X, vec4(min(c.rgb + g, vec3(1.0)), c.a));
+	}
+}
