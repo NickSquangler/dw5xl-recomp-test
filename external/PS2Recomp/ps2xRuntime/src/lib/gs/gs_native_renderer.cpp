@@ -333,7 +333,7 @@ struct NativeRenderer::Draw
 struct NativeRenderer::Impl
 {
     Device &device;
-    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr;
+    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr, *sky = nullptr, *sunFx = nullptr;
     Program *texDecode = nullptr;   // issue 103 step 3
     Program *smaaEdge = nullptr, *smaaWeight = nullptr, *smaaBlend = nullptr;   // issue 101 M3
     ImageHandle smaaArea, smaaSearch, smaaEdges, smaaWeights;
@@ -688,6 +688,8 @@ struct NativeRenderer::Impl
         ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
         gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
         lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &el));   // issue 112
+        sky = device.request_program(device.request_shader(k_native_sky_comp, sizeof(k_native_sky_comp), &el));   // issue 114
+        sunFx = device.request_program(device.request_shader(k_native_sunfx_comp, sizeof(k_native_sunfx_comp), &el));
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
@@ -1800,13 +1802,17 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         // issue 112: EFFECT LIGHTS and FIRE LOOK NEW use the same pass (the listed textures need the replacer)
         const bool effectList = textures && textures->hasEffectLights();
         const bool lights = effectList && native::Scene::effectLights(), fire = effectList && native::Scene::fireLook() == 1;
-        if ((ao || gi || lights || fire) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
+        const bool sun = native::Scene::skyMode() == 1;   // issue 114: shafts and flare
+        if ((ao || gi || lights || fire || sun) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
         {
             m_fx = {};
             m_fx.armed = true;
             m_fx.fbp = c.frame.fbp; m_fx.fbw = c.frame.fbw; m_fx.fpsm = c.frame.psm;
             m_fx.ao = ao; m_fx.gi = gi;
             m_fx.lights = lights; m_fx.fire = fire;
+            m_fx.sun = sun;
+            std::memcpy(m_fx.light, mesh->light, sizeof(m_fx.light));
+            for (int k = 0; k < 3; ++k) m_fx.lightColor[k] = mesh->lightColor[k] / 255.0f;
             m_fx.view = int(native::Scene::effectView());
             m_fx.ofx = c.xyoffset.ofx / 16.0f;
             m_fx.ofy = c.xyoffset.ofy / 16.0f;
@@ -1820,6 +1826,33 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_shadow.view = 0;
         if (!shadows) m_shadow.groundPending = false;
         std::memcpy(m_light, mesh->light, sizeof(m_light));
+        // issue 114: for the next frame's sky: this frame's camera, light, and the world's rotation (its first piece of
+        // ground is drawn in world coordinates: its model-to-view is world-to-view; else the game's last record)
+        if (mesh->camera.fx != 0.0f)
+        {
+            SkyView &v = m_skyView;
+            v.valid = true;
+            const float cam[6] = {mesh->camera.fx, mesh->camera.fy, mesh->camera.cx, mesh->camera.cy, mesh->camera.za, mesh->camera.zb};
+            std::memcpy(v.camera, cam, sizeof(cam));
+            std::memcpy(v.light, mesh->light, sizeof(v.light));
+            for (int k = 0; k < 3; ++k) { v.lightColor[k] = mesh->lightColor[k] / 255.0f; v.ambient[k] = mesh->ambient[k] / 255.0f; }
+            // the game's frame record (arrives with or without the frame queue) first, else a piece of ground
+            float record[3][4];
+            const bool fromRecord = m_gameFrame.id && worldToViewFromScreen(m_gameFrame.screen, mesh->camera, record);
+            const float (*m)[4] = fromRecord ? record : !m_pieces.empty() ? m_pieces.front().modelToView : m_worldValid ? m_worldToView : nullptr;
+            v.rotation = false;
+            if (m)
+            {
+                bool ok = true;
+                for (int r = 0; r < 3 && ok; ++r)
+                {
+                    const float len = std::sqrt(m[r][0] * m[r][0] + m[r][1] * m[r][1] + m[r][2] * m[r][2]);
+                    ok = len > 1e-6f;
+                    for (int k = 0; k < 3 && ok; ++k) v.viewToWorld[r * 3 + k] = m[r][k] / len;   // row r of world-to-view = column r
+                }
+                v.rotation = ok;
+            }
+        }
     }
 
     probe.at(ps2x::waittimes::AddTexture);
@@ -2357,6 +2390,41 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
     }
 
+    // Issue 114 (SKY NEW): the game's sky, a textured (STQ) triangle of a 256x256 8-bit picture whose bounds cover the
+    // whole scissor rectangle, before the frame's world: left out; the sky pass draws the sky there instead, at the
+    // start of the group that draws next into this buffer (a group already collected is drawn first)
+    // (only the first draw into the buffer after its scene clear: later full-screen draws, a stage's haze over the
+    // finished scene, stay the game's)
+    const bool firstAfterClear = m_afterClear && c.frame.fbp == m_clearFbp;
+    if (clearsBuffer)
+    {
+        m_clearFbp = c.frame.fbp;
+        m_afterClear = true;
+        const GSVertex &cv = prims[0].vertices[0];
+        m_clearColor[0] = cv.r / 255.0f; m_clearColor[1] = cv.g / 255.0f; m_clearColor[2] = cv.b / 255.0f;
+    }
+    else if (c.frame.fbp == m_clearFbp)
+        m_afterClear = false;
+    if (native::Scene::skyMode() == 1 && firstAfterClear && !mesh && s.prim.tme && !s.prim.fst && !sprite && (c.tex0.psm & 0x3Fu) == 0x13u &&
+        c.tex0.tw == 8 && c.tex0.th == 8 && rect[0] <= int32_t(c.scissor.x0) && rect[1] <= int32_t(c.scissor.y0) &&
+        rect[2] >= int32_t(c.scissor.x1) && rect[3] >= int32_t(c.scissor.y1) && m_skyView.valid)
+    {
+        if (!m_draws.empty() && !(m_skyDraw.pending && m_skyDraw.fbp == c.frame.fbp))
+        {
+            m_afterClear = true;   // this draw comes again after the flush
+            native::counters().endReason = 4u;
+            return Add::Flush;
+        }
+        m_skyDraw.pending = true;
+        m_skyDraw.fbp = c.frame.fbp; m_skyDraw.fbw = c.frame.fbw; m_skyDraw.fpsm = fpsm;
+        m_skyDraw.ofx = c.xyoffset.ofx / 16.0f; m_skyDraw.ofy = c.xyoffset.ofy / 16.0f;
+        m_skyDraw.rect[0] = int32_t(c.scissor.x0); m_skyDraw.rect[1] = int32_t(c.scissor.y0);
+        m_skyDraw.rect[2] = std::min<int32_t>(int32_t(c.scissor.x1), int32_t(c.frame.fbw) * 64 - 1); m_skyDraw.rect[3] = int32_t(c.scissor.y1);
+        m_skyView.fogKnown = true;   // the clear before the sky: the stage's fog colour
+        std::memcpy(m_skyView.fog, m_clearColor, sizeof(m_clearColor));
+        ++native::counters().skyDraws;
+        return Add::Ok;
+    }
     const Target target{c.frame.fbp, c.frame.fbw, fpsm, (zUsed || zWrite) ? c.zbuf.zbp : ~0u, zpsm};
     if (!m_draws.empty() && !(target == m_target))
     {
@@ -2922,6 +2990,19 @@ bool NativeRenderer::effectsSurface(const void *surface) const
 // Issue 105 (A2): occlusion and bounce light over the armed frame's finished 3D scene (its picture and the picture's
 // own depth: the native draws' continuous Z; VRAM's Z only where the picture was loaded from VRAM), once. With an
 // effect view (PS2X_EFFECT_VIEW) the picture gets one pass's own result instead (A1).
+// DW5XL-DEBUG issue 114: PS2X_SKY_SUN=x,y,z puts the sun at that view-space direction (checks of shafts and flare)
+static bool skySunOverride(float out[3])
+{
+    static const struct O { bool on = false; float v[3] = {}; } o = [] {
+        O r;
+        const char *e = std::getenv("PS2X_SKY_SUN");
+        r.on = e && std::sscanf(e, "%f,%f,%f", &r.v[0], &r.v[1], &r.v[2]) == 3;
+        return r;
+    }();
+    if (o.on) std::memcpy(out, o.v, sizeof(o.v));
+    return o.on;
+}
+
 void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks *group)
 {
     const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
@@ -3058,12 +3139,134 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         mark(3);
         ++m_stats.aoFrames;
     }
+    if (fx.sun && fx.view == 0)
+    {
+        // issue 114: light shafts and the lens flare, from the sun at the game's light direction (view space)
+        float sunDir[3] = {fx.light[0], fx.light[1], fx.light[2]};
+        skySunOverride(sunDir);
+        const float lx = sunDir[0], ly = sunDir[1], lz = sunDir[2];
+        const float len = std::sqrt(lx * lx + ly * ly + lz * lz);
+        float p[16] = {};
+        if (len > 1e-6f && lz / len > 0.05f)
+        {
+            p[0] = (fx.camera[0] * lx / lz + fx.camera[2] - fx.ofx) * s.kx;
+            p[1] = (fx.camera[1] * ly / lz + fx.camera[3] - ap.ofy) * s.ky;
+            p[2] = 1.0f;
+        }
+        const float lum = 0.3f * fx.lightColor[0] + 0.59f * fx.lightColor[1] + 0.11f * fx.lightColor[2];
+        const float night = std::clamp((0.33f - lum) / 0.15f, 0.0f, 1.0f);
+        const float top = std::max({fx.lightColor[0], fx.lightColor[1], fx.lightColor[2], 1e-3f});
+        for (int k = 0; k < 3; ++k) p[3 + k] = 0.5f * (1.0f + fx.lightColor[k] / top) * (night > 0.5f ? 0.8f : 1.0f);
+        p[6] = 0.35f * (1.0f - 0.7f * night);
+        p[7] = 1.0f - night;
+        p[8] = std::fabs(fx.camera[0]) * 0.02f * s.kx;   // a little over the drawn disc (0.012 rad)
+        p[9] = std::floor(float(fx.frame[0]) * s.kx); p[10] = std::floor(float(fx.frame[1]) * s.ky);
+        p[11] = std::ceil(float(fx.frame[2] + 1) * s.kx) - 1.0f; p[12] = std::ceil(float(fx.frame[3] + 1) * s.ky) - 1.0f;
+        static const bool s_trace = std::getenv("PS2X_SKY_TRACE") != nullptr;   // DW5XL-DEBUG issue 114
+        if (s_trace)
+            std::fprintf(stderr, "[sky:sun] front=%d at=%.1f,%.1f picture=%ux%u one_degree=%.2f px\n", int(p[2]), p[0], p[1], s.W, s.H,
+                         std::fabs(fx.camera[0]) * 0.0174533f * s.kx);
+        if (p[2] > 0.5f)
+        {
+            std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
+            Impl::barrierAll(cmd);
+            effect(impl.sunFx);
+            ++native::counters().sunPasses;
+        }
+    }
     if (marks == &own)
     {
         own.effectsOnly = true;
         own.period = cmd.get_device().get_gpu_properties().limits.timestampPeriod;
         m_gpuMarks.push_back(std::move(own));
     }
+}
+
+// Issue 114 (SKY NEW): the sky over the game's sky quad's rectangle (native_sky.comp), with the last frame's camera
+void NativeRenderer::runSky(void *command, void *surface)
+{
+    CommandBuffer &cmd = *static_cast<CommandBuffer *>(command);
+    Impl::Surface &s = *static_cast<Impl::Surface *>(surface);
+    Impl &impl = *m_impl;
+    const SkyDraw sky = m_skyDraw;
+    m_skyDraw.pending = false;
+    if (!s.color || !s.depth || !m_skyView.valid) return;
+    SkyView v = m_skyView;
+    skySunOverride(v.light);
+    // the world's rotation: last frame's first piece of ground (drawn in world coordinates), else the game's record
+    if (!v.rotation)
+    {
+        const float (*m)[4] = !m_pieces.empty() ? m_pieces.front().modelToView : m_worldValid ? m_worldToView : nullptr;
+        bool ok = m != nullptr;
+        for (int r = 0; r < 3 && ok; ++r)
+        {
+            const float len = std::sqrt(m[r][0] * m[r][0] + m[r][1] * m[r][1] + m[r][2] * m[r][2]);
+            ok = len > 1e-6f;
+            for (int k = 0; k < 3 && ok; ++k) v.viewToWorld[r * 3 + k] = m[r][k] / len;
+        }
+        v.rotation = ok;
+    }
+    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
+    float p[36] = {};
+    std::memcpy(p, v.viewToWorld, sizeof(v.viewToWorld));
+    static const bool s_key = std::getenv("PS2X_SKY_KEY") != nullptr;   // DW5XL-DEBUG issue 114: the sky in magenta (test mask)
+    p[32] = s_key ? 1.0f : 0.0f;
+    p[9] = v.rotation ? 1.0f : 0.0f;
+    std::memcpy(p + 10, v.light, sizeof(v.light));
+    p[13] = float(m_frameSeq) / 30.0f;
+    std::memcpy(p + 14, v.lightColor, sizeof(v.lightColor));
+    // night: a dim light (the game's night stages light their scene with a low, bluish light)
+    const float lum = 0.3f * v.lightColor[0] + 0.59f * v.lightColor[1] + 0.11f * v.lightColor[2];
+    p[17] = std::clamp((0.33f - lum) / 0.15f, 0.0f, 1.0f);
+    // the stage's fog colour (its scene clear): the horizon's haze, and a very dark one means night
+    if (v.fogKnown)
+    {
+        std::memcpy(p + 27, v.fog, sizeof(v.fog));
+        p[30] = 1.0f;
+        const float fogLum = 0.3f * v.fog[0] + 0.59f * v.fog[1] + 0.11f * v.fog[2];
+        p[17] = std::max(p[17], std::clamp((0.1f - fogLum) / 0.06f, 0.0f, 1.0f));
+    }
+    std::memcpy(p + 18, v.ambient, sizeof(v.ambient));
+    // the stage's mood from its light: bright stages get a clear blue sky, dim ones a grey overcast one
+    const float mood = std::clamp((lum - 0.25f) / 0.45f, 0.0f, 1.0f);
+    p[31] = mood;
+    p[21] = 0.75f - 0.35f * mood;   // cloud cover
+    p[22] = std::floor(float(sky.rect[0]) * s.kx); p[23] = std::floor(float(sky.rect[1]) * s.ky);
+    p[24] = std::ceil(float(sky.rect[2] + 1) * s.kx) - 1.0f; p[25] = std::ceil(float(sky.rect[3] + 1) * s.ky) - 1.0f;
+    static const float s_alpha = [] { const char *e = std::getenv("PS2X_SKY_ALPHA"); return e ? float(std::atof(e)) : 128.0f; }();   // DW5XL-DEBUG
+    p[26] = s_alpha / 255.0f;   // the alpha the game's quad leaves (vertex alpha 0x80)
+    static const bool s_trace = std::getenv("PS2X_SKY_TRACE") != nullptr;   // DW5XL-DEBUG issue 114
+    if (s_trace)
+        std::fprintf(stderr, "[sky] rect=%.0f,%.0f..%.0f,%.0f rotation=%d (pieces %zu, record %d) light=%.3f,%.3f,%.3f colour=%.3f,%.3f,%.3f "
+                     "ambient=%.3f,%.3f,%.3f night=%.2f up(view)=%.3f,%.3f,%.3f fog=%.3f,%.3f,%.3f(%d)\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
+                     int(m_worldValid), v.light[0], v.light[1], v.light[2], v.lightColor[0], v.lightColor[1], v.lightColor[2],
+                     v.ambient[0], v.ambient[1], v.ambient[2], p[17], v.viewToWorld[1], v.viewToWorld[4], v.viewToWorld[7],
+                     v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown));
+    std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
+    Impl::barrierAll(cmd);
+    ApplyPush ap{};
+    ap.size[0] = s.W; ap.size[1] = s.H;
+    ap.kx = s.kx; ap.ky = s.ky;
+    ap.ofx = sky.ofx;
+    ap.ofy = s.ky > 1.0f ? std::floor(sky.ofy) : sky.ofy;
+    ap.fx = v.camera[0]; ap.fy = v.camera[1]; ap.cx = v.camera[2]; ap.cy = v.camera[3];
+    ap.za = v.camera[4]; ap.zb = v.camera[5];
+    ShadowBlock block{};
+    cmd.set_program(impl.sky);
+    cmd.enable_subgroup_size_control(false);
+    cmd.set_subgroup_size_log2(false, 0, 0);
+    cmd.set_specialization_constant_mask(0);
+    cmd.set_storage_texture(0, 0, s.color->get_view());
+    cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
+    std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+    cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+    cmd.set_storage_buffer(0, 4, *impl.scratch);
+    cmd.set_storage_buffer(0, 5, *impl.viewStats);
+    cmd.push_constants(&ap, 0, sizeof(ap));
+    cmd.dispatch((s.W + 7u) / 8u, (s.H + 7u) / 8u, 1u);
+    Impl::barrierAll(cmd);
+    ++native::counters().skyPasses;
+    if (v.rotation) ++native::counters().skyWithRotation;
 }
 
 // Issue 105 (A2): the passes on their own (a draw reads the scene picture, the next frame starts): on the picture as
@@ -3211,6 +3414,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // 1. the picture holds VRAM's content: loaded only when it does not (first use, an upload into it, ...)
         if (!s.valid) impl.loadSurface(cmd, pass, s);
         if (gpuTimes()) marks.t[1] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        // issue 114: the sky where the game's sky quad was, before the group's draws
+        if (m_skyDraw.pending && t.fbp == m_skyDraw.fbp && t.fbw == m_skyDraw.fbw && t.fpsm == m_skyDraw.fpsm)
+            runSky(&cmd, &s);
 
         // A1: the ground's shadows over the picture as it is so far this frame (the ground, walls), at its own resolution
         ApplyPush ap{};

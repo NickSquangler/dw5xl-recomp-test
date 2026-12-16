@@ -1,0 +1,104 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 114 (2026-12-16): light shafts and a lens flare from the sun (SKY NEW), over the finished 3D scene
+// before the HUD (run with occlusion and bounce light, after them).
+// Shafts: from each pixel, steps towards the sun's place on the screen; every step that lands on open sky (GS Z 0
+// or 1) adds light, fading with the steps; so the sky glows around the sun and the light streams past the
+// edges of walls, trees and soldiers in front of it (DW5 leaves Z 1 where only the sky is: its depth reset). Flare: the share of open sky in a small disc around the sun
+// (the sun hidden behind a wall shows none), then a halo and a row of soft rings along the line through the screen's
+// centre. Only the picture's own pixel is written; the depth alone is read, so it runs in place.
+// Parameters (scratch buffer, from index 0):
+//   0, 1  the sun on the picture (pixels)   2 sun in front of the camera (1) or not (0)
+//   3..5  light colour (0..1)                6 shaft strength   7 flare strength   8 the sun's disc radius (pixels)
+//   9..12 the scene's rectangle (picture pixels, inclusive)
+#include "native_apply_common.h"
+
+float P(uint k) { return uintBitsToFloat(scratch.data[k]); }
+
+float hash12(vec2 p)
+{
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+float sky_at(vec2 pixel)
+{
+	ivec2 X = ivec2(pixel);
+	if (X.x < int(P(9u)) || X.y < int(P(10u)) || X.x > int(P(11u)) || X.y > int(P(12u)))
+		return 0.0;
+	return gs_z(X) <= 1.5 ? 1.0 : 0.0;   // nothing drawn (0) or the game's far value after its depth reset (1)
+}
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
+		return;
+	if (P(2u) < 0.5)
+		return;
+	if (X.x < int(P(9u)) || X.y < int(P(10u)) || X.x > int(P(11u)) || X.y > int(P(12u)))
+		return;
+	vec2 sun = vec2(P(0u), P(1u));
+	vec3 light = vec3(P(3u), P(4u), P(5u));
+	float shafts = P(6u), flare = P(7u), radius = max(P(8u), 1.0);
+	vec2 size = vec2(registers.size);
+	float diag = length(size);
+	vec2 p = vec2(X) + 0.5;
+
+	// how much of the sun is open sky (the same for every pixel: 12 taps in its disc)
+	float open = 0.0;
+	for (int i = 0; i < 12; i++)
+	{
+		float a = float(i) * 2.39996;
+		float r = radius * sqrt((float(i) + 0.5) / 12.0);
+		open += sky_at(sun + vec2(cos(a), sin(a)) * r);
+	}
+	open /= 12.0;
+
+	vec3 add = vec3(0.0);
+	// shafts: 40 steps towards the sun, at most 60 % of the way across the screen
+	vec2 toSun = sun - p;
+	float dist = length(toSun);
+	if (shafts > 0.0 && dist > 0.5)
+	{
+		const int N = 40;
+		float span = min(dist, diag * 0.6);
+		vec2 step = toSun / dist * span / float(N);
+		vec2 q = p + step * hash12(p);   // a different start per pixel: noise instead of bands
+		float sum = 0.0, w = 1.0, wsum = 0.0;
+		for (int i = 0; i < N; i++)
+		{
+			sum += sky_at(q) * w;
+			wsum += w;
+			w *= 0.96;
+			q += step;
+		}
+		float near = 1.0 - clamp(dist / (diag * 0.6), 0.0, 1.0);
+		add += light * (sum / wsum) * near * near * shafts;
+	}
+	// flare: a halo around the sun and rings along the line through the screen's centre
+	if (flare > 0.0 && open > 0.0)
+	{
+		vec2 centre = size * 0.5;
+		vec2 axis = centre - sun;
+		float onScreen = 1.0 - clamp(length(axis) / (diag * 0.75), 0.0, 1.0);
+		float halo = exp(-dist / (radius * 6.0)) * 0.35;
+		add += light * halo * open * flare;
+		const float at[5] = float[5](0.45, 0.8, 1.15, 1.5, 2.1);
+		const float rad[5] = float[5](0.035, 0.018, 0.05, 0.025, 0.09);
+		const vec3 tint[5] = vec3[5](vec3(1.0, 0.75, 0.45), vec3(0.6, 0.9, 1.0), vec3(0.85, 0.6, 1.0), vec3(1.0, 0.95, 0.6), vec3(0.5, 0.7, 1.0));
+		for (int i = 0; i < 5; i++)
+		{
+			vec2 c = sun + axis * at[i];
+			float r = rad[i] * diag;
+			float d = length(p - c) / r;
+			float ring = smoothstep(1.0, 0.75, d) * (0.4 + 0.6 * smoothstep(0.3, 0.95, d));
+			add += tint[i] * light * ring * 0.06 * open * onScreen * flare;
+		}
+	}
+	if (all(lessThan(add, vec3(1.0 / 512.0))))
+		return;
+	vec4 col = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(min(col.rgb + add, vec3(1.0)), col.a));
+}

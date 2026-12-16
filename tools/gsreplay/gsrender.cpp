@@ -155,6 +155,12 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "sky")   // issue 114: game|new
+                {
+                    if (value != "game" && value != "new") throw std::runtime_error("--set sky=game|new");
+                    ps2x::native::Scene::setSkyMode(value == "new" ? 1 : 0);
+                    continue;
+                }
                 if (key == "lights" || key == "effect_shadows" || key == "fire_look")   // issue 112
                 {
                     const bool on = value == "on" || value == "new";
@@ -207,7 +213,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|lights|effect_shadows|fire_look|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|lights|effect_shadows|fire_look|sky|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -491,6 +497,10 @@ int main(int argc, char **argv)
                                         n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
                                         (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
+                        if (n.skyDraws.load() || n.skyPasses.load())   // issue 114
+                            std::printf("  sky: game sky draws left out %llu, sky passes %llu (with the world's rotation %llu), sun passes %llu\n",
+                                        (unsigned long long)n.skyDraws.load(), (unsigned long long)n.skyPasses.load(),
+                                        (unsigned long long)n.skyWithRotation.load(), (unsigned long long)n.sunPasses.load());
                         if (n.effectDraws[1].load() || n.effectDraws[2].load() || n.effectDraws[3].load())   // issue 112
                             std::printf("  effect lights: draws fire/spark/musou %llu/%llu/%llu, lights %llu, capped %llu, flame volumes %llu, "
                                         "fire draws left out %llu, passes %llu, gpu %.3f ms\n",

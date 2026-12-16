@@ -174,6 +174,9 @@ namespace ps2x::native
     void Scene::setEffectLights(bool on) { g_effectLights.store(on, std::memory_order_relaxed); }
     int Scene::fireLook() { return g_fireLook.load(std::memory_order_relaxed); }
     void Scene::setFireLook(int look) { g_fireLook.store(std::clamp(look, 0, 1), std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_skyMode{0}; }   // issue 114: the game's sky until judged
+    int Scene::skyMode() { return g_skyMode.load(std::memory_order_relaxed); }
+    void Scene::setSkyMode(int mode) { g_skyMode.store(std::clamp(mode, 0, 1), std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_effectShadows{true}; }
     bool Scene::effectShadows() { return g_effectShadows.load(std::memory_order_relaxed); }
     void Scene::setEffectShadows(bool on) { g_effectShadows.store(on, std::memory_order_relaxed); }

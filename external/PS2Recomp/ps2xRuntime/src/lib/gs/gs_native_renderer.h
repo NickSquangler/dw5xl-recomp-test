@@ -224,6 +224,8 @@ private:
         // Issue 112: EFFECT LIGHTS / FIRE LOOK NEW this frame, and the frame's effect draws (a listed texture:
         // fire, spark, musou), those of one effect merged (their screen boxes overlap): the lights and flame volumes
         bool lights = false, fire = false;
+        bool sun = false;   // issue 114: SKY NEW's light shafts and lens flare
+        float light[3] = {}, lightColor[3] = {};
         struct EffectDraw
         {
             int kind = 0;                        // 1 fire, 2 spark, 3 musou
@@ -293,6 +295,30 @@ private:
     bool m_worldValid = false, m_previousWorldValid = false;
     float m_charactersFar = 0, m_shadowCharactersFar = 0;   // the farthest character vertex (view z) of each
     float m_light[3] = {};
+    // Issue 114 (SKY NEW): the game's sky quad left out, to be drawn by the sky pass at its group's start
+    struct SkyDraw
+    {
+        bool pending = false;
+        uint32_t fbp = 0, fbw = 0, fpsm = 0;
+        float ofx = 0, ofy = 0;
+        int32_t rect[4] = {};   // GS pixels (inclusive)
+    } m_skyDraw;
+    // the last scene clear (an untextured, unblended sprite over a buffer's scissor) and whether nothing has been drawn
+    // into that buffer since: the game draws its sky right after it; its colour is the stage's fog colour
+    uint32_t m_clearFbp = ~0u;
+    bool m_afterClear = false;
+    float m_clearColor[3] = {};
+    // the last frame's camera, light and rotation (the sky comes before this frame's first batch)
+    struct SkyView
+    {
+        bool valid = false, rotation = false;
+        float camera[6] = {};
+        float viewToWorld[9] = {};   // columns: the view axes in the world
+        float light[3] = {}, lightColor[3] = {}, ambient[3] = {};
+        float fog[3] = {};
+        bool fogKnown = false;
+    } m_skyView;
+    void runSky(void *cmd, void *surface);
     ShadowFrame m_shadow;
     // Issue 106: shadow cascades (SHADOW QUALITY MEDIUM, HIGH, ULTRA; gs_native_shadows.h). The space their texels
     // snap in, fixed in the world: the collected frame's world-to-view from the game's record, else the last one moved

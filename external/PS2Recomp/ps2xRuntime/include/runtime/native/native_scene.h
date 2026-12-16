@@ -169,6 +169,8 @@ namespace ps2x::native
         // merged), lights left out over the cap, fire draws replaced by a volume, passes run and their GPU time
         std::atomic<uint64_t> effectDraws[4] = {}, effectLights{0}, effectLightsCapped{0}, fireVolumes{0},
             fireDrawsSkipped{0}, effectLightPasses{0}, gpuLightsNs{0};
+        // issue 114: the game's sky quads left out (SKY NEW), sky passes drawn, of them with the world's rotation
+        std::atomic<uint64_t> skyDraws{0}, skyPasses{0}, skyWithRotation{0}, sunPasses{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -257,6 +259,9 @@ namespace ps2x::native
         static void setEffectLights(bool on);
         static int fireLook();
         static void setFireLook(int look);
+        // Issue 114: the battle sky: 0 the game's picture, 1 the new sky (procedural, sun at the game's light)
+        static int skyMode();
+        static void setSkyMode(int mode);
         static float effectLightStrength();   // PS2X_EFFECT_LIGHT_STRENGTH, default 1
         // Issue 112 step 3: the effect lights' shadows (traced through the depth), ON by default with EFFECT LIGHTS
         static bool effectShadows();
