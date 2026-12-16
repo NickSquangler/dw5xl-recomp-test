@@ -86,6 +86,7 @@ void main()
 	if (sun.y > -0.05)   // a light from below the horizon: shown just above it
 		sun = normalize(vec3(sun.x, -0.05, sun.z));
 	float t = P(13u);
+	float tWind = t * P(33u);   // issue 117: cloud drift slowed (a quarter of issue 114's)
 	vec3 lightColor = vec3(P(14u), P(15u), P(16u));
 	float night = P(17u);
 	vec3 ambient = vec3(P(18u), P(19u), P(20u));
@@ -139,8 +140,8 @@ void main()
 	vec3 sunLight = mix(vec3(1.0, 0.92, 0.78), vec3(0.6, 0.7, 0.9), night);
 
 	// clouds: two layers, a high thin one and a lower fuller one, drifting at their own speeds
-	vec2 high = cloud_layer(w, elevation, sun, 0.6, vec2(0.010, 0.004), cover * 0.7, t);
-	vec2 low = cloud_layer(w, elevation, sun, 1.4, vec2(0.025, 0.012), cover, t);
+	vec2 high = cloud_layer(w, elevation, sun, 0.6, vec2(0.010, 0.004), cover * 0.7, tWind);
+	vec2 low = cloud_layer(w, elevation, sun, 1.4, vec2(0.025, 0.012), cover, tWind);
 	vec3 cloudBright = mix(vec3(1.0, 0.98, 0.95), vec3(0.22, 0.25, 0.32), night) * mix(vec3(1.0), tint, 0.3) * (0.4 + 0.6 * mood);
 	vec3 cloudDark = mix(vec3(0.55, 0.58, 0.64), vec3(0.03, 0.035, 0.05), night) * (0.4 + 0.6 * mood) + ambient * 0.15;
 	float sunSide = pow(max(c, 0.0), 6.0);

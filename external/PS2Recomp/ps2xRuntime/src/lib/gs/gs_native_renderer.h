@@ -336,7 +336,19 @@ private:
         float light[3] = {}, lightColor[3] = {}, ambient[3] = {};
         float fog[3] = {};
         bool fogKnown = false;
+        int source = 0;   // issue 117: where the rotation came from: 1 the game's record, 2 a piece of ground
     } m_skyView;
+    // Issue 117: the sky settled once per battle (mood, sun in the world, one rotation source), timed by fields
+    struct SkySettle
+    {
+        bool have = false, candidateOn = false, sunHave = false, lastRotation = false;
+        uint64_t battleField = 0, lastField = 0, candidateSince = 0, fadeStart = 0;
+        float from[10] = {}, to[10] = {}, candidate[10] = {};   // light colour 3, ambient 3, fog 3, fog known
+        float sunWorld[3] = {};
+        float lastViewToWorld[9] = {};
+        int source = 0;
+        uint64_t moodChanges = 0, rotationKept = 0;
+    } m_skySettle;
     void runSky(void *cmd, void *surface);
     ShadowFrame m_shadow;
     // Issue 106: shadow cascades (SHADOW QUALITY MEDIUM, HIGH, ULTRA; gs_native_shadows.h). The space their texels

@@ -1911,6 +1911,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             float record[3][4];
             const bool fromRecord = m_gameFrame.id && worldToViewFromScreen(m_gameFrame.screen, mesh->camera, record);
             const float (*m)[4] = fromRecord ? record : !m_pieces.empty() ? m_pieces.front().modelToView : m_worldValid ? m_worldToView : nullptr;
+            v.source = fromRecord ? 1 : !m_pieces.empty() ? 2 : m_worldValid ? 1 : 0;
             v.rotation = false;
             if (m)
             {
@@ -3533,6 +3534,7 @@ void NativeRenderer::runSky(void *command, void *surface)
     if (!v.rotation)
     {
         const float (*m)[4] = !m_pieces.empty() ? m_pieces.front().modelToView : m_worldValid ? m_worldToView : nullptr;
+        v.source = !m_pieces.empty() ? 2 : m_worldValid ? 1 : 0;
         bool ok = m != nullptr;
         for (int r = 0; r < 3 && ok; ++r)
         {
@@ -3542,6 +3544,83 @@ void NativeRenderer::runSky(void *command, void *surface)
         }
         v.rotation = ok;
     }
+    // Issue 117: settle the sky once per battle. A battle starts at the first sky or after 2 s without one. The mood
+    // (light colour, ambient, fog) is the battle's first; a change must hold for 1 s and then fades in over 2 s.
+    // The sun is pinned in the world at the battle start; the rotation keeps the battle's first source (the game's
+    // record or a piece of ground) and the last good rotation when that source is missing for a frame.
+    SkySettle &st = m_skySettle;
+    const uint64_t field = m_field == ~0ull ? 0 : m_field;
+    const bool newBattle = !st.have || field < st.lastField || field - st.lastField > 120u;
+    float in[10];
+    std::memcpy(in, v.lightColor, 12); std::memcpy(in + 3, v.ambient, 12); std::memcpy(in + 6, v.fog, 12);
+    in[9] = v.fogKnown ? 1.0f : 0.0f;
+    const auto differs = [](const float *a, const float *b) {
+        for (int k = 0; k < 10; ++k) if (std::fabs(a[k] - b[k]) > 0.02f) return true;
+        return false;
+    };
+    float cur[10];
+    {
+        const float f = std::clamp(float(int64_t(field - st.fadeStart)) / 120.0f, 0.0f, 1.0f);
+        for (int k = 0; k < 10; ++k) cur[k] = st.from[k] + (st.to[k] - st.from[k]) * f;
+    }
+    if (newBattle)
+    {
+        st.have = true; st.candidateOn = false; st.sunHave = false; st.lastRotation = false; st.source = 0;
+        st.battleField = field; st.fadeStart = field;
+        std::memcpy(st.from, in, sizeof(in)); std::memcpy(st.to, in, sizeof(in)); std::memcpy(cur, in, sizeof(in));
+    }
+    else if (st.to[9] < 0.5f && in[9] > 0.5f)
+    {
+        // the fog colour becomes known (its clear comes before the sky): taken at once, it is the stage's
+        for (int k = 6; k < 10; ++k) st.from[k] = st.to[k] = cur[k] = in[k];
+    }
+    else if (differs(in, st.to))
+    {
+        if (!st.candidateOn || differs(in, st.candidate))
+        {
+            std::memcpy(st.candidate, in, sizeof(in)); st.candidateSince = field; st.candidateOn = true;
+        }
+        else if (field - st.candidateSince >= 60u)
+        {
+            std::memcpy(st.from, cur, sizeof(cur)); std::memcpy(st.to, st.candidate, sizeof(cur));
+            st.fadeStart = field; st.candidateOn = false; ++st.moodChanges;
+        }
+    }
+    else st.candidateOn = false;
+    st.lastField = field;
+    std::memcpy(v.lightColor, cur, 12); std::memcpy(v.ambient, cur + 3, 12); std::memcpy(v.fog, cur + 6, 12);
+    v.fogKnown = cur[9] > 0.5f;
+    const char *rotationFrom = "none";
+    if (v.rotation && st.source == 0) st.source = v.source;
+    if (v.rotation && v.source == st.source)
+    {
+        std::memcpy(st.lastViewToWorld, v.viewToWorld, sizeof(st.lastViewToWorld)); st.lastRotation = true;
+        rotationFrom = v.source == 2 ? "pieces" : "record";
+    }
+    else if (st.lastRotation)
+    {
+        std::memcpy(v.viewToWorld, st.lastViewToWorld, sizeof(st.lastViewToWorld)); v.rotation = true;
+        rotationFrom = "kept"; ++st.rotationKept;
+    }
+    else if (v.rotation)
+        rotationFrom = v.source == 2 ? "pieces" : "record";
+    if (v.rotation)
+    {
+        const float *R = v.viewToWorld;   // world_i = sum_c R[3c + i] * view_c
+        if (!st.sunHave)
+        {
+            const float len = std::sqrt(v.light[0] * v.light[0] + v.light[1] * v.light[1] + v.light[2] * v.light[2]);
+            if (len > 1e-6f)
+            {
+                for (int i = 0; i < 3; ++i)
+                    st.sunWorld[i] = (R[i] * v.light[0] + R[3 + i] * v.light[1] + R[6 + i] * v.light[2]) / len;
+                st.sunHave = true;
+            }
+        }
+        if (st.sunHave)
+            for (int c = 0; c < 3; ++c)
+                v.light[c] = R[3 * c] * st.sunWorld[0] + R[3 * c + 1] * st.sunWorld[1] + R[3 * c + 2] * st.sunWorld[2];
+    }
     impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
     float p[36] = {};
     std::memcpy(p, v.viewToWorld, sizeof(v.viewToWorld));
@@ -3549,7 +3628,10 @@ void NativeRenderer::runSky(void *command, void *surface)
     p[32] = s_key ? 1.0f : 0.0f;
     p[9] = v.rotation ? 1.0f : 0.0f;
     std::memcpy(p + 10, v.light, sizeof(v.light));
-    p[13] = float(m_frameSeq) / 30.0f;
+    // issue 117: the sky's time in seconds from the PS2's fields (59.94 a second), not from frames drawn
+    p[13] = float(std::fmod(double(field), 59.94 * 3600.0 * 4.0) / 59.94);
+    static const float s_wind = [] { const char *e = std::getenv("PS2X_SKY_WIND"); return e ? float(std::atof(e)) : 1.0f; }();   // DW5XL-DEBUG issue 117
+    p[33] = 0.25f * s_wind;   // cloud drift: a quarter of issue 114's
     std::memcpy(p + 14, v.lightColor, sizeof(v.lightColor));
     // night: a dim light (the game's night stages light their scene with a low, bluish light)
     const float lum = 0.3f * v.lightColor[0] + 0.59f * v.lightColor[1] + 0.11f * v.lightColor[2];
@@ -3574,10 +3656,13 @@ void NativeRenderer::runSky(void *command, void *surface)
     static const bool s_trace = std::getenv("PS2X_SKY_TRACE") != nullptr;   // DW5XL-DEBUG issue 114
     if (s_trace)
         std::fprintf(stderr, "[sky] rect=%.0f,%.0f..%.0f,%.0f rotation=%d (pieces %zu, record %d) light=%.3f,%.3f,%.3f colour=%.3f,%.3f,%.3f "
-                     "ambient=%.3f,%.3f,%.3f night=%.2f up(view)=%.3f,%.3f,%.3f fog=%.3f,%.3f,%.3f(%d)\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
+                     "ambient=%.3f,%.3f,%.3f night=%.2f up(view)=%.3f,%.3f,%.3f fog=%.3f,%.3f,%.3f(%d) field=%llu time=%.3f battle=%llu "
+                     "from=%s sun(world)=%.4f,%.4f,%.4f raw=%.3f,%.3f,%.3f moodChanges=%llu kept=%llu\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
                      int(m_worldValid), v.light[0], v.light[1], v.light[2], v.lightColor[0], v.lightColor[1], v.lightColor[2],
                      v.ambient[0], v.ambient[1], v.ambient[2], p[17], v.viewToWorld[1], v.viewToWorld[4], v.viewToWorld[7],
-                     v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown));
+                     v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown), (unsigned long long)field, p[13], (unsigned long long)st.battleField,
+                     rotationFrom, st.sunWorld[0], st.sunWorld[1], st.sunWorld[2], in[0], in[1], in[2],
+                     (unsigned long long)st.moodChanges, (unsigned long long)st.rotationKept);
     std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
     Impl::barrierAll(cmd);
     ApplyPush ap{};
