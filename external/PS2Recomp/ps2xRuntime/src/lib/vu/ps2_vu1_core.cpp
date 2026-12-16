@@ -2193,7 +2193,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     {
         m_nativeBatch.reset();
         m_nativeEntryPc = m_state.pc;
-        const bool wanted = kind == ps2x::native::Kind::Character  ? true
+        const bool wanted = kind == ps2x::native::Kind::Character || kind == ps2x::native::Kind::Weapon ? true
                             : kind == ps2x::native::Kind::Terrain  ? ps2x::native::Scene::nativeTerrain()
                             : kind == ps2x::native::Kind::Prop     ? ps2x::native::Scene::nativeProps()
                                                                    : ps2x::native::Scene::nativeBuildings();
@@ -2201,7 +2201,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
         const bool decoded = wanted && decoder->decode(vuData, m_state, kind, batch);
         if (wanted)
-            (decoded ? ps2x::native::counters().decoded[int(kind) & 3] : ps2x::native::counters().decodeFailed)++;
+            (decoded ? ps2x::native::counters().decoded[std::min(int(kind), 4)] : ps2x::native::counters().decodeFailed)++;
         if (decoded)
         {
             batch.kind = kind;
@@ -2217,7 +2217,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 if (decoder->build(vuData, m_state, kind, batch, packet, clip) && packet.size() >= 16u)
                 {
                     m_state.clip = clip;
-                    ++ps2x::native::counters().skipped[int(kind) & 3];
+                    ++ps2x::native::counters().skipped[std::min(int(kind), 4)];
                     auto mesh = std::make_shared<const ps2x::native::Batch>(std::move(batch));
                     if (memory)
                         memory->submitNativeGifPacket(packet.data(), uint32_t(packet.size()), std::move(mesh));

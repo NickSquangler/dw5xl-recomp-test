@@ -1,5 +1,5 @@
 // Issue 103 step 1 (M1): DW5's VU1 program decoders (moved from the runtime's native_scene.cpp): the character
-// program and the world programs (terrain, buildings, trees and fences) recognised by their code, their inputs read
+// program, the weapons program (issue 110 step 3) and the world programs (terrain, buildings, trees and fences) recognised by their code, their inputs read
 // into native::Batch for the fork's renderer. Registered with the runtime per disc (install below).
 #include "dw5xl_native_decoders.h"
 #include "runtime/ps2_vu1.h"
@@ -232,6 +232,96 @@ namespace ps2x::native
         return !out.vertices.empty();
     }
 
+    // Issue 110 step 3: the weapons program. Its entry 0x0050 branches to 0x0E10 (the routine ends at 0x1078), in the
+    // character program's microcode image. Read from the program (scratch disassembly of the owner's F11 capture,
+    // 195 runs): one bone for the whole run, at the base in the z word of data qword 15 (ILWR.z); its clip matrix
+    // (base + 296..299) and light rows (base + 16..18) as the character program keeps them. At TOP: 4 header qwords
+    // sent as they are (GIF tag, A+D), the vertex count in top+3.x (masked with vi8); then the count's texture
+    // coordinates (s, t), one qword each; then per vertex a normal (w: the flag word, 0x8000 = no kick) and a position
+    // (with w, the matrix's fourth column times it). Colour = min(vf12 * max(N.L0, 0) + vf13 * .. + vf14 * .. + vf15,
+    // vf29), alpha vf19.w, ST's q vf2.z, culled vertices sent with ADC, one XGKICK per run; output at TOP + 139, so a
+    // run carries at most 45 vertices.
+    namespace
+    {
+        constexpr uint32_t kWeaponEntry = 0x0050, kWeaponStart = 0x0E10, kWeaponEnd = 0x1078;
+        constexpr uint64_t kWeaponHash = 0xca3df6c86161be71ull;   // FNV of 0x0050..0x0058 then 0x0E10..0x1078
+    }
+
+    bool isWeaponProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration)
+    {
+        if (pc != kWeaponEntry || !vuCode)
+            return false;
+        thread_local uint64_t s_generation = ~0ull;
+        thread_local const uint8_t *s_code = nullptr;
+        thread_local bool s_match = false;
+        if (codeGeneration != s_generation || vuCode != s_code)
+        {
+            s_generation = codeGeneration;
+            s_code = vuCode;
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t a = kWeaponEntry; a < kWeaponEntry + 8u; ++a) h = (h ^ vuCode[a]) * 1099511628211ull;
+            for (uint32_t a = kWeaponStart; a < kWeaponEnd; ++a) h = (h ^ vuCode[a]) * 1099511628211ull;
+            s_match = h == kWeaponHash;
+        }
+        return s_match;
+    }
+
+    bool decodeWeaponBatch(const uint8_t *vuData, const VU1State &state, Batch &out)
+    {
+        const uint32_t top = state.top & 0x3FFu;
+        const uint32_t count = uint32_t(qw(vuData, top + 3u).i[0]) & uint32_t(state.vi[8]) & 0xFFFFu;
+        if (count == 0 || count > 45)
+            return false;
+        const uint32_t base = uint32_t(qw(vuData, 15u).i[2]) & 0xFFFFu;
+        if (base + 299u > 0x3FFu)
+            return false;
+        float m[4][4]; // m[row][column]
+        for (int c = 0; c < 4; ++c)
+        {
+            const Q col = qw(vuData, base + 296u + uint32_t(c));
+            for (int r = 0; r < 4; ++r)
+                m[r][c] = col.f[r];
+        }
+        const Split s = splitClip(m);
+        if (!s.ok)
+            return false;
+        out.camera = s.cam;
+        for (uint32_t k = 0; k < 4; ++k)
+            std::memcpy(&out.header[2 * k], vuData + ((top + k) & 0x3FFu) * 16u, 16);
+        out.vertices.clear();
+        out.vertices.reserve(count);
+        const uint32_t uvs = top + 4u, pairs = uvs + count;
+        for (uint32_t v = 0; v < count; ++v)
+        {
+            const Q uv = qw(vuData, uvs + v), n = qw(vuData, pairs + 2u * v), pos = qw(vuData, pairs + 2u * v + 1u);
+            Vertex vx{};
+            vx.uv[0] = uv.f[0];
+            vx.uv[1] = uv.f[1];
+            vx.noKick = (n.i[3] & 0x8000) != 0;
+            for (int r = 0; r < 3; ++r)
+            {
+                vx.pos[r] = s.sr[r][0] * pos.f[0] + s.sr[r][1] * pos.f[1] + s.sr[r][2] * pos.f[2] + s.t[r] * pos.f[3];
+                vx.normal[r] = (s.sr[r][0] * n.f[0] + s.sr[r][1] * n.f[1] + s.sr[r][2] * n.f[2]) / s.scale;
+            }
+            out.vertices.push_back(vx);
+        }
+        // the first light's direction (the x column of the light rows: N.L0 = row0.x * n.x + row1.x * n.y + row2.x * n.z)
+        // from bone space to view space, as for the characters
+        float l[3];
+        for (int r = 0; r < 3; ++r)
+            l[r] = (s.sr[r][0] * qw(vuData, base + 16u).f[0] + s.sr[r][1] * qw(vuData, base + 17u).f[0] +
+                    s.sr[r][2] * qw(vuData, base + 18u).f[0]) / s.scale;
+        const float len = std::sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+        for (int k = 0; k < 3; ++k)
+        {
+            out.light[k] = len > 1e-6f ? l[k] / len : 0.0f;
+            out.lightColor[k] = state.vf[12][k];
+            out.ambient[k] = state.vf[15][k];
+            out.maxColor[k] = state.vf[29][k];
+        }
+        return true;
+    }
+
     bool decodeCharacterBatch(const uint8_t *vuData, const VU1State &state, Batch &out)
     {
         const uint32_t top = state.top & 0x3FFu;
@@ -420,12 +510,23 @@ bool buildCharacter(const uint8_t *data, const VU1State &state, Kind, const ps2x
     return ps2x::native::buildCharacterPacket(data, state, packet, clip) &&
            packet.size() == (4u + 3u * batch.vertices.size()) * 16u;
 }
+bool matchWeapon(const uint8_t *code, uint32_t pc, uint64_t generation, Kind &kind)
+{
+    if (!ps2x::native::isWeaponProgram(code, pc, generation)) return false;
+    kind = Kind::Weapon;
+    return true;
+}
+bool decodeWeapon(const uint8_t *data, const VU1State &state, Kind, ps2x::native::Batch &out)
+{
+    return ps2x::native::decodeWeaponBatch(data, state, out);
+}
 } // namespace
 
 void install()
 {
     ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter});
     ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch});
+    ps2x::native::registerProgramDecoder({&matchWeapon, &decodeWeapon});
 }
 } // namespace dw5xl::native_decoders
 

@@ -1678,6 +1678,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // from part of the characters, so shadows came and went. Until the scene buffer has been seen cleared (or when
     // it is not cleared for 4 fields), a field change still starts a frame.
     const bool character = mesh && mesh->kind == native::Kind::Character;
+    // issue 110 step 3: weapons are lit, shaded and receive shadows as the characters carrying them
+    const bool characterLike = character || (mesh && mesh->kind == native::Kind::Weapon);
     for (native::Scene::GameFrame record; native::Scene::popGameFrame(record);)   // A2: arrived in stream order
     {
         m_previousGameFrame = m_gameFrame;
@@ -2061,7 +2063,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Phase 3: the world programs light the vertex's own colour (flag 18: that colour comes in place of the output).
     // Props (trees, fences) are not lit by their program: they keep their output colours.
     const bool lightable = mesh && mesh->kind != native::Kind::Prop;
-    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !character && lightable;
+    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !characterLike && lightable;
     if (native::Scene::perPixelLighting() && s.prim.iip && lightable)
     {
         flags |= 1u << 16;
@@ -2095,11 +2097,11 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     }
     const uint32_t csel = (c.alpha >> 4) & 3u;
     flags |= csel << 13;
-    // Shadows: characters, buildings, trees and fences cast them (the terrain only receives: the ground pass).
+    // Shadows: characters, their weapons, buildings, trees and fences cast them (the terrain only receives: the ground pass).
     // Characters receive them while drawn; the world drawn before the first character gets them from the ground
     // pass, the world drawn after it (flag 19) as the ground does.
     const bool shadowsOn = mesh && native::Scene::shadows();
-    if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (character ? 0u : 1u << 19);
+    if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (characterLike ? 0u : 1u << 19);
     if ((flags & 1u) && !(flags & (1u << 24)) && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
     st.flags = flags;
     st.alphaRef = aref;

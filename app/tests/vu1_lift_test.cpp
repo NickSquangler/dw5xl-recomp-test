@@ -852,6 +852,171 @@ void worldCheck(const std::string &prefix, int count)
     require(pass, "world decode matches the programs");
 }
 
+// Issue 110 step 3: the weapons program (entry 0x0050: spears and swords the characters carry) decoded from captured
+// runs (an F11 bundle or one file per run) and checked against what it sends: every run of the program decoded, one
+// decoded vertex per vertex sent, every drawn vertex's screen position within 0.5 PS2 pixel and its Z within 1.
+void weaponCheck(const std::string &prefix, int count)
+{
+    const bool bundle = prefix.size() > 7 && prefix.compare(prefix.size() - 7, 7, ".bundle") == 0;
+    std::ifstream bundleFile;
+    if (bundle) bundleFile.open(prefix, std::ios::binary);
+    std::vector<uint8_t> code;
+    long programRuns = 0, decodedRuns = 0, refused = 0, mismatched = 0, vertices = 0, within = 0, zWithin = 0, culled = 0;
+    long colorWithin = 0, colorVertices = 0;
+    double worst = 0, zWorst = 0;
+    int colorWorst = 0, shown = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        std::vector<uint8_t> image, stateBytes;
+        if (bundle)
+        {
+            char head[32];
+            if (!bundleFile.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+            uint32_t sizes[3];
+            std::memcpy(sizes, head + 20, 12);
+            if (head[17]) { code.resize(sizes[0]); bundleFile.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+            image.resize(sizes[1]);
+            stateBytes.resize(sizes[2]);
+            bundleFile.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+            if (!bundleFile.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        }
+        else
+        {
+            const std::string stem = prefix + "." + std::to_string(capture);
+            try
+            {
+                code = loadFile(stem + ".code");
+                image = loadFile(stem + ".data");
+                stateBytes = loadFile(stem + ".state");
+            }
+            catch (const std::exception &)
+            {
+                break;
+            }
+        }
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        if (!ps2x::native::isWeaponProgram(code.data(), initial.pc, uint64_t(capture) + 1u))
+            continue;
+        ++programRuns;
+        ps2x::native::Batch batch;
+        if (!ps2x::native::decodeWeaponBatch(image.data(), initial, batch))
+        {
+            ++refused;
+            continue;
+        }
+        PS2Runtime rt;
+        require(rt.memory().initialize(), "memory init");
+        std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+        uint8_t *data = rt.memory().getVU1Data();
+        std::memcpy(data, image.data(), 16384);
+        std::vector<uint8_t> gif;
+        auto &vu = rt.vu1();
+        vu.state() = initial;
+        vl::LiftAccess::captureGifForTest(vu, &gif);
+        vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), initial.pc, initial.top, initial.itop, 100000);
+        vl::LiftAccess::captureGifForTest(vu, nullptr);
+        struct Sent { int x, y; uint32_t z; bool adc; uint32_t rgba[4]; };
+        std::vector<Sent> sent;
+        uint32_t rgba[4] = {};
+        size_t off = 0;
+        while (off + 4 <= gif.size())
+        {
+            uint32_t size = 0;
+            std::memcpy(&size, gif.data() + off, 4);
+            off += 4;
+            const uint8_t *pk = gif.data() + off;
+            size_t p = 0;
+            while (p + 16 <= size)
+            {
+                uint64_t lo = 0, hi = 0;
+                std::memcpy(&lo, pk + p, 8);
+                std::memcpy(&hi, pk + p + 8, 8);
+                p += 16;
+                const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+                const uint32_t flg = uint32_t((lo >> 58) & 3);
+                if (flg != 0)
+                {
+                    p += flg == 1 ? ((nloop * nreg + 1) / 2) * 16 : nloop * 16;
+                    if ((lo >> 15) & 1) break;
+                    continue;
+                }
+                for (uint32_t l = 0; l < nloop; ++l)
+                    for (uint32_t r = 0; r < nreg; ++r, p += 16)
+                    {
+                        const uint32_t reg = uint32_t((hi >> (4 * r)) & 15);
+                        if (reg == 1)
+                            std::memcpy(rgba, pk + p, 16);
+                        else if (reg == 4 || reg == 0xC)
+                        {
+                            uint32_t w[4];
+                            std::memcpy(w, pk + p, 16);
+                            Sent v{int(w[0] & 0xFFFF), int(w[1] & 0xFFFF), (w[2] >> 4) & 0xFFFFFFu, reg == 0xC || ((w[3] >> 15) & 1) != 0, {}};
+                            std::memcpy(v.rgba, rgba, 16);
+                            sent.push_back(v);
+                        }
+                    }
+                if ((lo >> 15) & 1)
+                    break;
+            }
+            off += size;
+        }
+        if (sent.size() != batch.vertices.size())
+        {
+            ++mismatched;
+            if (shown++ < 5)
+                std::cout << "run " << capture << ": " << batch.vertices.size() << " decoded vertices, " << sent.size() << " sent\n";
+            continue;
+        }
+        ++decodedRuns;
+        const ps2x::native::Camera &c = batch.camera;
+        for (size_t i = 0; i < sent.size(); ++i)
+        {
+            const auto &v = batch.vertices[i];
+            if (v.noKick != sent[i].adc && sent[i].adc == false)
+                ++mismatched;   // a vertex the program draws that the decode marks as a strip start
+            if (sent[i].adc || !(v.pos[2] > 1e-3f))
+            {
+                ++culled;   // not drawn (the program culled it, or it is behind the camera)
+                continue;
+            }
+            const double x = (c.fx * v.pos[0] / v.pos[2] + c.cx) * 16.0, y = (c.fy * v.pos[1] / v.pos[2] + c.cy) * 16.0;
+            auto wrap = [](double e) { return std::fabs(std::fmod(e + 32768.0 + 655360.0, 65536.0) - 32768.0); };
+            const double err = std::max(wrap(x - sent[i].x), wrap(y - sent[i].y)) / 16.0;
+            const double zerr = std::fabs(double(c.za) + double(c.zb) / v.pos[2] - double(sent[i].z));
+            ++vertices;
+            within += err <= 0.5;
+            zWithin += zerr <= 1.0;
+            worst = std::max(worst, err);
+            zWorst = std::max(zWorst, zerr);
+            if (err > 0.5 && shown++ < 5)
+                std::cout << "run " << capture << " vertex " << i << ": " << err << " px off\n";
+            // informative: the program's first light (the one the native renderer relights with) against the colour sent
+            const float nl = std::max(0.0f, v.normal[0] * batch.light[0] + v.normal[1] * batch.light[1] + v.normal[2] * batch.light[2]);
+            int d = 0;
+            for (int k = 0; k < 3; ++k)
+            {
+                const float pred = std::min(batch.lightColor[k] * nl + batch.ambient[k], batch.maxColor[k]);
+                d = std::max(d, std::abs(int(std::lround(pred)) - int(sent[i].rgba[k])));
+            }
+            ++colorVertices;
+            colorWithin += d <= 2;
+            colorWorst = std::max(colorWorst, d);
+        }
+    }
+    std::cout << "weapons decode: " << programRuns << " runs of the program, " << decodedRuns << " decoded, " << refused
+              << " not decodable, " << mismatched << " vertex count/strip mismatches; " << culled << " vertices culled or behind the camera\n";
+    std::cout << "  position: " << within << "/" << vertices << " drawn vertices within 0.5 px, worst " << worst << " px\n";
+    std::cout << "  depth: " << zWithin << "/" << vertices << " within 1, worst " << zWorst << "\n";
+    std::cout << "  colour from the first light (informative): " << colorWithin << "/" << colorVertices << " within 2, worst "
+              << colorWorst << "\n";
+    const bool pass = programRuns > 0 && decodedRuns == programRuns && mismatched == 0 && vertices > 0 && within == vertices &&
+                      zWithin == vertices;
+    std::cout << (pass ? "PASS" : "FAIL") << " (spec: every run decoded, all drawn vertices within 0.5 px, Z within 1)\n";
+    require(pass, "weapons decode matches the program");
+}
+
 // Issue 103 step 5 (DW5XL-DEBUG): what skipping the natively drawn VU1 runs would change, from a capture of every run
 // of a few fields in order (F11 scene capture, PS2X_VU1_RUN_CAPTURE files). Each run is executed as captured (the
 // game) and again in a "skip world": runs a decoder takes are not executed, every other run starts from the VU1
@@ -1514,6 +1679,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "worldcheck")
         {
             worldCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "weaponcheck")
+        {
+            weaponCheck(argv[2], std::atoi(argv[3]));
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "skipcheck")
