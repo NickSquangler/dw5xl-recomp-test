@@ -2742,7 +2742,17 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     Impl::Surface *found = nullptr;
     for (Impl::Surface &c : impl.surfaces)
         if (c.fbp == t.fbp && c.fbw == t.fbw && c.fpsm == t.fpsm) found = &c;
-    if (found) ph = std::max(ph, found->ph);
+    // Issue 109: a picture keeps the rows it had, except when its Z buffer moves to another address: it is made anew
+    // then (below), and its height is the rows drawn now. (DW5's menus draw 448 rows, its battle 224 with Z directly
+    // after them: a picture that kept 448 rows lay over the battle's textures, and each draw using them asked for a
+    // write-back.) That one pass still tells paraLLEl-GS about the old rows, which the old picture is written back to.
+    uint32_t passPh = ph;
+    if (found)
+    {
+        const bool zMoved = t.zbp != ~0u && found->zbp != ~0u && (t.zbp != found->zbp || t.zpsm != found->zpsm);
+        passPh = std::max(ph, found->ph);
+        if (!zMoved) ph = passPh;
+    }
     if (!found)
     {
         impl.surfaces.emplace_back();
@@ -2750,7 +2760,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         found->fbp = t.fbp; found->fbw = t.fbw; found->fpsm = t.fpsm;
     }
     Impl::Surface &s = *found;
-    gs.native_draw(t.fbp, t.fbw, t.fpsm, t.zbp, t.zpsm, 0, 0, pw - 1u, ph - 1u,
+    gs.native_draw(t.fbp, t.fbw, t.fpsm, t.zbp, t.zpsm, 0, 0, pw - 1u, passPh - 1u,
                    [&](const ParallelGS::GSInterface::NativePass &pass) {
         CommandBuffer &cmd = *pass.cmd;
         const uint32_t samples = 1u << (pass.sampling_rate_x_log2 + pass.sampling_rate_y_log2);

@@ -2096,6 +2096,82 @@ void writeBackReasonChecks()
     }
 }
 
+// Issue 109 step 1: a picture's height follows what the game draws. DW5's menus draw 448 rows into the main buffer
+// (Z after them); the battle draws 224 rows with its Z buffer directly after those and its textures after that. The
+// picture made anew for the battle's Z address must not keep the menus' height: its lower half would lie over the
+// textures, and every draw using them would ask for a write-back (1754 in the run of 2026-12-15). Here: 128 rows
+// with Z at page 16, then 64 rows with Z at page 8 (directly after them), then a sprite textured from page 20, which
+// is after the 64-row picture (pages 0..15) but inside a 128-row one (colour 0..15, Z 8..23). No picture may be
+// written back for the texture, and the texels and the rest of the picture must be exact.
+void pictureHeightChecks()
+{
+    using C = ps2x::native::Counters;
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fb = 0, zMenu = 16, zBattle = 8, texPage = 20;   // pages
+    const auto sprite = [&](uint32_t zbp, float x0, float y0, float x1, float y1, uint8_t grey) {
+        GSPrimitiveBatch p{};
+        p.state = drawState(fb, zbp);
+        p.state.context.test = (1ull << 16) | (1ull << 17);   // Z test on, always passes (the Z buffer moves)
+        p.state.prim.type = GS_PRIM_SPRITE;
+        p.vertexCount = 2;
+        p.vertices[0] = gsVertex({x0, y0, 0, grey, grey, grey, 128});
+        p.vertices[1] = gsVertex({x1, y1, 0, grey, grey, grey, 128});
+        return p;
+    };
+    // the menus: 128 rows
+    b.Submit(sprite(zMenu, 0, 0, 256, 128, 200));
+    b.Flush();
+    // the battle's texture is loaded (64x64 CT32 at page 20; the menus' picture reaches VRAM first: it lies over it)
+    std::vector<uint32_t> texels(64 * 64);
+    for (uint32_t y = 0; y < 64; ++y)
+        for (uint32_t x = 0; x < 64; ++x)
+            texels[y * 64 + x] = 0x80000000u | ((x * 4u) & 0xFFu) | (((y * 4u) & 0xFFu) << 8) | (0x40u << 16);
+    GSTransferCommand c{};
+    c.bitbltbuf.dbp = texPage * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+    c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+    b.BeginTransfer(c);
+    b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+    // the battle: 64 rows, Z directly after them
+    b.Submit(sprite(zBattle, 0, 0, 256, 64, 100));
+    b.Flush();
+    auto &n = ps2x::native::counters();
+    const uint64_t textureBefore = n.writeBacks[C::WbTexture].load(), storesBefore = n.pictureStores.load();
+    // a draw of the battle with its texture, 1:1
+    GSPrimitiveBatch p = sprite(zBattle, 32, 0, 96, 64, 128);
+    p.state.prim.tme = true;
+    p.state.prim.fst = true;
+    p.state.context.tex0.tbp0 = texPage * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+    p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tfx = 1;
+    p.vertices[0].u = 0; p.vertices[0].v = 0; p.vertices[1].u = 64 * 16; p.vertices[1].v = 64 * 16;
+    b.Submit(p);
+    b.Flush();
+    const uint64_t asked = n.writeBacks[C::WbTexture].load() - textureBefore;
+    const uint64_t stores = n.pictureStores.load() - storesBefore;
+    uint32_t texelsOff = 0, restOff = 0;
+    for (uint32_t y = 0; y < 64; y += 3)
+        for (uint32_t x = 0; x < 256; x += 3)
+        {
+            const uint32_t got = b.ReadVram(0, fb * 32u, 4, x, y) & 0xFFFFFFu;
+            const bool inside = x >= 32u && x < 96u;
+            const uint32_t want = inside ? texels[y * 64u + (x - 32u)] & 0xFFFFFFu : 0x646464u;
+            if (got != want) ++(inside ? texelsOff : restOff);
+        }
+    std::printf("picture height (issue 109): a texture after the rows drawn asked for %llu write-backs "
+                "(%llu pictures written back); %u texels and %u other pixels differ\n",
+                (unsigned long long)asked, (unsigned long long)stores, texelsOff, restOff);
+    CHECK(asked == 0u);
+    CHECK(stores == 0u);
+    CHECK(texelsOff == 0u);
+    CHECK(restOff == 0u);
+}
+
 // Specular highlights: a character with a flat grey texture (every texel 128: modulate keeps the lit colour) and a
 // shine map. The light is placed so that at one pixel the half vector is the normal (N.H = 1): there the highlight
 // must add specularMax * map * N.L * light colour / 128 (within 1); a map of 0, SPECULAR off, or a light behind the
@@ -2688,6 +2764,7 @@ int main()
         lineChecks();
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
+        pictureHeightChecks();     // issue 109 step 1
         pipelineChecks();   // issue 103 (A4)
         uiLayerChecks();
         taaChecks();
