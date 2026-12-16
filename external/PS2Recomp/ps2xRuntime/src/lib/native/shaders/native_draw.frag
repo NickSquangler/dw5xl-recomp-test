@@ -372,8 +372,14 @@ void main()
 				float kg = (rough + 1.0) * (rough + 1.0) / 8.0;
 				float G = 1.0 / ((nv * (1.0 - kg) + kg) * (specLit * (1.0 - kg) + kg));   // G / (NV NL), NL = specLit
 				vec3 F0 = mix(vec3(0.04), albedo, metal);
-				vec3 F = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);
-				vec3 spec = D * G * F * 0.25 * specLit * 3.14159265 * (strength / 0.35);
+				// owner 2026-12-16 (issue 120, faint sheen): rough non-metals (cloth, fur: roughness 0.8 and up) flared
+				// like metal at glancing angles (plain Schlick reaches 1 there). For them the grazing Fresnel is capped
+				// at max(1 - roughness, F0) (Lagarde's roughness-aware Schlick) and the highlight kept at a quarter;
+				// roughness 0.6 and below (leather, skin, hair, lacquer) and metal are unchanged.
+				const float sheen = smoothstep(0.6, 0.8, rough) * (1.0 - metal);
+				vec3 Fmax = mix(vec3(1.0), max(vec3(1.0 - rough), F0), sheen);
+				vec3 F = F0 + (Fmax - F0) * pow(1.0 - vh, 5.0);
+				vec3 spec = D * G * F * 0.25 * specLit * 3.14159265 * (strength / 0.35) * mix(1.0, 0.25, sheen);
 				c.rgb *= 1.0 - 0.08 * metal;   // metal keeps most of the game's diffuse light (its look wins: spec 118)
 				c.rgb = min(c.rgb + spec * 255.0 * (ST.light_color.rgb / 128.0), 255.0);
 				shineMap = vec4(mix(0.25, 1.0, metal) * (1.0 - rough), 0.0, 0.0, 1.0 - rough);   // for the reflections
