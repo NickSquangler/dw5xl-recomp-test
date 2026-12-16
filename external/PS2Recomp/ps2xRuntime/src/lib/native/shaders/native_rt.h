@@ -24,11 +24,22 @@ struct CasterState   // NativeRenderer::CasterState (native_shadow.frag)
 };
 layout(std430, set = 0, binding = 10) readonly buffer RtStates { CasterState s[]; } rt_states;
 layout(std430, set = 0, binding = 11) readonly buffer VRAM { uint data[]; } vram;
+// the shiny pixels the draws recorded (native_draw.frag, flag 26), one per picture pixel: x the view-space normal
+// (octahedral, snorm 2x16), y its view depth (float), z tint rgb and reflectivity (unorm 4x8), w bit 31 recorded,
+// bits 24-30 sharpness, 0-23 the frame number
+layout(std430, set = 0, binding = 12) readonly buffer RtReflect { uvec4 r[]; } rt_reflect;
 #include "native_texel.h"
 
 // the passes (rt_info.w)
 const uint kRtShadowTrace = 0u, kRtShadowApply = 1u, kRtAoTrace = 2u, kRtAoApply = 3u, kRtBounceTrace = 4u,
-           kRtBounceApply = 5u, kRtReflect = 6u;
+           kRtBounceApply = 5u, kRtReflectTrace = 6u, kRtReflectApply = 7u;
+
+vec3 rt_oct_decode(vec2 e)
+{
+	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+	if (n.z < 0.0) n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	return normalize(n);
+}
 
 int rt_wrap(int v, uint mode, int size, uint region)   // GS wrap modes (as native_draw.frag)
 {

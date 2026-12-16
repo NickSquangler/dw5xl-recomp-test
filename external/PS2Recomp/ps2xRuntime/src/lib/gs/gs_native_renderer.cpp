@@ -45,8 +45,10 @@ struct DrawPush
     float scale[2];
     uint32_t pass;        // bit 0 blending pass, bit 1 the part that fails the alpha test
     uint32_t vramWords;
+    uint32_t reflect;     // issue 116: bit 31 record shiny pixels for the traced reflections, bits 0-23 the frame
+    uint32_t reflectWidth;
 };
-static_assert(sizeof(DrawPush) == 24, "DrawPush must match native_draw.vert/.frag");
+static_assert(sizeof(DrawPush) == 32, "DrawPush must match native_draw.vert/.frag");
 
 // The load/store shaders' push constants (native_common.h Registers).
 struct VramPush
@@ -184,8 +186,8 @@ ResourceLayout rtLayout()
 {
     ResourceLayout l = effectsLayout();
     l.sets[0].rtas_mask = 1u << 7;
-    l.sets[0].storage_buffer_mask |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
-    for (int i = 7; i < 12; ++i) l.sets[0].meta[i].array_size = 1;
+    l.sets[0].storage_buffer_mask |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
+    for (int i = 7; i < 13; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(RtPush);
     return l;
 }
@@ -234,9 +236,9 @@ ResourceLayout fragmentLayout()
     l.sets[0].sampler_mask = 0x21u;      // the HD replacements' sampler; 5: the shine maps' (trilinear)
     l.sets[0].sampled_image_mask = 2u | 0x40u;   // the shadow map; 6: the shadow cascades' atlas (issue 106)
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
-    l.sets[0].storage_buffer_mask = 0x18u;   // VRAM (texels, CLUTs), the draw states
+    l.sets[0].storage_buffer_mask = 0x18u | 0x80u;   // VRAM (texels, CLUTs), the draw states; 7: reflection records (116)
     l.sets[0].fp_mask = 3u | 0x40u;
-    for (int i = 0; i < 7; ++i) l.sets[0].meta[i].array_size = 1;
+    for (int i = 0; i < 8; ++i) l.sets[0].meta[i].array_size = 1;
     // set 1: every HD replacement a group uses, one array (bindless): a texture change does not split the draws
     l.sets[1].separate_image_mask = 1u;
     l.sets[1].fp_mask = 1u;
@@ -380,6 +382,7 @@ struct NativeRenderer::Impl
         cascadeSize = size; cascadeCols = cols; cascadeRows = rows;
     }
     BufferHandle scratch;
+    BufferHandle reflect;   // issue 116: the shiny pixels' records (16 bytes per picture pixel)
     BufferHandle viewStats;   // DW5XL-DEBUG issue 105: the effect view's counters (bound to every effect pass)
     ImageHandle color, depth, blank;   // blank: bound when a draw has no texture (the binding must be valid)
     SamplerHandle filtered[5];         // M2: trilinear HD-texture samplers with 1, 2, 4, 8, 16 anisotropic taps
@@ -574,6 +577,18 @@ struct NativeRenderer::Impl
             info.domain = BufferDomain::Device;
             info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             scratch = device.create_buffer(info);
+        }
+    }
+    void ensureReflect(VkDeviceSize bytes)
+    {
+        if (!reflect || reflect->get_create_info().size < bytes)
+        {
+            BufferCreateInfo info{};
+            info.size = std::max<VkDeviceSize>(bytes, 64u);
+            info.domain = BufferDomain::Device;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            info.misc = BUFFER_MISC_ZERO_INITIALIZE_BIT;
+            reflect = device.create_buffer(info);
         }
     }
     void createImages(Surface &s)
@@ -1830,6 +1845,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         // DW5XL-DEBUG issue 105: an effect view runs the passes whatever their settings
         const bool view = native::Scene::effectView() != native::Scene::EffectView::Off;
         const bool ao = native::Scene::ambientOcclusion() || view, gi = native::Scene::globalIllumination() || view;
+        const bool rtReflect = !view && native::Scene::specular() && native::Scene::rayTraced(native::Scene::RtReflections);
         // (issue 105 A2: occlusion and bounce light run later, after the whole 3D scene: only shadows need the group
         // to end here)
         if (!m_draws.empty() && shadows)
@@ -1849,7 +1865,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         const bool effectList = textures && textures->hasEffectLights();
         const bool lights = effectList && native::Scene::effectLights(), fire = effectList && native::Scene::fireLook() == 1;
         const bool sun = native::Scene::skyMode() == 1;   // issue 114: shafts and flare
-        if ((ao || gi || lights || fire || sun || rtShadows) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
+        if ((ao || gi || lights || fire || sun || rtShadows || rtReflect) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
         {
             m_fx = {};
             m_fx.armed = true;
@@ -1858,7 +1874,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             m_fx.rt = (rtShadows ? uint32_t(S::RtShadows) : 0u) |
                       (!view && ao && S::rayTraced(S::RtOcclusion) ? uint32_t(S::RtOcclusion) : 0u) |
                       (!view && gi && S::rayTraced(S::RtBounce) ? uint32_t(S::RtBounce) : 0u) |
-                      (lights && S::effectShadows() && S::rayTraced(S::RtLights) ? uint32_t(S::RtLights) : 0u);
+                      (lights && S::effectShadows() && S::rayTraced(S::RtLights) ? uint32_t(S::RtLights) : 0u) |
+                      (!view && S::specular() && S::rayTraced(S::RtReflections) ? uint32_t(S::RtReflections) : 0u);
             shadowLight(*mesh, m_fx.shadowLight);
             for (int k = 0; k < 3; ++k) m_fx.ambient[k] = mesh->ambient[k] / 255.0f;
             m_fx.fbp = c.frame.fbp; m_fx.fbw = c.frame.fbw; m_fx.fpsm = c.frame.psm;
@@ -2746,6 +2763,7 @@ void NativeRenderer::collectGpuTimes()
         n.gpuLightsNs += lightsNs;
         n.gpuRtBuildNs += fxNs(6, 7);   // issue 116
         n.gpuRtNs += fxNs(8, 9);
+        n.gpuRtReflectNs += fxNs(10, 11);
         if (m.effectsOnly)
         {
             m_gpuMarks.pop_front();
@@ -3287,6 +3305,8 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
         cmd.set_storage_buffer(0, 4, *impl.scratch);
         cmd.set_storage_buffer(0, 5, *impl.viewStats);
+        impl.ensureReflect(64u);
+        cmd.set_storage_buffer(0, 12, *impl.reflect);
         cmd.push_constants(&rp, 0, sizeof(rp));
         cmd.dispatch(gx, gy, 1u);
         Impl::barrierAll(cmd);
@@ -3432,6 +3452,28 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         }
         mark(3);
         ++m_stats.aoFrames;
+    }
+    if (rt & native::Scene::RtReflections)
+    {
+        // issue 116: the shiny pixels the draws recorded (shine maps) reflect what one ray along their mirror direction
+        // hits (the hit's light as the bounce light's: the game's light colour and ambient after the two planes)
+        mark(10);
+        float la[6] = {fx.lightColor[0], fx.lightColor[1], fx.lightColor[2], fx.ambient[0], fx.ambient[1], fx.ambient[2]};
+        std::memcpy(cmd.update_buffer(*impl.scratch, VkDeviceSize(s.W) * s.H * 8u, sizeof(la)), la, sizeof(la));
+        Impl::barrierAll(cmd);
+        static const float s_strength = [] {   // PS2X_REFLECT_STRENGTH: at most this share of the reflected light
+            const char *e = std::getenv("PS2X_REFLECT_STRENGTH");
+            const float v = e ? float(std::atof(e)) : 0.6f;
+            return v >= 0.0f && v <= 4.0f ? v : 0.6f;
+        }();
+        ApplyPush rp = ap;
+        rp.giRadius = 3000.0f;
+        rp.giStrength = s_strength;
+        static const bool s_view = [] { const char *e = std::getenv("PS2X_RT_VIEW"); return e && std::strcmp(e, "reflections") == 0; }();
+        rtPass(impl.rt, 6u, 1u, rp);
+        rtPass(impl.rt, 7u, 1u | (s_view ? 0x200u : 0u), rp);   // DW5XL-DEBUG PS2X_RT_VIEW=reflections
+        mark(11);
+        ++native::counters().rtPasses[4];
     }
     if (fx.sun && fx.view == 0)
     {
@@ -3889,6 +3931,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         rp.store_attachments = 1u;
         rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
         rp.render_area = {{0, 0}, {s.W, s.H}};
+        // issue 116: shine-mapped draws record their pixels when the reflections are traced
+        impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u);
+        const uint32_t reflectBits = impl.rtCapable && native::Scene::specular() && native::Scene::rayTraced(native::Scene::RtReflections)
+                                         ? 0x80000000u | (uint32_t(m_frameSeq) & 0xFFFFFFu) : 0u;
         cmd.begin_render_pass(rp);
         cmd.set_opaque_state();
         cmd.set_specialization_constant_mask(0);
@@ -3928,6 +3974,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_bindless(1, hdSet);
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);
+            cmd.set_storage_buffer(0, 7, *impl.reflect);
             ++m_stats.runs;
             const bool depth = t.zbp != ~0u;
             // One part of the run: colour (blended or not), then alpha where blending keeps it out of the first
@@ -3978,6 +4025,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
+                push.reflect = reflectBits;
+                push.reflectWidth = s.W;
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
                 const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
@@ -4038,6 +4087,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 cmd.set_bindless(1, hdSet);
                 cmd.set_storage_buffer(0, 3, *pass.vram);
                 cmd.set_storage_buffer(0, 4, *states);
+                cmd.set_storage_buffer(0, 7, *impl.reflect);
                 DrawPush push{};
                 push.offset[0] = 0.5f / kx;
                 push.offset[1] = 0.5f / ky;

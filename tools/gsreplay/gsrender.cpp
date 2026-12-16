@@ -514,13 +514,14 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
                         if (ps2x::native::Scene::rayTracing())   // issue 116
                             std::printf("  rt: %s, scenes %llu (triangles %llu, draws %llu), empty %llu, passes shadows/occlusion/lights/bounce %llu/%llu/%llu/%llu, "
-                                        "build %.3f ms, shadows %.3f ms\n",
+                                        "build %.3f ms, shadows %.3f ms, reflections %llu passes %.3f ms\n",
                                         ps2x::native::Scene::rayTracingSupported() ? "available" : "not available",
                                         (unsigned long long)n.rtScenes.load(), (unsigned long long)n.rtTriangles.load(),
                                         (unsigned long long)n.rtBatches.load(), (unsigned long long)n.rtEmpty.load(),
                                         (unsigned long long)n.rtPasses[0].load(), (unsigned long long)n.rtPasses[1].load(),
                                         (unsigned long long)n.rtPasses[2].load(), (unsigned long long)n.rtPasses[3].load(),
-                                        n.gpuRtBuildNs.load() / 1e6, n.gpuRtNs.load() / 1e6);
+                                        n.gpuRtBuildNs.load() / 1e6, n.gpuRtNs.load() / 1e6,
+                                        (unsigned long long)n.rtPasses[4].load(), n.gpuRtReflectNs.load() / 1e6);
                         if (n.skyDraws.load() || n.skyPasses.load())   // issue 114
                             std::printf("  sky: game sky draws left out %llu, sky passes %llu (with the world's rotation %llu), sun passes %llu\n",
                                         (unsigned long long)n.skyDraws.load(), (unsigned long long)n.skyPasses.load(),

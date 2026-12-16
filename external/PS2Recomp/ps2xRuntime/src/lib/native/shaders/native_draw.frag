@@ -83,7 +83,19 @@ layout(push_constant) uniform Registers
 	uint pass;          // bit 0: blending pass (colour, the blend factor in alpha); bit 1: the part that FAILS the
 	                    // alpha test (AFAIL modes), else the part that passes
 	uint vram_words;    // words per VRAM copy
+	uint reflect;       // issue 116: bit 31 record shiny pixels (flag 26) for the traced reflections, bits 0-23 the frame
+	uint reflect_width; // the picture's width (the records' row length)
 } registers;
+// issue 116: one record per picture pixel (native_rt.h rt_reflect)
+layout(std430, set = 0, binding = 7) writeonly buffer Reflect { uvec4 r[]; } reflectRecords;
+
+vec2 oct_encode(vec3 n)
+{
+	n /= abs(n.x) + abs(n.y) + abs(n.z);
+	vec2 e = n.xy;
+	if (n.z < 0.0) e = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	return e;
+}
 
 layout(location = 0) out vec4 FragColor;
 
@@ -236,6 +248,8 @@ void main()
 			cv.rgb = floor(min(ST.light_color.rgb * nl + ST.ambient.rgb, ST.max_color.rgb) + 0.5);
 	}
 	vec4 c = cv;
+	vec4 shineMap = vec4(0.0);   // issue 116: the shine map's value and the texel, for the reflection record
+	vec3 shineTexel = vec3(0.0);
 	if (flag(0))
 	{
 		// As paraLLEl-GS's ubershader (sample_texture): coordinates in the PS2 texture's texels, clamped to the
@@ -319,6 +333,8 @@ void main()
 			float e = 8.0 * exp2(2.0 * m.a);
 			vec3 h = normalize(normalize(ST.light.xyz) - normalize(vView));
 			float k = float(ST.pad2[1] >> 16u) / 65535.0 * m.r * pow(max(dot(specN, h), 0.0), e) * specLit;
+			shineMap = m;
+			shineTexel = ct.rgb;
 			c.rgb = min(c.rgb + k * 255.0 * (ST.light_color.rgb / 128.0) * (ct.rgb / 128.0), 255.0);
 		}
 	}
@@ -353,6 +369,17 @@ void main()
 	}
 	else if ((registers.pass & 2u) != 0u)
 		discard;
+
+	// issue 116: a shiny pixel (shine map, a normal) that is drawn: recorded for the traced reflections (a pixel
+	// drawn over later, or hidden by the depth test, is told apart there by its depth)
+	if ((registers.reflect & 0x80000000u) != 0u && flag(26) && (registers.pass & 2u) == 0u && shineMap.r > 0.0 &&
+	    dot(specN, specN) > 0.5)
+	{
+		const uint i = uint(gl_FragCoord.y) * registers.reflect_width + uint(gl_FragCoord.x);
+		reflectRecords.r[i] = uvec4(packSnorm2x16(oct_encode(specN)), floatBitsToUint(vView.z),
+		                            packUnorm4x8(vec4(shineTexel / 255.0, clamp(shineMap.r, 0.0, 1.0))),
+		                            0x80000000u | (uint(clamp(shineMap.a, 0.0, 1.0) * 127.0) << 24u) | (registers.reflect & 0xFFFFFFu));
+	}
 
 	float stored_alpha = flag(10) ? float(uint(c.a) | 0x80u) : c.a;
 	if ((registers.pass & 1u) != 0u)

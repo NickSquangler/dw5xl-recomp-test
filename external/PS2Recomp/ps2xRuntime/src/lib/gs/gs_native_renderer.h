@@ -171,7 +171,8 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
         // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
         // its own (no group around it: a picture read, a frame's end, a write-back)
-        Vulkan::QueryPoolHandle fx[10];  // issue 112: fx[4], fx[5] around the effect lights; issue 116: fx[6], fx[7]
+        Vulkan::QueryPoolHandle fx[12];  // (10, 11: around the traced reflections)
+         // issue 112: fx[4], fx[5] around the effect lights; issue 116: fx[6], fx[7]
                                          // around the ray-tracing scene's build, fx[8], fx[9] around the traced shadows
         bool effectsOnly = false;
     };

@@ -173,7 +173,7 @@ namespace ps2x::native
         std::atomic<uint64_t> skyDraws{0}, skyPasses{0}, skyWithRotation{0}, sunPasses{0};
         // issue 116: ray-tracing scenes built, their triangles and decoded batches, the frames' traced passes by effect
         // (shadows, occlusion, lights, bounce, reflections), scenes missing (RT on but nothing to trace), GPU time
-        std::atomic<uint64_t> rtScenes{0}, rtTriangles{0}, rtBatches{0}, rtPasses[5] = {}, rtEmpty{0}, gpuRtBuildNs{0}, gpuRtNs{0};
+        std::atomic<uint64_t> rtScenes{0}, rtTriangles{0}, rtBatches{0}, rtPasses[5] = {}, rtEmpty{0}, gpuRtBuildNs{0}, gpuRtNs{0}, gpuRtReflectNs{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget

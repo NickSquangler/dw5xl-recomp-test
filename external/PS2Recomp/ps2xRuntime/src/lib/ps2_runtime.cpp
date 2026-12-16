@@ -901,18 +901,21 @@ namespace ps2x_dev
                                                      n.gpuRtBuildNs.load()};
                             uint64_t d[9];
                             for (int i = 0; i < 9; ++i) { d[i] = cur[i] - s_rt[i]; s_rt[i] = cur[i]; }
-                            static uint64_t s_rtShadowNs = 0;
+                            static uint64_t s_rtShadowNs = 0, s_rtReflect = 0, s_rtReflectNs = 0;
+                            const uint64_t reflect = n.rtPasses[4].load() - s_rtReflect, reflectNs = n.gpuRtReflectNs.load() - s_rtReflectNs;
+                            s_rtReflect += reflect; s_rtReflectNs += reflectNs;
                             const uint64_t shadowNs = n.gpuRtNs.load() - s_rtShadowNs;
                             s_rtShadowNs += shadowNs;
                             const double scenes = double(std::max<uint64_t>(d[0], 1));
                             std::fprintf(stderr, "[native:rt] tick=%llu %s scenes=%llu triangles/scene=%.0f draws/scene=%.0f empty=%llu "
-                                         "passes shadows/occlusion/lights/bounce=%llu/%llu/%llu/%llu ms/frame build=%.3f shadows=%.3f\n",
+                                         "passes shadows/occlusion/lights/bounce=%llu/%llu/%llu/%llu ms/frame build=%.3f shadows=%.3f reflections=%.3f (passes %llu)\n",
                                          static_cast<unsigned long long>(tick),
                                          ps2x::native::Scene::rayTracingSupported() ? "available" : "not-available",
                                          static_cast<unsigned long long>(d[0]), double(d[1]) / scenes, double(d[2]) / scenes,
                                          static_cast<unsigned long long>(d[3]), static_cast<unsigned long long>(d[4]),
                                          static_cast<unsigned long long>(d[5]), static_cast<unsigned long long>(d[6]),
-                                         static_cast<unsigned long long>(d[7]), d[8] / 1e6 / double(perFrame), shadowNs / 1e6 / double(perFrame));
+                                         static_cast<unsigned long long>(d[7]), d[8] / 1e6 / double(perFrame), shadowNs / 1e6 / double(perFrame),
+                                         reflectNs / 1e6 / double(perFrame), static_cast<unsigned long long>(reflect));
                         }
                         // issue 106: SHADOW QUALITY, the last frame's maps (view units per texel, caster triangles), casters
                         // no map drew (in the view / beyond the last cascade, totals), how the cascades snapped (totals),
