@@ -44,6 +44,8 @@ public:
     Add add(const GSNativeDraw &draw, GSTextureReplacer *textures);
     // Scene pass (issue 101 phase 3): any GS triangle or sprite, as the GS got it.
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
+    // Issue 109 step 4b: consecutive plain primitives with the same state, together (one state's checks once).
+    Add add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any() || m_fx.alone; }

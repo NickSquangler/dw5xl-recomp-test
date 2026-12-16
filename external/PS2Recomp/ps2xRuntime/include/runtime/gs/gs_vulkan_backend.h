@@ -41,6 +41,9 @@ public:
     uint32_t GetAASamples() const override;
     // Issue 101: batches drawn natively so far (tests, stats).
     uint64_t NativeDrawCount() const;
+    // Issue 109 step 4b: plain triangles with the same state collected and handed to the native renderer together
+    // (default on; PS2X_PLAIN_RUNS=0 off). Tests switch it to compare both ways.
+    static void SetPlainRuns(bool on);
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

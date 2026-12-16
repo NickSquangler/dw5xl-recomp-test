@@ -56,13 +56,15 @@ enum Phase : unsigned
     NativeAdd,        // new renderer: taking a draw (triangles, state, texture lookup)
     NativeFlush,      // new renderer: drawing its queue (groups, command recording, effects, submit)
     NativeWriteBack,  // new renderer: pictures written back to VRAM, uploads into its pictures
-    TexMemory,        // texture replacement: watching uploads and draws (hashing)
+    TexMemory,        // texture replacement: watching draws (which textures they use)
     PgsRegisters,     // paraLLEl-GS: register writes outside its draws (palette loads, transfers)
     PgsUpload,        // paraLLEl-GS: image data into its VRAM, reads from it
     PgsDraw,          // paraLLEl-GS: draws it was handed
     PgsFlush,         // paraLLEl-GS: flushing its work to the GPU
     Present,          // field scanouts and pictures for the window
     ShadowSetup,      // new renderer, once a frame at its first character: casters moved, shadow cascades fitted
+    NativeDecode,     // a decoded character's GS packet read again by the GS front end (its triangles for the renderer)
+    TexUpload,        // texture replacement: watching uploads and transfers (hashing the uploaded data)
     PhaseCount
 };
 

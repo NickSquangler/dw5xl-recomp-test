@@ -299,8 +299,7 @@ struct GSVulkanBackend::Impl
     // keepShown (issue 101 M1): for calls that do not read VRAM (present, flush, finish): the picture the window
     // shows stays on the GPU only.
     // reason (issue 103 A2): who would read the pictures written back (native::Counters::WriteBack)
-    std::unique_lock<std::mutex> access(bool flush = true, bool keepShown = false,
-                                        uint32_t reason = ps2x::native::Counters::WbOther)
+    std::unique_lock<std::mutex> lockDevice()
     {
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
@@ -311,8 +310,84 @@ struct GSVulkanBackend::Impl
         }
         Util::register_thread_index(0);
         ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
+        return lock;
+    }
+    std::unique_lock<std::mutex> access(bool flush = true, bool keepShown = false,
+                                        uint32_t reason = ps2x::native::Counters::WbOther)
+    {
+        auto lock = lockDevice();
+        handOverPlain();   // issue 109 step 4b: collected triangles come before anything else
         if (flush) syncNative(keepShown, reason);   // issue 101: queued native draws and their pictures come before anything else
         return lock;
+    }
+    // Issue 109 step 4b: consecutive plain triangles whose whole state is the same are collected here and given to the
+    // native renderer together, so its per-draw checks (state, texture, pages, queue) run once per run instead of once
+    // per triangle. Every other call into the backend hands the run over first (access(), and the calls that lock the
+    // device themselves), so the renderer gets the same draws in the same order. Only triangles, strips and fans are
+    // collected: sprites, lines and points (clears, picture copies) and the game's blob-shadow fans are judged one by
+    // one in addPrims and stay single. A run the renderer refuses goes back one triangle at a time, as before.
+    static std::atomic<bool> &plainRunsOn()
+    {
+        static std::atomic<bool> on{[] { const char *v = std::getenv("PS2X_PLAIN_RUNS"); return !(v && *v == '0'); }()};
+        return on;
+    }
+    static constexpr size_t kPlainRunMax = 1024;
+    std::vector<GSPrimitiveBatch> plainRun, plainRunSpare;
+    static bool collectable(const GSPrimitiveBatch &b)
+    {
+        const GSDrawState &s = b.state;
+        const unsigned type = s.prim.type;
+        if (type != GS_PRIM_TRIANGLE && type != GS_PRIM_TRISTRIP && type != GS_PRIM_TRIFAN) return false;
+        if (b.vertexCount != 3u) return false;
+        if (type == GS_PRIM_TRIFAN && !s.prim.tme && s.prim.abe && (s.context.alpha & 0xFFu) == 0x44u) return false;   // blob shadows
+        return true;
+    }
+    bool collectPlain(const GSPrimitiveBatch &b)
+    {
+        if (!plainRunsOn().load(std::memory_order_relaxed) || !collectable(b) || !ps2x::native::Scene::drawNative())
+            return false;
+        if (!plainRun.empty() &&
+            (plainRun.size() >= kPlainRunMax || std::memcmp(&plainRun.front().state, &b.state, sizeof(GSDrawState)) != 0))
+            handOverPlain();
+        plainRun.push_back(b);
+        return true;
+    }
+    void handOverPlain()
+    {
+        if (plainRun.empty()) return;
+        Util::register_thread_index(0);
+        std::swap(plainRun, plainRunSpare);   // (what it calls may come back here: the run is taken out first)
+        std::vector<GSPrimitiveBatch> &run = plainRunSpare;
+        if (run.size() == 1 || !submitPlainRun(run.data(), run.size()))
+            for (const GSPrimitiveBatch &b : run) submitOne(b);
+        run.clear();
+    }
+    bool submitPlainRun(const GSPrimitiveBatch *prims, size_t count)
+    {
+        using Add = ps2x::gs::NativeRenderer::Add;
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
+        if (!nativeReady()) return false;
+        Add r = native->add(prims, count, textures.get());
+        for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
+        {
+            flushNative();
+            r = native->add(prims, count, textures.get());
+        }
+        if (r != Add::Ok) return false;   // (one by one then, as before)
+        ps2x::native::counters().plain += count;
+        ++ps2x::native::counters().plainRuns;
+        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(prims[0].state); }
+        nativeStats();
+        return true;
+    }
+    // one primitive the way Submit drew it before step 4b: natively, else by paraLLEl-GS after the queue
+    void submitOne(const GSPrimitiveBatch &b)
+    {
+        if (submitPlainNative(b)) return;   // issue 101: the scene pass
+        ps2x::native::counters().endReason = 2u;
+        syncNative(false, ps2x::native::Counters::WbGsDraw);
+        if (native) native->drawnElsewhere(b);   // issue 101 M1: our pictures there read VRAM again
+        submit(b);
     }
     // Issue 101 (PS2X_NATIVE_SCENE=2): natively drawn VU1 batches, queued while they come one after another.
     std::unique_ptr<ps2x::gs::NativeRenderer> native;
@@ -531,16 +606,19 @@ void GSVulkanBackend::Reset()
 }
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &b)
 {
-    auto lock = m_impl->access(false);
-    if (m_impl->submitPlainNative(b)) return;   // issue 101: the scene pass
-    ps2x::native::counters().endReason = 2u;
-    m_impl->syncNative(false, ps2x::native::Counters::WbGsDraw);
-    if (m_impl->native) m_impl->native->drawnElsewhere(b);   // issue 101 M1: our pictures there read VRAM again
-    m_impl->submit(b);
+    auto lock = m_impl->lockDevice();
+    if (m_impl->collectPlain(b)) return;   // issue 109 step 4b
+    m_impl->handOverPlain();
+    m_impl->submitOne(b);
+}
+void GSVulkanBackend::SetPlainRuns(bool on)
+{
+    Impl::plainRunsOn().store(on);
 }
 uint64_t GSVulkanBackend::NativeDrawCount() const
 {
     std::unique_lock lock(m_impl->mutex);
+    m_impl->handOverPlain();
     return m_impl->native ? m_impl->native->stats().draws : 0u;
 }
 bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
@@ -548,16 +626,19 @@ bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
     std::unique_lock lock(m_impl->mutex);   // not access(): that would draw the queue on every batch
     Util::register_thread_index(0);
     ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
+    m_impl->handOverPlain();   // issue 109 step 4b
     return m_impl->submitNative(draw);
 }
 void GSVulkanBackend::BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
 {
     std::unique_lock lock(m_impl->mutex);
+    m_impl->handOverPlain();   // issue 109 step 4b
     if (m_impl->native) m_impl->native->beginCollectedFrame(frame, meshes);
 }
 void GSVulkanBackend::EndCollectedFrame()
 {
     std::unique_lock lock(m_impl->mutex);
+    m_impl->handOverPlain();   // issue 109 step 4b
     if (m_impl->native) m_impl->native->endCollectedFrame();
 }
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
@@ -592,7 +673,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
     else if (p.native) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeWriteBack); p.native->uploadInto(p.gs, c); p.dirty = true; }
     p.transfer = c; p.transferState = {}; p.transferState.direction = c.direction;
     p.ensureTextures();
-    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); p.textures->memory().beginTransfer(c); }
+    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexUpload); p.textures->memory().beginTransfer(c); }
     p.transferState.totalPixels = uint32_t(c.trxreg.rrw) * c.trxreg.rrh;
     p.transferState.x = c.trxpos.dsax; p.transferState.y = c.trxpos.dsay;
     p.uploadedBytes = 0; p.uploadTail.clear(); p.fifo.clear(); p.fifoRead = 0;
@@ -622,7 +703,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
     if (p.transferState.direction != 0 || !p.transferState.totalPixels) return;
     const uint32_t bits = transferBits(p.transfer.bitbltbuf.dpsm);
     if (!bits || !p.transfer.trxreg.rrw) return;
-    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); p.textures->memory().upload(data, bytes); }
+    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexUpload); p.textures->memory().upload(data, bytes); }
     p.uploadTail.insert(p.uploadTail.end(), data, data + bytes); p.uploadedBytes += bytes;
     p.transferState.copiedPixels = uint32_t(std::min<uint64_t>(p.transferState.totalPixels, p.uploadedBytes * 8u / bits));
     const bool complete = p.transferState.copiedPixels == p.transferState.totalPixels;

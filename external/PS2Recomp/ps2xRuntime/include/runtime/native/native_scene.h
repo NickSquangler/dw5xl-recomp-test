@@ -105,6 +105,7 @@ namespace ps2x::native
         std::atomic<uint64_t> accepted{0};        // ... drawn natively
         std::atomic<uint64_t> refused{0};         // ... refused by the renderer (then drawn the PS2 way)
         std::atomic<uint64_t> plain{0};           // scene pass: plain GS triangles/sprites drawn natively
+        std::atomic<uint64_t> plainRuns{0};       // issue 109 step 4b: runs of them handed over together
         std::atomic<uint64_t> fallback{0};        // ... left to paraLLEl-GS (refused; ends the native group)
         std::atomic<uint64_t> groups{0};          // hand-overs: native groups drawn (load, draw, store)
         std::atomic<uint64_t> drawCalls{0};       // Vulkan draw calls of those groups

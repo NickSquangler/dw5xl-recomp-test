@@ -1462,6 +1462,11 @@ NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch &prim, GSTextureR
     return addPrims(nullptr, &prim, 1, nullptr, textures);
 }
 
+NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures)
+{
+    return addPrims(nullptr, prims, count, nullptr, textures);
+}
+
 bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
 {
     if (m_draws.empty()) return false;

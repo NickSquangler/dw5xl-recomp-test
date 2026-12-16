@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/wait_times.h"
 #include "runtime/native/native_scene.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
@@ -2083,7 +2084,10 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
     }
     const int path = g_gifArbiterCurrentPath;   // a PATH1 packet (XGKICK), with PATH1's GIF tag state
     g_gifArbiterCurrentPath = 1;
-    processGIFPacket(data, sizeBytes);
+    {
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeDecode);   // DW5XL-DEBUG issue 109
+        processGIFPacket(data, sizeBytes);
+    }
     g_gifArbiterCurrentPath = path;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_nativeCapture = nullptr;

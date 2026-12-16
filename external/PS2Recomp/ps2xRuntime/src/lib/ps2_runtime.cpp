@@ -809,7 +809,7 @@ namespace ps2x_dev
                 if (ps2x::native::Scene::enabled())
                     std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu "
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
-                                 "accepted=%llu refused=%llu (last at line %u) plain=%llu fallback=%llu groups=%llu drawCalls=%llu "
+                                 "accepted=%llu refused=%llu (last at line %u) plain=%llu plainRuns=%llu fallback=%llu groups=%llu drawCalls=%llu "
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
                                  "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu blobShadowsSkipped=%llu "
                                  "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
@@ -822,6 +822,7 @@ namespace ps2x_dev
                                  (unsigned long long)n.noTriangles.load(), (unsigned long long)n.kickMismatch.load(),
                                  n.lastKicks.load(), n.lastVertices.load(), (unsigned long long)n.accepted.load(),
                                  (unsigned long long)n.refused.load(), n.refuseLine.load(), (unsigned long long)n.plain.load(),
+                                 (unsigned long long)n.plainRuns.load(),
                                  (unsigned long long)n.fallback.load(), (unsigned long long)n.groups.load(),
                                  (unsigned long long)n.drawCalls.load(), (unsigned long long)n.pictureLoads.load(),
                                  (unsigned long long)n.pictureStores.load(), (unsigned long long)n.gameFrames.load(),

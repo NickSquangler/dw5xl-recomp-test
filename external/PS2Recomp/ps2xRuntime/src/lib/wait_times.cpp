@@ -42,8 +42,9 @@ uint64_t since(std::chrono::steady_clock::time_point from, std::chrono::steady_c
 const char *name(Phase phase)
 {
     static const char *const names[PhaseCount] = {"packet",   "call",       "nativeAdd", "nativeFlush",
-                                                  "nativeWriteBack", "texMemory", "pgsRegisters", "pgsUpload",
-                                                  "pgsDraw",  "pgsFlush",   "present", "shadowSetup"};
+                                                  "nativeWriteBack", "texDraw", "pgsRegisters", "pgsUpload",
+                                                  "pgsDraw",  "pgsFlush",   "present", "shadowSetup", "nativeDecode",
+                                                  "texUpload"};
     return phase < PhaseCount ? names[phase] : "?";
 }
 

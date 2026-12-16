@@ -27,6 +27,7 @@
 #include <functional>
 #include <thread>
 #include <cstdio>
+#include <random>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -1344,6 +1345,67 @@ void lineChecks()
     CHECK(axisB <= axisA + 3u);         // and at most one more at each line's end
     CHECK(slantMissed == 0u);
     CHECK(slantFar <= 2u);              // only at its ends (the GS leaves its last pixel out)
+}
+
+// Issue 109 step 4b: plain triangles handed to the native renderer in runs give the same memory as one by one, with an
+// upload into the frame buffer and state changes between them (each must end the run before it).
+void plainRunChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    const auto draw = [&](bool runs, std::vector<uint8_t> &mem, uint64_t &handed) {
+        GSVulkanBackend::SetPlainRuns(runs);
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return false; }
+        const uint64_t before = ps2x::native::counters().plainRuns.load();
+        std::mt19937 rng(1094);
+        GSDrawState s = drawState(0, 100);   // Z test GEQUAL with Z writes: the order shows
+        s.prim.type = GS_PRIM_TRIANGLE;
+        const auto tri = [&](const GSDrawState &st) {
+            GSPrimitiveBatch p{};
+            p.state = st;
+            p.vertexCount = 3;
+            for (int k = 0; k < 3; ++k)
+                p.vertices[k] = gsVertex({float(rng() % 250u), float(rng() % 190u), uint32_t(rng() % 60000u),
+                                          uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), 128, 0, 0, 1, 0, false});
+            b.Submit(p);
+        };
+        for (int i = 0; i < 200; ++i) tri(s);
+        GSTransferCommand c{};   // an upload into the frame buffer between triangles
+        c.direction = 0;
+        c.bitbltbuf.dbp = 0; c.bitbltbuf.dbw = 4; c.bitbltbuf.dpsm = 0;
+        c.trxpos.dsax = 60; c.trxpos.dsay = 40;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 32;
+        b.BeginTransfer(c);
+        std::vector<uint8_t> image(64u * 32u * 4u);
+        for (uint8_t &x : image) x = uint8_t(rng());
+        b.UploadImage(image.data(), uint32_t(image.size()));
+        for (int i = 0; i < 200; ++i) tri(s);
+        GSDrawState flat = s;   // another state
+        flat.prim.iip = false;
+        for (int i = 0; i < 150; ++i) tri(flat);
+        for (int i = 0; i < 50; ++i) tri(s);
+        b.Flush();
+        b.SnapshotVram(mem);
+        handed = ps2x::native::counters().plainRuns.load() - before;
+        return true;
+    };
+    std::vector<uint8_t> single, runs;
+    uint64_t handedSingle = 0, handedRuns = 0;
+    const bool ok = draw(false, single, handedSingle) && draw(true, runs, handedRuns);
+    GSVulkanBackend::SetPlainRuns(true);
+    if (!ok) return;
+    size_t differing = 0;
+    for (size_t i = 0; i < single.size() && i < runs.size(); ++i) differing += single[i] != runs[i];
+    std::printf("plain runs: 600 triangles, an upload and a state change: runs handed over %llu (one by one: %llu), "
+                "bytes differing %zu\n", (unsigned long long)handedRuns, (unsigned long long)handedSingle, differing);
+    CHECK(single.size() == runs.size() && differing == 0u);
+    CHECK(handedSingle == 0u);
+    CHECK(handedRuns >= 4u);   // before the upload, after it, the other state, the first state again
 }
 
 // Issue 103: the game's round blob shadow (black untextured fan, alpha fading to 0 at the rim, blended) is left out
@@ -2767,6 +2829,7 @@ int main()
         }
         ps2x::native::Scene::setAntiAliasing(0);
         lineChecks();
+        plainRunChecks();   // issue 109 step 4b
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
         pictureHeightChecks();     // issue 109 step 1

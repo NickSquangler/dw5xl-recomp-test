@@ -226,6 +226,20 @@ void GSMemoryShadow::beginTransfer(const GSTransferCommand &c)
     if (c.direction == 2) localCopy(c);
 }
 
+namespace {
+// Issue 109 step 4a: an uploaded image written into the shadow memory row by row. Each texel lands where write() puts
+// it (same address functions, same order), and the block it lands in is marked known from that same address (the
+// block of every format, H formats and CT24 included, is the written byte's address >> 8: see blockAddress()).
+template <typename Store>
+inline void uploadRows(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, Store store)
+{
+    uint64_t i = 0;
+    for (uint32_t y = y0; y < y0 + h; ++y)
+        for (uint32_t x = x0; x < x0 + w; ++x, ++i)
+            store(x, y, i);
+}
+} // namespace
+
 void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
 {
     ++m_generation;
@@ -234,9 +248,15 @@ void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
     const Format f = format(b.dpsm);
     const uint32_t w = m_transfer.trxreg.rrw, h = m_transfer.trxreg.rrh;
     if (!f.bits || !w || !h) return;
-    m_pending.insert(m_pending.end(), data, data + bytes);
     const uint64_t total = uint64_t(w) * h;
-    if (uint64_t(m_pending.size()) * 8u < total * f.bits) return;   // the whole image first
+    const uint8_t *s = data;
+    if (!m_pending.empty() || uint64_t(bytes) * 8u < total * f.bits)
+    {
+        // the image in pieces: kept until it is whole
+        m_pending.insert(m_pending.end(), data, data + bytes);
+        if (uint64_t(m_pending.size()) * 8u < total * f.bits) return;
+        s = m_pending.data();
+    }
     const uint32_t x0 = m_transfer.trxpos.dsax, y0 = m_transfer.trxpos.dsay;
     if (!f.supported)
     {
@@ -244,22 +264,73 @@ void GSMemoryShadow::upload(const uint8_t *data, uint32_t bytes)
     }
     else
     {
-        const uint8_t *s = m_pending.data();
-        for (uint64_t i = 0; i < total; ++i)
+        uint8_t *m = m_mem.data();
+        uint8_t *unknown = m_unknown.data();
+        const uint32_t bp = b.dbp, bw = b.dbw;
+        switch (b.dpsm)
         {
-            uint32_t v = 0;
-            switch (f.bits)
-            {
-            case 32: std::memcpy(&v, s + i * 4u, 4); break;
-            case 24: v = s[i * 3u] | (s[i * 3u + 1u] << 8) | (s[i * 3u + 2u] << 16); break;
-            case 16: v = s[i * 2u] | (s[i * 2u + 1u] << 8); break;
-            case 8: v = s[i]; break;
-            case 4: v = (s[i >> 1] >> ((i & 1u) * 4u)) & 0xFu; break;
-            }
-            const uint32_t x = x0 + uint32_t(i % w), y = y0 + uint32_t(i / w);
-            write(b.dpsm, b.dbp, b.dbw, x, y, v);
-            m_unknown[blockAddress(b.dpsm == T8H || b.dpsm == T4HL || b.dpsm == T4HH || b.dpsm == CT24 ? CT32 : b.dpsm,
-                                   b.dbp, b.dbw, x, y) >> 8] = 0;
+        case CT32:
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = GSPSMCT32::addrPSMCT32(bp, bw, x, y) & kMask;
+                std::memcpy(m + a, s + i * 4u, 4);
+                unknown[a >> 8] = 0;
+            });
+            break;
+        case CT24:
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = GSPSMCT32::addrPSMCT32(bp, bw, x, y) & kMask;
+                std::memcpy(m + a, s + i * 3u, 3);
+                unknown[a >> 8] = 0;
+            });
+            break;
+        case CT16:
+        case CT16S:
+        {
+            const bool sw = b.dpsm == CT16S;
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = (sw ? GSPSMCT16::addrPSMCT16S(bp, bw, x, y) : GSPSMCT16::addrPSMCT16(bp, bw, x, y)) & kMask;
+                std::memcpy(m + a, s + i * 2u, 2);
+                unknown[a >> 8] = 0;
+            });
+            break;
+        }
+        case T8:
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = GSPSMT8::addrPSMT8(bp, bw, x, y) & kMask;
+                m[a] = s[i];
+                unknown[a >> 8] = 0;
+            });
+            break;
+        case T4:
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t n = GSPSMT4::addrPSMT4(bp, bw, x, y);
+                const uint32_t a = (n >> 1) & kMask;
+                const uint32_t v = (s[i >> 1] >> ((i & 1u) * 4u)) & 0xFu;
+                m[a] = (n & 1u) ? uint8_t((m[a] & 0x0Fu) | (v << 4)) : uint8_t((m[a] & 0xF0u) | v);
+                unknown[a >> 8] = 0;
+            });
+            break;
+        case T8H:
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = GSPSMCT32::addrPSMCT32(bp, bw, x, y);
+                m[(a + 3u) & kMask] = s[i];
+                unknown[(a & kMask) >> 8] = 0;
+            });
+            break;
+        case T4HL:
+        case T4HH:
+        {
+            const bool high = b.dpsm == T4HH;
+            uploadRows(x0, y0, w, h, [&](uint32_t x, uint32_t y, uint64_t i) {
+                const uint32_t a = GSPSMCT32::addrPSMCT32(bp, bw, x, y);
+                const uint32_t v = (s[i >> 1] >> ((i & 1u) * 4u)) & 0xFu;
+                uint8_t &t = m[(a + 3u) & kMask];
+                t = high ? uint8_t((t & 0x0Fu) | (v << 4)) : uint8_t((t & 0xF0u) | v);
+                unknown[(a & kMask) >> 8] = 0;
+            });
+            break;
+        }
+        default: break;
         }
     }
     bumpRect(b.dpsm, b.dbp, b.dbw, x0, y0, x0 + w - 1u, y0 + h - 1u);
