@@ -21,6 +21,13 @@ namespace ps2x::native
     // floor(vertex colour * vf11)). false: not decodable.
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
 
+    // Issue 110 step 3: is this the weapons program (entry 0x0050 of the character program's microcode image: the
+    // spears and swords the characters carry)? Cached per code image.
+    bool isWeaponProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration);
+
+    // Issue 110 step 3: decodes one run of the weapons program (see dw5xl_native_decoders.cpp). false: not decodable.
+    bool decodeWeaponBatch(const uint8_t *vuData, const VU1State &state, Batch &out);
+
     // Issue 103 step 5: the packet the character program sends for a run, built from its inputs as the program
     // computes it (the 4 header quadwords as they are, then per vertex ST (u, v, vf2.z), RGBAQ (three lights, clamped
     // to vf29, alpha vf19.w), XYZF2 (clip position / w in 12.4, the w word: the vertex's flag word + vi10, or vi15 +

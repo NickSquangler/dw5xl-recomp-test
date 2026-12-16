@@ -807,7 +807,7 @@ namespace ps2x_dev
                 // DW5XL-DEBUG issue 101: how far native drawing gets (totals since start)
                 auto &n = ps2x::native::counters();
                 if (ps2x::native::Scene::enabled())
-                    std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu "
+                    std::fprintf(stderr, "[native:path] on=%d decoded chars=%llu terrain=%llu buildings=%llu props=%llu weapons=%llu "
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
                                  "accepted=%llu refused=%llu (last at line %u) plain=%llu plainRuns=%llu fallback=%llu groups=%llu drawCalls=%llu "
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
@@ -818,6 +818,7 @@ namespace ps2x_dev
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
                                  (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
+                                 (unsigned long long)n.decoded[4].load(),
                                  (unsigned long long)n.decodeFailed.load(), (unsigned long long)n.packets.load(),
                                  (unsigned long long)n.noTriangles.load(), (unsigned long long)n.kickMismatch.load(),
                                  n.lastKicks.load(), n.lastVertices.load(), (unsigned long long)n.accepted.load(),

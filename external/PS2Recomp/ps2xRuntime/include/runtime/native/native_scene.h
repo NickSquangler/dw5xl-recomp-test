@@ -35,6 +35,7 @@ namespace ps2x::native
         Terrain = 1,   // the ground and hills
         Building = 2,  // walls, gates, towers
         Prop = 3,      // trees, fences, distant camps: no normals, colour = vertex colour * ambient (unlit)
+        Weapon = 4,    // issue 110 step 3: spears and swords the characters carry (lit and shaded as characters)
     };
 
     // One run of a decoded program: the character program's textured, Gouraud-shaded, fogged, blended triangle
@@ -96,9 +97,9 @@ namespace ps2x::native
     // DW5XL-DEBUG issue 101: where native drawing stops, counted for the [native:path] line of PS2X_STATS
     struct Counters
     {
-        std::atomic<uint64_t> decoded[4] = {};    // runs decoded, by Kind
+        std::atomic<uint64_t> decoded[5] = {};    // runs decoded, by Kind
         std::atomic<uint64_t> decodeFailed{0};    // a recognised program whose inputs did not decode
-        std::atomic<uint64_t> skipped[4] = {};    // issue 103 step 5: runs not executed (packet built), by Kind
+        std::atomic<uint64_t> skipped[5] = {};    // issue 103 step 5: runs not executed (packet built), by Kind
         std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
         std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
