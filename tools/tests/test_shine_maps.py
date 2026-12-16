@@ -165,5 +165,56 @@ class ShineMapsTest(unittest.TestCase):
         self.assertEqual(sorted(f for f in os.listdir(out) if f.endswith('.review.txt')), ['bb-00002213.review.txt'])
 
 
+try:   # issue 118: the PBR maps are made with Pillow (not in the standard library): skipped without it
+    from PIL import Image as PilImage
+except ImportError:
+    PilImage = None
+
+
+@unittest.skipUnless(PilImage, 'Pillow is not installed')
+class PbrMapsTest(unittest.TestCase):
+    """Issue 118: pbr_maps on synthetic textures (cloth: bump strength 1)."""
+    N = 96
+
+    def maps(self, pixel):
+        tex = PilImage.new('RGB', (self.N, self.N))
+        tex.putdata([pixel(x, y) for y in range(self.N) for x in range(self.N)])
+        spec = PilImage.new('RGBA', (self.N, self.N), (0, 0, 0, 0))   # shine 0, sharpness 0: cloth
+        pbr, pairs = sm.pbr_maps(tex, spec, radius=3.0, gain=3.0)
+        self.assertEqual(set(pairs), {'cloth'})
+        return pbr.split()
+
+    def inner(self, channel):   # away from the edges (the blur and the kernels clamp there)
+        return [channel.getpixel((x, y)) for y in range(16, self.N - 16) for x in range(16, self.N - 16)]
+
+    def test_material_values(self):
+        rough, metal, _, _ = self.maps(lambda x, y: (100, 100, 100))
+        self.assertEqual(set(self.inner(rough)), {sm.to_byte(sm.PBR['cloth'][0])})
+        self.assertEqual(set(self.inner(metal)), {0})
+
+    def test_flat_colour_gives_flat_normal(self):
+        _, _, nx, ny = self.maps(lambda x, y: (90, 120, 60))
+        self.assertEqual(set(self.inner(nx)) | set(self.inner(ny)), {128})
+
+    def test_painted_gradient_gives_no_slope(self):
+        # large painted shading (a ramp over the whole texture) is not shape: the high-pass removes it
+        _, _, nx, ny = self.maps(lambda x, y: (x * 2, x * 2, x * 2))
+        self.assertLessEqual(max(abs(v - 128) for v in self.inner(nx) + self.inner(ny)), 2)
+
+    def test_fine_pattern_gives_slope(self):
+        _, _, nx, ny = self.maps(lambda x, y: (200, 200, 200) if (x // 2) % 2 else (60, 60, 60))
+        self.assertGreater(max(abs(v - 128) for v in self.inner(nx)), 20)
+        self.assertLessEqual(max(abs(v - 128) for v in self.inner(ny)), 2)   # vertical stripes: no slope along y
+
+    def test_normal_directions(self):
+        # a bright ridge: the side above it faces up (ny < 128), below it down; left of a vertical ridge faces left
+        _, _, _, ny = self.maps(lambda x, y: (220, 220, 220) if y == 48 else (60, 60, 60))
+        self.assertLess(ny.getpixel((48, 47)), 128)
+        self.assertGreater(ny.getpixel((48, 49)), 128)
+        _, _, nx, _ = self.maps(lambda x, y: (220, 220, 220) if x == 48 else (60, 60, 60))
+        self.assertLess(nx.getpixel((47, 48)), 128)
+        self.assertGreater(nx.getpixel((49, 48)), 128)
+
+
 if __name__ == '__main__':
     unittest.main()

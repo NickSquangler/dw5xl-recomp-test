@@ -1098,6 +1098,126 @@ def cmd_make(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Issue 118: PBR maps (<name>.pbr.png beside <name>.spec.png): red = roughness, green = metalness, blue and alpha =
+# the normal's x and y (128 = flat; z is rebuilt by the renderer). The material per pixel comes from the shine map
+# (its red and alpha are the material table's values); the normal from the HD texture's fine detail only: brightness
+# minus its blur (so large painted shading does not become shape), its slopes scaled by the material's bump strength.
+# Needs Pillow (DDS textures).
+PBR = {   # material: (roughness, metalness, bump strength)
+    'steel':   (0.35, 1.00, 0.60),
+    'gold':    (0.30, 1.00, 0.50),
+    'bronze':  (0.45, 0.90, 0.70),
+    'lacquer': (0.30, 0.00, 0.30),
+    'leather': (0.60, 0.00, 1.00),
+    'hair':    (0.55, 0.00, 0.60),
+    'skin':    (0.60, 0.00, 0.15),
+    'cloth':   (0.85, 0.00, 1.00),
+    'fur':     (0.90, 0.00, 0.80),
+    'none':    (0.90, 0.00, 0.50),
+}
+
+
+def material_from_spec(shine: int, sharp: int) -> str:
+    """The material whose shine-map bytes are nearest to (shine, sharp); 0, 0 (cloth, fur, none) is cloth."""
+    if shine == 0 and sharp == 0:
+        return 'cloth'
+    best, dist = 'none', 1 << 30
+    for name, (sh, sp, _) in MATERIALS.items():
+        d = (to_byte(sh) - shine) ** 2 + (to_byte(sp) - sharp) ** 2
+        if d < dist:
+            best, dist = name, d
+    return best
+
+
+def pbr_maps(texture, spec, radius: float = 6.0, gain: float = 3.0):
+    """(pbr RGBA image, material per pixel image 'P'-like list of names) from an HD texture and its shine map,
+    both Pillow images; the result has the texture's size."""
+    from PIL import Image, ImageChops, ImageFilter
+    w, h = texture.size
+    spec = spec.convert('RGBA').resize((w, h), Image.NEAREST)
+    sr, _, _, sa = spec.split()
+    # material per pixel, as three greyscale planes (roughness, metalness, bump strength)
+    pairs = {}
+    rough = Image.new('L', (w, h)); metal = Image.new('L', (w, h)); bump = Image.new('L', (w, h))
+    key = Image.merge('RGB', (sr, sa, Image.new('L', (w, h))))
+    for count, (r, a, _) in key.getcolors(w * h) or []:
+        name = material_from_spec(r, a)
+        ro, me, bu = PBR[name]
+        mask = ImageChops.logical_and(sr.point(lambda v, r=r: 255 if v == r else 0).convert('1'),
+                                      sa.point(lambda v, a=a: 255 if v == a else 0).convert('1'))
+        rough.paste(to_byte(ro), mask=mask); metal.paste(to_byte(me), mask=mask); bump.paste(to_byte(bu), mask=mask)
+        pairs[name] = pairs.get(name, 0) + count
+    lum = texture.convert('RGB').convert('L')
+    # fine detail only (brightness minus its blur); height = 128 + (detail - 128) * strength: Pillow has no signed multiply, so split above and below 128
+    d = ImageChops.subtract(lum, lum.filter(ImageFilter.GaussianBlur(radius)), 1.0, 128)
+    up = ImageChops.multiply(d.point(lambda v: max(0, v - 128) * 2), bump)          # 0..255 * strength
+    down = ImageChops.multiply(d.point(lambda v: max(0, 128 - v) * 2), bump)
+    height = ImageChops.subtract(ImageChops.add(Image.new('L', (w, h), 128), up.point(lambda v: v // 2)),
+                                 down.point(lambda v: v // 2))
+    g = gain
+    nx = height.filter(ImageFilter.Kernel((3, 3), [g, 0, -g, 2 * g, 0, -2 * g, g, 0, -g], 8, 128))   # -dh/dx
+    # -dh/dy (y down); Pillow applies the kernel flipped top to bottom (unlike x, symmetric there), so the rows are
+    # written in the order that comes out as -dh/dy: a height rising downwards gives a value below 128
+    ny = height.filter(ImageFilter.Kernel((3, 3), [-g, -2 * g, -g, 0, 0, 0, g, 2 * g, g], 8, 128))
+    return Image.merge('RGBA', (rough, metal, nx, ny)), pairs
+
+
+def pbr_preview(path: str, texture, pbr) -> None:
+    """colour | roughness | metalness | normal | the texture lit from the top left by the normal map"""
+    from PIL import Image, ImageChops
+    w, h = texture.size
+    s = 256 / max(w, h)
+    tw, th = max(1, int(w * s)), max(1, int(h * s))
+    col = texture.convert('RGB').resize((tw, th))
+    ro, me, nx, ny = [c.resize((tw, th)) for c in pbr.split()]
+    normal = Image.merge('RGB', (nx, ny, Image.new('L', (tw, th), 255)))
+    # light from the top left: a slope facing it (normal x, y below 128) is brighter; flat = 1
+    shade = ImageChops.add(ImageChops.invert(nx), ImageChops.invert(ny), 1.0, -127)
+    light = shade.point(lambda v: min(255, v * 2))
+    lit = ImageChops.multiply(col, Image.merge('RGB', (light, light, light)))
+    sheet = Image.new('RGB', (tw * 5 + 16, th), (32, 32, 32))
+    for i, im in enumerate([col, ro.convert('RGB'), me.convert('RGB'), normal, lit]):
+        sheet.paste(im, (i * (tw + 4), 0))
+    sheet.save(path)
+
+
+def cmd_pbr(args) -> int:
+    from PIL import Image
+    folder = args.replacements
+    specs = sorted(f for f in os.listdir(folder) if f.endswith('.spec.png'))
+    if args.images:
+        specs = [f for f in specs if f[:-len('.spec.png')] in args.images]
+    if args.preview:
+        os.makedirs(args.preview, exist_ok=True)
+    files = os.listdir(folder)
+    for f in specs:
+        name = f[:-len('.spec.png')]
+        hashpart = name.split('-')[0]
+        textures = sorted(t for t in files if t.startswith(hashpart + '-') and t.count('-') == 2
+                          and t.lower().endswith(('.dds', '.png')) and '.spec.' not in t and '.pbr.' not in t)
+        if not textures:
+            print(f'{name}: no HD texture with hash {hashpart}: skipped')
+            continue
+        tex = Image.open(os.path.join(folder, textures[0]))
+        tex.load()
+        size = tex.size
+        if max(tex.size) > args.max_size:   # the map need not be as large as the texture (read by coordinates)
+            k = args.max_size / max(tex.size)
+            tex = tex.convert('RGBA').resize((max(1, round(tex.size[0] * k)), max(1, round(tex.size[1] * k))), Image.LANCZOS)
+        radius = args.radius * max(tex.size) / 1024.0
+        pbr, pairs = pbr_maps(tex.convert('RGBA'), Image.open(os.path.join(folder, f)), radius, args.gain)
+        out = os.path.join(folder, name + '.pbr.png')
+        if not args.dry_run:
+            pbr.save(out)
+        if args.preview:
+            pbr_preview(os.path.join(args.preview, name + '.pbr-preview.png'), tex, pbr)
+        total = sum(pairs.values()) or 1
+        mix = ', '.join(f'{m} {100 * c // total}%' for m, c in sorted(pairs.items(), key=lambda kv: -kv[1]))
+        print(f'{name}: from {textures[0]} {size[0]}x{size[1]} (map {tex.size[0]}x{tex.size[1]}): {mix} -> {"(dry run)" if args.dry_run else out}')
+    return 0
+
+
 def cmd_materials(_args) -> int:
     print('material  shine  sharp  map red  map alpha  exponent')
     for name, (shine, sharp, _) in MATERIALS.items():
@@ -1128,6 +1248,15 @@ def main(argv=None) -> int:
     m.add_argument('--to', help='where the maps go: <textures>/<serial>/replacements (without it: previews only)')
     m.add_argument('images', nargs='*', help='only these images (names as in the review files)')
     m.set_defaults(fn=cmd_make)
+    b = sub.add_parser('pbr', help='issue 118: PBR maps (.pbr.png) from the shine maps and HD textures (Pillow)')
+    b.add_argument('replacements', help='<textures>/<serial>/replacements (reads .spec.png and the HD textures)')
+    b.add_argument('images', nargs='*', help='only these maps (names as the .spec.png files, without .spec.png)')
+    b.add_argument('--preview', help='folder for preview sheets (colour | roughness | metalness | normal | lit)')
+    b.add_argument('--radius', type=float, default=6.0, help='detail below this blur radius (in 1024-pixel units) becomes bumps (default 6)')
+    b.add_argument('--gain', type=float, default=3.0, help='bump slope gain (default 3)')
+    b.add_argument('--max-size', type=int, default=2048, help='largest map side (default 2048)')
+    b.add_argument('--dry-run', action='store_true', help='previews only, no .pbr.png written')
+    b.set_defaults(fn=cmd_pbr)
     t = sub.add_parser('materials', help='the material table')
     t.set_defaults(fn=cmd_materials)
     args = ap.parse_args(argv)

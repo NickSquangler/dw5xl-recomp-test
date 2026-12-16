@@ -215,7 +215,7 @@ bool TexturePack::open(const std::filesystem::path &path, uint64_t signature)
         en.format = e[28]; en.levels = e[29];
         en.width = get32(e + 32); en.height = get32(e + 36);
         en.offset = get64(e + 40); en.bytes = get64(e + 48);
-        if (en.format > uint8_t(DdsFormat::BC7) || !en.levels || k.kind > kPackShine || en.offset + en.bytes > indexAt ||
+        if (en.format > uint8_t(DdsFormat::BC7) || !en.levels || k.kind > kPackPbr || en.offset + en.bytes > indexAt ||
             ddsChainBytes(DdsFormat(en.format), en.width, en.height, en.levels) != en.bytes)
         {
             m_index.clear();

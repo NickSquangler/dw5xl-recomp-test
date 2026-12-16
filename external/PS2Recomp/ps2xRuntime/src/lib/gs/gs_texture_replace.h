@@ -61,10 +61,11 @@ struct TextureName
     uint32_t bits = 0;       // PSM:6 TW:4 TH:4 TCC:1 TA0:8 AEM:1 TA1:8
     uint32_t regionWidth = 0, regionHeight = 0;   // a region-clamped part: its size (0 on an axis without a region)
     bool shine = false;      // the texture's shine map (.spec), not its picture
+    bool pbr = false;        // issue 118: with shine, its PBR map (.pbr: roughness, metalness, normal) instead
     bool operator==(const TextureName &o) const
     {
         return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits && regionWidth == o.regionWidth &&
-               regionHeight == o.regionHeight && shine == o.shine;
+               regionHeight == o.regionHeight && shine == o.shine && pbr == o.pbr;
     }
 };
 struct TextureNameHash
@@ -72,7 +73,7 @@ struct TextureNameHash
     size_t operator()(const TextureName &n) const
     {
         return size_t(n.tex0Hash ^ (n.clutHash * 31u) ^ (uint64_t(n.bits) << 7) ^ (uint64_t(n.regionWidth) << 40) ^
-                      (uint64_t(n.regionHeight) << 52) ^ (n.shine ? 0x5bd1e995u : 0u));
+                      (uint64_t(n.regionHeight) << 52) ^ (n.shine ? 0x5bd1e995u : 0u) ^ (n.pbr ? 0x27d4eb2fu : 0u));
     }
 };
 
@@ -149,11 +150,13 @@ public:
                                uint32_t y, uint32_t w, uint32_t h, bool &pending);
     // The same texture's shine map (specular highlights): the one for this palette, else the image's map named
     // without a palette, or null. Loaded as replacements are (pending while it is read).
+    // Issue 118: wantPbr: the texture's PBR map (.pbr) first, else its shine map; *gotPbr says which came.
     Vulkan::ImageHandle lookupShine(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
-                                    uint32_t y, uint32_t w, uint32_t h, bool &pending);
+                                    uint32_t y, uint32_t w, uint32_t h, bool &pending, bool wantPbr = false,
+                                    bool *gotPbr = nullptr);
     bool hasShineMaps() const { return m_shineFiles != 0; }
     // Exposed for tests: which shine map a texture of this name uses (false: none).
-    bool shineFor(const TextureName &texture, TextureName &map) const;
+    bool shineFor(const TextureName &texture, TextureName &map, bool pbr = false) const;
     // For tests: a replacement file known by name (as scan() finds them; not read).
     void addFileForTest(const TextureName &n)
     {

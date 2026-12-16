@@ -596,7 +596,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 2, 2, 3, 3, 4, 3, 2, 2, 0};
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 3, 2, 3, 3, 4, 3, 2, 2, 0};   // SPECULAR: ON, OFF, PBR (issue 118)
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -1102,7 +1102,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Light bounces off nearby surfaces and tints them (NEW RENDERER).",
                             "Draws the ground, buildings, trees and fences with the PC renderer too (NEW RENDERER).",
                             "Sharp, steady textures far away and at slanted angles (NEW RENDERER). OFF: as the PS2.",
-                            "Soft highlights on armor that has a shine map (SHADING).",
+                            "Soft highlights on armor that has a shine map (SHADING). PBR: metal, roughness and bumps.",
                             "FAR: buildings, trees and fences seen twice as far (if the game has room for them).",
                             "Smooths the 3D scene's edges: SMAA (one picture), TAA (steadier, uses earlier pictures). Menus and HUD stay sharp (NEW RENDERER).",
                             "How high the sun stands for shadows. GAME: the game's light (long shadows). 45, 60: shorter (NEW RENDERER).",
@@ -1125,6 +1125,7 @@ struct Assets {
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex smoothing[2][2];                              // SMOOTHING SMAA / TAA, white / yellow (issue 101 M3; OFF is the OFF picture)
     Tex skyWords[2][2];                               // SKY GAME / NEW, white / yellow (issue 114)
+    Tex pbrWord[2];                                   // SPECULAR PBR, white / yellow (issue 118)
     Tex rayTraced;                                    // RAY TRACED after a row ray tracing has taken over (issue 116)
     Tex effectWords[2][2];                            // EFFECT LIGHTS LIGHTS / NEW FIRE, white / yellow (issue 112)
     Tex distance[2][2];                               // DRAW DISTANCE NORMAL / FAR, white / yellow (issue 101 M4)
@@ -1286,6 +1287,7 @@ void buildAssets()
     const char *effectWords[2] = {"LIGHTS", "NEW FIRE"};   // issue 112
     const char *skyWords[2] = {"GAME", "NEW"};   // issue 114
     for (int i = 0; i < 2; ++i) { const MImage w = word(skyWords[i]); if (!w.w) return fail(skyWords[i]); A.skyWords[i][0] = upload(w); A.skyWords[i][1] = upload(tinted(w, k)); }
+    { const MImage w = word("PBR"); if (!w.w) return fail("PBR"); A.pbrWord[0] = upload(w); A.pbrWord[1] = upload(tinted(w, k)); }   // issue 118
     {   // issue 116: a light blue RAY TRACED
         const MImage w = word("RAY TRACED"); if (!w.w) return fail("RAY TRACED");
         const float blue[3] = {0.55f, 0.85f, 1.0f};
@@ -1569,8 +1571,9 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("new_renderer", s.values.newRenderer == 0 ? "on" : "off");
     ps2x::native::Scene::setPerPixelLighting(s.values.lighting == 0);
     ps2x::settings::saveText("smooth_lighting", s.values.lighting == 0 ? "on" : "off");
-    ps2x::native::Scene::setSpecular(s.values.specular == 0);
-    ps2x::settings::saveText("specular", s.values.specular == 0 ? "on" : "off");
+    ps2x::native::Scene::setSpecular(s.values.specular != 1);   // ON, OFF, PBR (issue 118)
+    ps2x::native::Scene::setSpecularPbr(s.values.specular == 2);
+    ps2x::settings::saveText("specular", s.values.specular == 0 ? "on" : s.values.specular == 2 ? "pbr" : "off");
     // issue 106: SHADOW QUALITY; "shadows" stays for older builds (on: any level but OFF)
     ps2x::native::Scene::setAntiAliasing(s.values.smaa);   // issue 101 M3: SMOOTHING OFF, SMAA, TAA
     ps2x::settings::saveText("anti_aliasing", s.values.smaa == 2 ? "taa" : s.values.smaa == 1 ? "smaa" : "off");
@@ -1655,7 +1658,7 @@ void drawOverlay()
         v.lighting = ps2x::native::Scene::perPixelLighting() ? 0 : 1;
         v.shadows = ps2x::native::Scene::shadowQuality();
         v.shadowAngle = ps2x::native::Scene::shadowAngle() <= 0 ? 0 : ps2x::native::Scene::shadowAngle() >= 60 ? 2 : 1;
-        v.specular = ps2x::native::Scene::specular() ? 0 : 1;
+        v.specular = !ps2x::native::Scene::specular() ? 1 : ps2x::native::Scene::specularPbr() ? 2 : 0;
         v.smaa = ps2x::native::Scene::antiAliasing();
         v.bloom = ps2x::native::Scene::bloom();   // issue 111
         v.effectLights = ps2x::native::Scene::fireLook() == 1 ? 2 : ps2x::native::Scene::effectLights() ? 1 : 0;   // issue 112
@@ -1766,6 +1769,9 @@ void drawOverlay()
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowEffectLights && v > 0) {      // issue 112: LIGHTS / NEW FIRE, built words (OFF: the OFF picture)
                 const Tex &t = A.effectWords[v - 1][cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowSpecular && v == 2) {          // issue 118: PBR, a built word
+                const Tex &t = A.pbrWord[cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowSky) {                         // issue 114: GAME / NEW, built words
                 const Tex &t = A.skyWords[v][cur];

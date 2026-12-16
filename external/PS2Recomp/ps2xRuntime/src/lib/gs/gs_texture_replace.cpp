@@ -25,6 +25,8 @@
 #include <cstring>
 #include <fstream>
 #include <system_error>
+#include <thread>
+#include <chrono>
 
 namespace ps2x::gs {
 namespace {
@@ -534,7 +536,7 @@ std::string GSTextureReplacer::fileName(const TextureName &n)
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%08x.png", n.tex0Hash, n.bits);
     if (!n.shine) return buf;
     std::string spec = buf;
-    return spec.insert(spec.size() - 4, ".spec");   // a shine map: <name>.spec.png
+    return spec.insert(spec.size() - 4, n.pbr ? ".pbr" : ".spec");   // a shine map: <name>.spec.png (issue 118: .pbr.png)
 }
 
 bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
@@ -546,7 +548,8 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     // before the first underscore (never part of a PCSX2 name) is the name.
     const std::string base = file.substr(0, file.find('.'));
     // <name>.spec.<ext>: the texture's shine map (our own suffix, after the PCSX2 name)
-    const bool shine = lower(file).compare(base.size(), 6, ".spec.") == 0;
+    const bool pbr = lower(file).compare(base.size(), 5, ".pbr.") == 0;   // issue 118: its PBR map
+    const bool shine = pbr || lower(file).compare(base.size(), 6, ".spec.") == 0;
     const std::string name = lower(base.substr(0, base.find('_')));
     if (name.find("-mip") != std::string::npos) return false;
     std::vector<std::string> parts;
@@ -598,7 +601,7 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     else if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
         ok = true;
     if (!ok || (region && !regionWidth && !regionHeight)) return false;
-    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight, shine};   // bit 14: the old TCC (see name())
+    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight, shine, pbr};   // bit 14: the old TCC (see name())
     return true;
 }
 
@@ -909,7 +912,7 @@ namespace
 {
 PackKey packKey(const TextureName &n)
 {
-    return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight, n.shine ? kPackShine : kPackTexture};
+    return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight, n.pbr ? kPackPbr : n.shine ? kPackShine : kPackTexture};
 }
 }
 
@@ -1133,11 +1136,12 @@ bool GSTextureReplacer::rectMatches(uint64_t tex0, uint64_t clamp, uint32_t x, u
     return false;
 }
 
-bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map) const
+bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map, bool pbr) const
 {
     // this palette's map first, then the image's map for every palette (named without the CLUT hash)
     map = texture;
     map.shine = true;
+    map.pbr = pbr;
     if (m_files.count(map)) return true;
     if (!map.clutHash) return false;
     map.clutHash = 0;
@@ -1145,12 +1149,20 @@ bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map) c
 }
 
 Vulkan::ImageHandle GSTextureReplacer::lookupShine(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp,
-                                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool &pending)
+                                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool &pending,
+                                                   bool wantPbr, bool *gotPbr)
 {
     pending = false;
+    if (gotPbr) *gotPbr = false;
     if (!m_shineFiles || !rectMatches(tex0, clamp, x, y, w, h)) return {};
     TextureName n, map;
-    if (!name(tex0, texa, n, nullptr, clamp) || !shineFor(n, map)) return {};
+    if (!name(tex0, texa, n, nullptr, clamp)) return {};
+    if (wantPbr && shineFor(n, map, true))
+    {
+        if (gotPbr) *gotPbr = true;
+        return fetch(device, map, pending);
+    }
+    if (!shineFor(n, map)) return {};
     return fetch(device, map, pending);
 }
 
@@ -1183,6 +1195,21 @@ Vulkan::ImageHandle GSTextureReplacer::fetch(Vulkan::Device &device, const Textu
             request(n, true);
         prefetchAfter(n);
     }
+    // DW5XL-DEBUG issue 118: PS2X_TEXTURE_WAIT=1 waits for the texture (up to 10 s) instead of drawing the original
+    // meanwhile, so replays give the same picture every run (picture comparisons with HD textures)
+    static const bool s_wait = [] { const char *e = std::getenv("PS2X_TEXTURE_WAIT"); return e && *e == '1'; }();
+    for (int i = 0; s_wait && !have && i < 10000; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (const auto ready = m_ready.find(n); ready != m_ready.end())
+        {
+            parsed = std::move(ready->second);
+            m_readyBytes -= parsed.bytes();
+            m_ready.erase(ready);
+            have = true;
+        }
+    }
     if (!have)
     {
         pending = true;
@@ -1193,7 +1220,7 @@ Vulkan::ImageHandle GSTextureReplacer::fetch(Vulkan::Device &device, const Textu
     // Spread GPU uploads: a few milliseconds per frame, the rest waits for the next frames.
     using Clock = std::chrono::steady_clock;
     const auto now = Clock::now();
-    if (parsed.ok && !uploadBudgetLeft())
+    if (parsed.ok && !s_wait && !uploadBudgetLeft())
     {
         std::lock_guard<std::mutex> lock(m_lock);
         m_readyBytes += parsed.bytes();

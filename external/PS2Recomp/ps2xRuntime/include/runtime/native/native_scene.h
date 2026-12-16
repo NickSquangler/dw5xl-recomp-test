@@ -120,6 +120,7 @@ namespace ps2x::native
         // issue 101 M1: high-resolution pictures read from VRAM / written back to VRAM (each a full copy)
         std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
         std::atomic<uint64_t> shineDraws{0};      // character draws with a shine map (specular highlights)
+        std::atomic<uint64_t> pbrDraws{0};        // issue 118: of them, with a .pbr map (SPECULAR PBR)
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
         // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
@@ -244,6 +245,10 @@ namespace ps2x::native
         // default 0.35).
         static bool specular();
         static void setSpecular(bool on);
+        // Issue 118 (SPECULAR PBR): PBR shading with the textures' .pbr maps (roughness, metalness, normal), the
+        // shine maps read as PBR values where a texture has no .pbr map; needs specular() on.
+        static bool specularPbr();
+        static void setSpecularPbr(bool on);
         static float specularMax();
         // Phase 2: characters cast real-time shadows (default on)
         // Issue 106: SHADOW QUALITY 0 OFF, 1 LOW (one map, as phase 3), 2 MEDIUM (3 cascades, the default), 3 HIGH (4),

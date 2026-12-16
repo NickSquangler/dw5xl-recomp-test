@@ -216,11 +216,17 @@ int main(int argc, char **argv)
                     ps2x::native::Scene::setAntiAliasing(value == "taa" ? 2 : value == "smaa" ? 1 : 0);
                     continue;
                 }
+                if (key == "specular" && value == "pbr")   // issue 118
+                {
+                    ps2x::native::Scene::setSpecular(true);
+                    ps2x::native::Scene::setSpecularPbr(true);
+                    continue;
+                }
                 if (value != "on" && value != "off") throw std::runtime_error("--set " + kv + ": name=on|off");
                 const bool on = value == "on";
                 namespace n = ps2x::native;
                 if (key == "shading") n::Scene::setPerPixelLighting(on);
-                else if (key == "specular") n::Scene::setSpecular(on);
+                else if (key == "specular") { n::Scene::setSpecular(on); n::Scene::setSpecularPbr(false); }
                 else if (key == "shadows") n::Scene::setShadows(on);
                 else if (key == "occlusion") n::Scene::setAmbientOcclusion(on);
                 else if (key == "bounce") n::Scene::setGlobalIllumination(on);
@@ -522,6 +528,10 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.rtPasses[2].load(), (unsigned long long)n.rtPasses[3].load(),
                                         n.gpuRtBuildNs.load() / 1e6, n.gpuRtNs.load() / 1e6,
                                         (unsigned long long)n.rtPasses[4].load(), n.gpuRtReflectNs.load() / 1e6);
+                        if (n.shineDraws.load())   // issue 108 / 118
+                            std::printf("  specular: %s, shine-mapped draws %llu, with a .pbr map %llu\n",
+                                        ps2x::native::Scene::specularPbr() ? "pbr" : "on",
+                                        (unsigned long long)n.shineDraws.load(), (unsigned long long)n.pbrDraws.load());
                         if (n.skyDraws.load() || n.skyPasses.load())   // issue 114
                             std::printf("  sky: game sky draws left out %llu, sky passes %llu (with the world's rotation %llu), sun passes %llu\n",
                                         (unsigned long long)n.skyDraws.load(), (unsigned long long)n.skyPasses.load(),

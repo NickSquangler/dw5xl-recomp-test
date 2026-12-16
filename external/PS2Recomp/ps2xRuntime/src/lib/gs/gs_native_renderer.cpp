@@ -68,6 +68,12 @@ struct DecodePush
     uint32_t tbp, tbw, psm, cbp, cpsm, texa, width, height, vramWords;
 };
 static_assert(sizeof(DecodePush) == 36, "DecodePush must match native_texdecode.comp");
+// DW5XL-DEBUG issue 118: PS2X_SHINE_ID_VIEW=1 paints shine-mapped draws with their map's number (tests)
+bool shineIdView()
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_SHINE_ID_VIEW"); return v && *v == '1'; }();
+    return on;
+}
 ResourceLayout decodeLayout()
 {
     ResourceLayout l{};
@@ -182,6 +188,14 @@ struct RtPush
     uint32_t info[4];    // VRAM words, frame number, rays per pixel, the pass
 };
 static_assert(sizeof(RtPush) == 128, "RtPush must match native_rt.h");
+// Issue 118: the effect lights without ray tracing also read the shiny pixels' records (12, as in rtLayout)
+ResourceLayout lightsLayout()
+{
+    ResourceLayout l = effectsLayout();
+    l.sets[0].storage_buffer_mask |= 1u << 12;
+    for (int i = 7; i < 13; ++i) l.sets[0].meta[i].array_size = 1;
+    return l;
+}
 ResourceLayout rtLayout()
 {
     ResourceLayout l = effectsLayout();
@@ -723,7 +737,8 @@ struct NativeRenderer::Impl
         const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
         ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
         gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
-        lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &el));   // issue 112
+        const ResourceLayout ll = lightsLayout();   // issue 118: with the shiny pixels' records
+        lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &ll));   // issue 112
         sky = device.request_program(device.request_shader(k_native_sky_comp, sizeof(k_native_sky_comp), &el));   // issue 114
         sunFx = device.request_program(device.request_shader(k_native_sunfx_comp, sizeof(k_native_sunfx_comp), &el));
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
@@ -791,37 +806,44 @@ struct NativeRenderer::Impl
 
     // An HD replacement for this texture when the pack has one (the same lookup paraLLEl-GS's textures use). Naming a
     // texture hashes its texels, so the answer is kept until the texture's own memory (or palette) changes.
-    struct Replacement { uint64_t version = ~0ull; ImageHandle image; };
+    struct Replacement { uint64_t version = ~0ull; ImageHandle image; bool pbr = false; };
     struct PairHash
     {
         size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
     };
-    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps;
+    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps, pbrMaps;
     // clamp: the draw's CLAMP register. Region-clamped draws (menu text, icons, portraits) use replacements named after
     // their region, as PCSX2 names them; rect gets the texels the replacement covers. shine: the texture's shine map
     // (specular highlights) instead of its replacement.
     ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t rect[4],
-                            bool shine = false)
+                            bool shine = false, bool wantPbr = false, bool *gotPbr = nullptr)
     {
+        if (gotPbr) *gotPbr = false;
         if (!textures) return {};
         const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
         TextureRegion::fromClamp(tex0, clamp).rect(tex0, rect[0], rect[1], rect[2], rect[3]);
         const GSMemoryShadow &memory = textures->memory();
         const uint64_t version = memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
                                  memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
-        auto &cache = shine ? shineMaps : replacements;
+        auto &cache = shine ? (wantPbr ? pbrMaps : shineMaps) : replacements;   // issue 118: pbrMaps: .pbr first
         if (cache.size() > 8192) cache.clear();
         const uint64_t regionKey = (uint64_t(rect[0]) << 48) ^ (uint64_t(rect[1]) << 32) ^ (uint64_t(rect[2]) << 16) ^ rect[3];
         Replacement &r = cache[{tex0 ^ (regionKey * 0x9E3779B97F4A7C15ull), texa}];
-        if (r.version == version) return r.image;
-        bool pending = false;
-        ImageHandle hd = shine ? textures->lookupShine(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending)
+        if (r.version == version)
+        {
+            if (gotPbr) *gotPbr = r.pbr;
+            return r.image;
+        }
+        bool pending = false, isPbr = false;
+        ImageHandle hd = shine ? textures->lookupShine(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending, wantPbr, &isPbr)
                                : textures->lookup(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending);
         if (hd || !pending)   // while one is still loading, ask again
         {
             r.version = version;
             r.image = hd;
+            r.pbr = isPbr && hd;
         }
+        if (gotPbr) *gotPbr = isPbr && hd;
         return hd;
     }
 
@@ -2198,14 +2220,36 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         textures->hasShineMaps())
     {
         uint32_t shineRect[4];
-        if (ImageHandle map = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, shineRect, true))
+        // issue 118: SPECULAR PBR asks for the texture's .pbr map first (bit 31), and shades PBR (bit 30) with either
+        const bool pbr = native::Scene::specularPbr();
+        bool isPbr = false;
+        if (ImageHandle map = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, shineRect, true, pbr, &isPbr))
         {
             flags |= 1u << 26;
             if (!(flags & (1u << 20)))   // without an HD replacement the map covers the same texels one would
                 for (int k = 0; k < 4; ++k) st.hdRect[k] = float(shineRect[k]);
-            const uint32_t strength = uint32_t(std::lround(native::Scene::specularMax() * 65535.0f));
+            if (isPbr) flags |= (1u << 30) | (1u << 31);   // issue 118: PBR shading with the .pbr map (without one: as ON)
+            uint32_t strength = uint32_t(std::lround(native::Scene::specularMax() * 65535.0f));
+            // DW5XL-DEBUG issue 118 (PS2X_SHINE_ID_VIEW=1): the draw's pixels are painted with its map's number instead
+            // (native_draw.frag; the number in place of the strength), one [shine:id] line per map: tests measure each
+            // texture's pixels
+            if (shineIdView())
+            {
+                static std::unordered_map<const void *, uint32_t> ids;
+                auto it = ids.find(map.get());
+                if (it == ids.end())
+                {
+                    it = ids.emplace(map.get(), uint32_t(ids.size() + 1u)).first;
+                    gs::TextureName n;
+                    const std::string name = textures->name(tex0Bits(c.tex0), texaBits(s.texa), n, nullptr, c.clamp)
+                                                 ? gs::GSTextureReplacer::fileName(n) : std::string("?");
+                    std::printf("[shine:id] id=%u pbr=%d texture=%s\n", it->second, isPbr ? 1 : 0, name.c_str());
+                }
+                strength = it->second & 0xFFFFu;
+            }
             st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (strength << 16);
             ++native::counters().shineDraws;
+            if (isPbr) ++native::counters().pbrDraws;
         }
     }
     const uint32_t csel = (c.alpha >> 4) & 3u;
@@ -3391,6 +3435,10 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             ap.lightFlags = (fx.lights ? 1u : 0u) | (volumes ? 2u : 0u) | (fx.lights && native::Scene::effectShadows() ? 4u : 0u);
             ap.time = float(m_frameSeq) / 30.0f;
             ap.lightStrength = 1.0f;
+            if (native::Scene::specular() && native::Scene::specularPbr())   // issue 118: highlights from the records
+                ap.lightFlags |= 8u | ((uint32_t(m_frameSeq) & 0x7FFFFFu) << 9);
+            impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u);
+            cmd.set_storage_buffer(0, 12, *impl.reflect);
             mark(4);
             if (rt & native::Scene::RtLights)
             {
@@ -4018,8 +4066,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         rp.render_area = {{0, 0}, {s.W, s.H}};
         // issue 116: shine-mapped draws record their pixels when the reflections are traced
         impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u);
-        const uint32_t reflectBits = impl.rtCapable && native::Scene::specular() && native::Scene::rayTraced(native::Scene::RtReflections)
+        // (issue 118: also for SPECULAR PBR, whose effect lights take their highlights from the records)
+        const uint32_t reflectBits = native::Scene::specular() && ((impl.rtCapable && native::Scene::rayTraced(native::Scene::RtReflections)) ||
+                                                                   native::Scene::specularPbr())
                                          ? 0x80000000u | (uint32_t(m_frameSeq) & 0xFFFFFFu) : 0u;
+        const uint32_t idViewBit = shineIdView() ? 0x40000000u : 0u;   // DW5XL-DEBUG issue 118
         cmd.begin_render_pass(rp);
         cmd.set_opaque_state();
         cmd.set_specialization_constant_mask(0);
@@ -4110,7 +4161,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
-                push.reflect = reflectBits;
+                push.reflect = reflectBits | idViewBit;
                 push.reflectWidth = s.W;
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));

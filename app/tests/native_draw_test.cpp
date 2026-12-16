@@ -2432,7 +2432,7 @@ void pictureHeightChecks()
 // shine map. The light is placed so that at one pixel the half vector is the normal (N.H = 1): there the highlight
 // must add specularMax * map * N.L * light colour / 128 (within 1); a map of 0, SPECULAR off, or a light behind the
 // surface (N.L = 0, as in a shadow) must leave the frame exactly as without a map.
-struct SpecFrame { bool specular; uint32_t texPage; float light[3]; };
+struct SpecFrame { bool specular; uint32_t texPage; float light[3]; bool pbr = false; };   // pbr: issue 118
 uint64_t specTex0(uint32_t page)   // TEX0 as the renderer names it (tex0Bits): CT32 64x64, TCC, modulate
 {
     return uint64_t(page * 32u) | (1ull << 14) | (6ull << 26) | (6ull << 30) | (1ull << 34);
@@ -2471,6 +2471,26 @@ void specularChecks()
             std::vector<uint32_t> map(4 * 4, t == 0 ? 0xFFFFFFFFu : 0xFF000000u);
             CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 4, 4));
         }
+        // issue 118: PBR maps (roughness, metalness, normal x, y). Texture 1 (grey): rough, not metal, every normal
+        // tilted along u (x 200: about 35 degrees); texture 2 (red, page 420): metal, roughness 0.7, flat
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = 420u * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            namer->memory().beginTransfer(c);
+            std::vector<uint32_t> img(64 * 64, 0x80202080u);
+            namer->memory().upload(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+        }
+        const uint32_t pbrPages[2] = {texPages[1], 420u}, pbrTexels[2] = {0x80C800FFu, 0x8080FFB3u};
+        for (int t = 0; t < 2; ++t)
+        {
+            ps2x::gs::TextureName n;
+            CHECK(namer->name(specTex0(pbrPages[t]), 0, n));
+            n.shine = true;
+            n.pbr = true;
+            std::vector<uint32_t> map(4 * 4, pbrTexels[t]);
+            CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 4, 4));
+        }
     }
     ps2x::native::Scene::setPerPixelLighting(true);
     ps2x::native::Scene::setShadows(false);
@@ -2480,13 +2500,13 @@ void specularChecks()
     std::vector<uint8_t> vram(4u << 20);
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
     catch (const std::exception &e) { std::printf("SKIP specular: %s\n", e.what()); return; }
-    for (int t = 0; t < 2; ++t)
+    for (int t = 0; t < 3; ++t)
     {
         GSTransferCommand c{};
-        c.bitbltbuf.dbp = texPages[t] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.bitbltbuf.dbp = (t < 2 ? texPages[t] : 420u) * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
         c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
         b.BeginTransfer(c);
-        std::vector<uint32_t> img(64 * 64, texels[t]);
+        std::vector<uint32_t> img(64 * 64, t < 2 ? texels[t] : 0x80202080u);
         b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
     }
     // the pixel where N.H = 1: (70, 58), inside the strip's first triangle; its view position on that triangle
@@ -2504,6 +2524,7 @@ void specularChecks()
     const float lightColor[3] = {100.0f, 80.0f, 60.0f};
     const auto drawFrame = [&](uint32_t slot, const SpecFrame &f) {
         ps2x::native::Scene::setSpecular(f.specular);
+        ps2x::native::Scene::setSpecularPbr(f.pbr);
         auto m = std::make_shared<ps2x::native::Batch>(*meshFor(v));
         for (int k = 0; k < 3; ++k)
         {
@@ -2596,6 +2617,61 @@ void specularChecks()
     CHECK(worst <= 1);
     CHECK(map0Diff == 0u);
     CHECK(behindDiff == 0u);
+
+    // Issue 118 (SPECULAR PBR): the .pbr maps are found; the tilted normals light the rough grey surface less when
+    // the light comes straight on (N.L about 0.82 instead of 1); the red metal's highlight is red (metal reflects its
+    // own colour: more red added than green, and some green: Fresnel)
+    {
+        const float headOn[3] = {0.0f, 0.0f, -1.0f};
+        uint64_t pbrFound[2] = {0, 0};
+        const uint32_t pbrPages[2] = {texPages[1], 420u};
+        for (int tries = 0; tries < 300 && !(pbrFound[0] && pbrFound[1]); ++tries)
+        {
+            for (int t = 0; t < 2; ++t)
+            {
+                const uint64_t before = ps2x::native::counters().pbrDraws.load();
+                drawFrame(6, SpecFrame{true, pbrPages[t], {toward[0], toward[1], toward[2]}, true});
+                pbrFound[t] = ps2x::native::counters().pbrDraws.load() - before;
+            }
+            if (!(pbrFound[0] && pbrFound[1])) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(pbrFound[0] && pbrFound[1]);
+        drawFrame(0, SpecFrame{false, pbrPages[0], {headOn[0], headOn[1], headOn[2]}});
+        drawFrame(1, SpecFrame{true, pbrPages[0], {headOn[0], headOn[1], headOn[2]}, true});
+        drawFrame(2, SpecFrame{false, pbrPages[1], {toward[0], toward[1], toward[2]}});
+        drawFrame(3, SpecFrame{true, pbrPages[1], {toward[0], toward[1], toward[2]}, true});
+        // criterion 2: a texture with a shine map and no .pbr map looks in PBR as in ON
+        drawFrame(4, SpecFrame{true, texPages[0], {toward[0], toward[1], toward[2]}});
+        drawFrame(5, SpecFrame{true, texPages[0], {toward[0], toward[1], toward[2]}, true});
+        b.SnapshotVram(mem);
+        uint32_t noMapDiff = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+                noMapDiff += word(4, x, y) != word(5, x, y);
+        uint32_t drawn = 0, darkerTilt = 0, changed = 0;
+        long sumDelta = 0;
+        for (uint32_t y = 0; y < 192; y += 2)
+            for (uint32_t x = 0; x < 256; x += 2)
+            {
+                const uint32_t a = word(0, x, y), p = word(1, x, y);
+                if (a == word(0, 255, 191)) continue;   // the background
+                ++drawn;
+                darkerTilt += int(p & 0xFF) <= int(a & 0xFF) - 8;
+                changed += p != a;
+                sumDelta += int(p & 0xFF) - int(a & 0xFF);
+            }
+        const uint32_t mo = word(2, 70, 58), mp = word(3, 70, 58);
+        const int dr = int(mp & 0xFF) - int(mo & 0xFF), dg = int((mp >> 8) & 0xFF) - int((mo >> 8) & 0xFF);
+        std::printf("specular pbr: maps found %llu/%llu; tilted normals, light head-on: %u of %u pixels darker by 8+ (%u changed, red %+.1f on average, off %06x at 70,58); "
+                    "red metal at N.H = 1: off %06x pbr %06x (red +%d, green +%d); "
+                    "no .pbr map: %u pixels differ from ON\n", (unsigned long long)pbrFound[0],
+                    (unsigned long long)pbrFound[1], darkerTilt, drawn, changed, double(sumDelta) / std::max(drawn, 1u),
+                    word(0, 70, 58) & 0xFFFFFFu, mo & 0xFFFFFFu, mp & 0xFFFFFFu, dr, dg, noMapDiff);
+        CHECK(drawn > 100u && darkerTilt * 10u >= drawn * 9u);
+        CHECK(dr > 2 * dg && dg > 0);
+        CHECK(noMapDiff == 0u);
+        ps2x::native::Scene::setSpecularPbr(false);
+    }
     ps2x::native::Scene::setSpecular(true);
 #ifdef _WIN32
     _putenv_s("PS2X_TEXTURES", "");

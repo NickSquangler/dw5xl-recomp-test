@@ -232,8 +232,9 @@ bool reflect_record(ivec2 X, out vec3 n, out vec4 tint, out float sharp)
 	n = vec3(0.0); tint = vec4(0.0); sharp = 0.0;
 	if ((r.w & 0x80000000u) == 0u)
 		return false;
-	const uint seq = r.w & 0xFFFFFFu, now = registers.rt_info.y & 0xFFFFFFu;
-	if (seq != now && ((seq + 1u) & 0xFFFFFFu) != now)
+	// (issue 118: 23 bits of frame number; bit 23 marks a .pbr map)
+	const uint seq = r.w & 0x7FFFFFu, now = registers.rt_info.y & 0x7FFFFFu;
+	if (seq != now && ((seq + 1u) & 0x7FFFFFu) != now)
 		return false;   // an older frame's
 	const float z = uintBitsToFloat(r.y), d = view_depth(gs_z(X));
 	if (gs_z(X) <= 1.5 || abs(z - d) > max(4.0, d * 0.01))

@@ -55,7 +55,8 @@ struct DrawState
 	                    // shine map (specular highlights; pad2[1]: its index in uHd (16 bits), strength (16 bits)), 28
 	                    // texels from the texture cache (issue 103: decoded images in the HD array), 29 the texture
 	                    // cache's image with its mip levels, filtered by the GPU (issue 103 M3); their slot: region_u
-	                    // bits 20-31; 27 a 1:1 sprite (FST, one texel per PS2 pixel): texel-aligned (see main)
+	                    // bits 20-31; 27 a 1:1 sprite (FST, one texel per PS2 pixel): texel-aligned (see main);
+	                    // issue 118: 30 PBR shading (SPECULAR PBR), 31 the shine map is a .pbr map
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -83,7 +84,8 @@ layout(push_constant) uniform Registers
 	uint pass;          // bit 0: blending pass (colour, the blend factor in alpha); bit 1: the part that FAILS the
 	                    // alpha test (AFAIL modes), else the part that passes
 	uint vram_words;    // words per VRAM copy
-	uint reflect;       // issue 116: bit 31 record shiny pixels (flag 26) for the traced reflections, bits 0-23 the frame
+	uint reflect;       // issue 116: bit 31 record shiny pixels (flag 26) for the traced reflections, bits 0-23 the frame;
+	                    // bit 30 (DW5XL-DEBUG issue 118): the shine-map number view
 	uint reflect_width; // the picture's width (the records' row length)
 } registers;
 // issue 116: one record per picture pixel (native_rt.h rt_reflect)
@@ -213,6 +215,7 @@ void main()
 	vec2 texSize = 1.0 / (ST.texel_scale * 16.0);
 	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
 	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
+	vec3 pdx = dFdx(vView), pdy = dFdy(vView);   // issue 118: the surface's change per pixel, for the normal map's frame
 	// Issue 101 (sharper 2D, flag 27): a sprite whose texels map 1:1 onto PS2 pixels. The GS reads texel floor(u(i))
 	// for PS2 pixel i (u taken at the pixel's corner); here texel floor(u(i)) lies exactly over PS2 pixel i, and each
 	// high-resolution pixel reads the point of it under its own centre c: t = c + floor(u - x), u - x being the same
@@ -228,18 +231,40 @@ void main()
 	vec4 cv = vColor * 255.0;
 	vec3 specN = vec3(0.0);   // specular highlights (flag 26): the unit normal and the lit share (N.L, 0 in shadow)
 	float specLit = 0.0;
+	// Issue 118 (SPECULAR PBR, flag 30; flag 31: the map is a .pbr map: roughness, metalness, normal x, y)
+	const bool pbrShade = flag(26) && flag(30);
+	const bool pbrMap = pbrShade && flag(31);
+	vec4 pbrTexel = vec4(0.0);
+	if (pbrShade)
+		pbrTexel = textureGrad(SHINE_MAP, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw);
 	if (flag(16))
 	{
 		// Phase 2: the character program's lighting, min(vf12 * max(N.L, 0) + vf15, vf29), at every pixel instead of
 		// at the corners (N: the interpolated normal at the corners' length, as the game's weighted normals).
 		float len = length(vNormal);
 		vec3 n = len > 1e-6 ? vNormal * (vNormalLength / len) : vec3(0.0);
+		if (pbrMap && len > 1e-6)
+		{
+			// issue 118: the normal map bends the normal; its frame (texture u, v in view space) from the derivatives
+			// of the surface and of the texture coordinates (cotangent frame: no tangents needed from the mesh)
+			vec3 N = vNormal / len;
+			vec3 dp2perp = cross(pdy, N), dp1perp = cross(N, pdx);
+			vec3 T = dp2perp * tdx.x + dp1perp * tdy.x;
+			vec3 B = dp2perp * tdx.y + dp1perp * tdy.y;
+			vec2 nxy = clamp((pbrTexel.ba * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+			if (dot(T, T) > 1e-20 && dot(B, B) > 1e-20)
+			{
+				// each axis made unit on its own: a stretched mapping keeps the map's tilt on both axes
+				vec3 bent = normalize(normalize(T) * nxy.x + normalize(B) * nxy.y + N * sqrt(max(1.0 - dot(nxy, nxy), 0.05)));
+				n = bent * vNormalLength;
+			}
+		}
 		float nl = max(dot(n, ST.light.xyz), 0.0);
 		if (flag(17) && !flag(19))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
 		if (flag(26) && len > 1e-6)
 		{
-			specN = vNormal / len;
+			specN = pbrMap ? normalize(n) : vNormal / len;
 			specLit = min(nl, 1.0);
 		}
 		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
@@ -329,13 +354,41 @@ void main()
 			// Blinn-Phong from the program's light: map red = how shiny, alpha = how sharp (exponent 8..32); the
 			// highlight takes the light's and the texel's colour (metal reflects its own colour), at most the
 			// strength's share of full brightness. A map value of 0 adds exactly nothing.
-			vec4 m = textureGrad(SHINE_MAP, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw);
-			float e = 8.0 * exp2(2.0 * m.a);
-			vec3 h = normalize(normalize(ST.light.xyz) - normalize(vView));
-			float k = float(ST.pad2[1] >> 16u) / 65535.0 * m.r * pow(max(dot(specN, h), 0.0), e) * specLit;
-			shineMap = m;
-			shineTexel = ct.rgb;
-			c.rgb = min(c.rgb + k * 255.0 * (ST.light_color.rgb / 128.0) * (ct.rgb / 128.0), 255.0);
+			const float strength = float(ST.pad2[1] >> 16u) / 65535.0;
+			if (pbrShade)
+			{
+				// Issue 118: PBR. Roughness and metalness from the .pbr map, else from the shine map (sharp -> smooth,
+				// shiny -> metal). GGX highlight with Smith shadowing and Schlick's Fresnel; metal reflects its own
+				// colour and keeps less of the diffuse light. Scaled so the default strength (0.35) is 1.
+				vec4 m = pbrMap ? pbrTexel : textureGrad(SHINE_MAP, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw);
+				float rough = clamp(pbrMap ? m.r : mix(0.9, 0.3, m.a), 0.08, 1.0);
+				float metal = pbrMap ? m.g : smoothstep(0.45, 0.8, m.r);
+				vec3 albedo = clamp(ct.rgb / 128.0, 0.0, 1.0);
+				vec3 L = normalize(ST.light.xyz), V = -normalize(vView), H = normalize(L + V);
+				float nv = max(dot(specN, V), 1e-3), nh = max(dot(specN, H), 0.0), vh = max(dot(V, H), 0.0);
+				float a = rough * rough, a2 = a * a;
+				float d = nh * nh * (a2 - 1.0) + 1.0;
+				float D = a2 / (3.14159265 * d * d);
+				float kg = (rough + 1.0) * (rough + 1.0) / 8.0;
+				float G = 1.0 / ((nv * (1.0 - kg) + kg) * (specLit * (1.0 - kg) + kg));   // G / (NV NL), NL = specLit
+				vec3 F0 = mix(vec3(0.04), albedo, metal);
+				vec3 F = F0 + (1.0 - F0) * pow(1.0 - vh, 5.0);
+				vec3 spec = D * G * F * 0.25 * specLit * 3.14159265 * (strength / 0.35);
+				c.rgb *= 1.0 - 0.08 * metal;   // metal keeps most of the game's diffuse light (its look wins: spec 118)
+				c.rgb = min(c.rgb + spec * 255.0 * (ST.light_color.rgb / 128.0), 255.0);
+				shineMap = vec4(mix(0.25, 1.0, metal) * (1.0 - rough), 0.0, 0.0, 1.0 - rough);   // for the reflections
+				shineTexel = mix(vec3(255.0), ct.rgb, metal);   // a non-metal's reflection is not tinted
+			}
+			else
+			{
+				vec4 m = textureGrad(SHINE_MAP, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw);
+				float e = 8.0 * exp2(2.0 * m.a);
+				vec3 h = normalize(normalize(ST.light.xyz) - normalize(vView));
+				float k = strength * m.r * pow(max(dot(specN, h), 0.0), e) * specLit;
+				shineMap = m;
+				shineTexel = ct.rgb;
+				c.rgb = min(c.rgb + k * 255.0 * (ST.light_color.rgb / 128.0) * (ct.rgb / 128.0), 255.0);
+			}
 		}
 	}
 	if (flag(17) && (!flag(16) || flag(19)))
@@ -378,7 +431,8 @@ void main()
 		const uint i = uint(gl_FragCoord.y) * registers.reflect_width + uint(gl_FragCoord.x);
 		reflectRecords.r[i] = uvec4(packSnorm2x16(oct_encode(specN)), floatBitsToUint(vView.z),
 		                            packUnorm4x8(vec4(shineTexel / 255.0, clamp(shineMap.r, 0.0, 1.0))),
-		                            0x80000000u | (uint(clamp(shineMap.a, 0.0, 1.0) * 127.0) << 24u) | (registers.reflect & 0xFFFFFFu));
+		                            0x80000000u | (uint(clamp(shineMap.a, 0.0, 1.0) * 127.0) << 24u) | (pbrMap ? 0x800000u : 0u) |
+		                            (registers.reflect & 0x7FFFFFu));   // issue 118: bit 23 a .pbr map, 23 bits of frame
 	}
 
 	float stored_alpha = flag(10) ? float(uint(c.a) | 0x80u) : c.a;
@@ -390,4 +444,11 @@ void main()
 	}
 	else
 		FragColor = vec4(c.rgb, stored_alpha) / 255.0;
+	// DW5XL-DEBUG issue 118 (PS2X_SHINE_ID_VIEW): a shine-mapped draw paints its map's number (pad2[1] high half) and
+	// a marker (blue 171) instead, opaque; tests measure each texture's pixels
+	if ((registers.reflect & 0x40000000u) != 0u && flag(26))
+	{
+		const uint id = ST.pad2[1] >> 16u;
+		FragColor = vec4(float(id & 255u), float((id >> 8u) & 255u), 171.0, 255.0) / 255.0;
+	}
 }
