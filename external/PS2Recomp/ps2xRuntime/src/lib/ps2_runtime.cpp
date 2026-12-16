@@ -877,10 +877,14 @@ namespace ps2x_dev
                         s_aoNs += aoNs; s_giNs += giNs; total += aoNs + giNs;
                         uint64_t fxAt[ps2x::native::Counters::EffectsAtCount];
                         for (uint32_t i = 0; i < ps2x::native::Counters::EffectsAtCount; ++i) { fxAt[i] = n.effectsAt[i].load() - s_fxAt[i]; s_fxAt[i] += fxAt[i]; }
+                        // issue 121: the sky pass per game frame and its bakes (ms per game frame, bakes in the window)
+                        static uint64_t s_skyNs = 0, s_skyBakeNs = 0, s_skyBakes = 0;
+                        const uint64_t skyNs = n.gpuSkyNs.load() - s_skyNs, skyBakeNs = n.gpuSkyBakeNs.load() - s_skyBakeNs, skyBakes = n.skyBakes.load() - s_skyBakes;
+                        s_skyNs += skyNs; s_skyBakeNs += skyBakeNs; s_skyBakes += skyBakes;
                         if (groups)
                             std::fprintf(stderr, "[native:gpu] tick=%llu ms/s total=%.2f load=%.2f shadowMap=%.2f effects=%.2f draws=%.2f "
                                          "writeBack=%.2f occlusion=%.2f bounce=%.2f smaa=%.2f ms/frame total=%.3f draws=%.3f occlusion=%.3f bounce=%.3f smaa=%.3f "
-                                         "per=%s frames=%llu groups=%llu effectsAt hud/read/frameEnd/writeBack=%llu/%llu/%llu/%llu smaaPasses=%llu\n",
+                                         "per=%s frames=%llu groups=%llu effectsAt hud/read/frameEnd/writeBack=%llu/%llu/%llu/%llu smaaPasses=%llu sky=%.3f skyBake=%.3f skyBakes=%llu\n",
                                          static_cast<unsigned long long>(tick), total / 1e6 / secs, ns[0] / 1e6 / secs,
                                          ns[1] / 1e6 / secs, ns[2] / 1e6 / secs, ns[3] / 1e6 / secs, ns[4] / 1e6 / secs,
                                          aoNs / 1e6 / secs, giNs / 1e6 / secs, aaNs / 1e6 / secs,
@@ -890,7 +894,8 @@ namespace ps2x_dev
                                          static_cast<unsigned long long>(groups),
                                          static_cast<unsigned long long>(fxAt[0]), static_cast<unsigned long long>(fxAt[1]),
                                          static_cast<unsigned long long>(fxAt[2]), static_cast<unsigned long long>(fxAt[3]),
-                                         static_cast<unsigned long long>(aaPasses));
+                                         static_cast<unsigned long long>(aaPasses), skyNs / 1e6 / double(perFrame), skyBakeNs / 1e6 / double(perFrame),
+                                         static_cast<unsigned long long>(skyBakes));
                         // issue 116 (RAY TRACING): scenes built, triangles and draws per scene, traced passes by effect,
                         // GPU ms per game frame of the scene's build and of the traced sun shadows
                         if (ps2x::native::Scene::rayTracing())

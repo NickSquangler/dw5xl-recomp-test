@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL fork, issue 101: see gs_native_renderer.h.
+#include "ps2_runtime.h"   // issue 121: the game folder (sky_stages.txt); before Windows headers
 #include "gs_native_renderer.h"
 #include "gs_scene_phase.h"
 #include "runtime/wait_times.h"
@@ -23,6 +24,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <sstream>
+#include <fstream>
+#include <filesystem>
 
 namespace
 {
@@ -131,6 +136,8 @@ ResourceLayout vertexLayout()
 }
 // The ground shadow pass's push constants (native_shadow_apply.comp Registers).
 // The effect passes (shadows on the ground, occlusion, bounce light) over a picture (A1: native_apply_common.h).
+// Issue 121: the sky panorama (native_sky_bake.comp): the upper half, baked in bands of rows over a battle's first frames
+constexpr uint32_t kSkyPanoW = 4096u, kSkyPanoH = 1024u, kSkyBandRows = 64u;
 struct ApplyPush
 {
     uint32_t size[2];
@@ -369,6 +376,20 @@ struct NativeRenderer::Impl
 {
     Device &device;
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr, *sky = nullptr, *sunFx = nullptr;
+    Program *skyBake = nullptr;   // issue 121: the battle's sky panorama (native_sky_bake.comp)
+    ImageHandle skyPano;          // issue 121: 4096 x 1024 rgba16f, the upper half of the sky (made on first use)
+    void ensureSkyPano()
+    {
+        if (skyPano) return;
+        ImageCreateInfo info{};
+        info.width = kSkyPanoW;
+        info.height = kSkyPanoH;
+        info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;   // (copy: PS2X_SKY_DUMP)
+        info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+        info.layout = ImageLayout::General;
+        skyPano = device.create_image(info);
+    }
     Program *texDecode = nullptr;   // issue 103 step 3
     Program *rt = nullptr, *lightsRt = nullptr;   // issue 116: the ray-traced passes, the effect lights with traced shadows
     bool rtCapable = false;
@@ -741,6 +762,7 @@ struct NativeRenderer::Impl
         lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &ll));   // issue 112
         sky = device.request_program(device.request_shader(k_native_sky_comp, sizeof(k_native_sky_comp), &el));   // issue 114
         sunFx = device.request_program(device.request_shader(k_native_sunfx_comp, sizeof(k_native_sunfx_comp), &el));
+        skyBake = device.request_program(device.request_shader(k_native_sky_bake_comp, sizeof(k_native_sky_bake_comp), &el));   // issue 121
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
         {
             // issue 116: ray tracing where the GPU has ray queries and acceleration structures (PS2X_RT=0: never)
@@ -2809,6 +2831,8 @@ void NativeRenderer::collectGpuTimes()
         n.gpuRtBuildNs += fxNs(6, 7);   // issue 116
         n.gpuRtNs += fxNs(8, 9);
         n.gpuRtReflectNs += fxNs(10, 11);
+        n.gpuSkyNs += fxNs(12, 13);   // issue 121
+        n.gpuSkyBakeNs += fxNs(14, 15);
         if (m.effectsOnly)
         {
             m_gpuMarks.pop_front();
@@ -2952,6 +2976,39 @@ void NativeRenderer::taaStartResolve(uint32_t fbp)
         }
     }
     if (!m_taaMotionKnown) ++n.taaMotion[2];
+}
+
+// DW5XL-DEBUG issue 121: writes the baked sky panorama (PS2X_SKY_DUMP) as an 8-bit PPM at a quarter size, alpha ignored
+void NativeRenderer::collectSkyDump()
+{
+    if (m_skyDump.done && !m_skyDump.done->is_signalled()) return;
+    const auto *h = static_cast<const uint16_t *>(m_impl->device.map_host_buffer(*m_skyDump.buffer, MEMORY_ACCESS_READ_BIT));
+    const char *path = std::getenv("PS2X_SKY_DUMP");
+    if (h && path)
+    {
+        const auto half = [](uint16_t v) {
+            const uint32_t e = (v >> 10) & 31u, m = v & 1023u;
+            const float x = e == 0 ? float(m) / 1024.0f / 16384.0f : std::ldexp(1.0f + float(m) / 1024.0f, int(e) - 15);
+            return (v & 0x8000u) ? -x : x;
+        };
+        const uint32_t W = kSkyPanoW / 4u, H = kSkyPanoH / 4u;
+        if (FILE *f = std::fopen(path, "wb"))
+        {
+            std::fprintf(f, "P6\n%u %u\n255\n", W, H);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                {
+                    const uint16_t *t = h + (size_t(y * 4u) * kSkyPanoW + x * 4u) * 4u;
+                    unsigned char px[3];
+                    for (int c = 0; c < 3; ++c) px[c] = (unsigned char)(std::clamp(half(t[c]), 0.0f, 1.0f) * 255.0f + 0.5f);
+                    std::fwrite(px, 1, 3, f);
+                }
+            std::fclose(f);
+            std::fprintf(stderr, "[sky:bake] panorama written to %s\n", path);
+        }
+    }
+    m_skyDump.buffer.reset();
+    m_skyDump.done.reset();
 }
 
 // DW5XL-DEBUG issue 105 (A1): prints the effect view's counters of the frames the GPU has finished (wait: all of them,
@@ -3147,6 +3204,22 @@ bool NativeRenderer::effectsSurface(const void *surface) const
 // own depth: the native draws' continuous Z; VRAM's Z only where the picture was loaded from VRAM), once. With an
 // effect view (PS2X_EFFECT_VIEW) the picture gets one pass's own result instead (A1).
 // DW5XL-DEBUG issue 114: PS2X_SKY_SUN=x,y,z puts the sun at that view-space direction (checks of shafts and flare)
+// DW5XL-DEBUG issue 121: PS2X_SKY_SUN_WORLD=x,y,z (world, y down) a light fixed in the world, turned into the view
+// by the sky's rotation each frame as the game's own light is (the disc check: a low sun the camera can see)
+static bool skySunWorldOverride(const float *viewToWorld, float out[3])
+{
+    static const struct O { bool on = false; float v[3] = {}; } o = [] {
+        O r;
+        const char *e = std::getenv("PS2X_SKY_SUN_WORLD");
+        r.on = e && std::sscanf(e, "%f,%f,%f", &r.v[0], &r.v[1], &r.v[2]) == 3;
+        return r;
+    }();
+    if (!o.on) return false;
+    for (int c = 0; c < 3; ++c)   // view_c = sum_i R[3c + i] * world_i (R's columns are the view axes in the world)
+        out[c] = viewToWorld[3 * c] * o.v[0] + viewToWorld[3 * c + 1] * o.v[1] + viewToWorld[3 * c + 2] * o.v[2];
+    return true;
+}
+
 static bool skySunOverride(float out[3])
 {
     static const struct O { bool on = false; float v[3] = {}; } o = [] {
@@ -3294,7 +3367,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     ap.giStrength = native::Scene::giStrength();
     ShadowBlock block{};   // bound (the layout's), not read by these passes
     const uint32_t gx = (s.W + 7u) / 8u, gy = (s.H + 7u) / 8u;
-    const auto effect = [&](Program *program) {
+    const auto effect = [&](Program *program, bool pano = false) {
         cmd.set_program(program);
         cmd.enable_subgroup_size_control(false);
         cmd.set_subgroup_size_log2(false, 0, 0);
@@ -3302,7 +3375,10 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.set_storage_texture(0, 0, s.color->get_view());
         cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
         std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
-        cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+        if (pano)   // issue 121: the sky panorama (the sun effects read the clouds over the disc)
+            cmd.set_texture(0, 3, impl.skyPano->get_view(), StockSampler::LinearWrap);
+        else
+            cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
         cmd.set_storage_buffer(0, 4, *impl.scratch);
         cmd.set_storage_buffer(0, 5, *impl.viewStats);
         cmd.push_constants(&ap, 0, sizeof(ap));
@@ -3324,7 +3400,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         mark(7);
         if (built) rt = fx.rt;
     }
-    const auto rtPass = [&](Program *program, uint32_t step, uint32_t rays, const ApplyPush &base) {
+    const auto rtPass = [&](Program *program, uint32_t step, uint32_t rays, const ApplyPush &base, bool pano = false) {
         RtPush rp{};
         rp.base = base;
         const float *L = fx.shadowLight;
@@ -3347,7 +3423,10 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.set_storage_texture(0, 0, s.color->get_view());
         cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
         std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
-        cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+        if (pano)   // issue 121: the sky panorama (reflections that leave the scene)
+            cmd.set_texture(0, 3, impl.skyPano->get_view(), StockSampler::LinearWrap);
+        else
+            cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
         cmd.set_storage_buffer(0, 4, *impl.scratch);
         cmd.set_storage_buffer(0, 5, *impl.viewStats);
         impl.ensureReflect(64u);
@@ -3507,7 +3586,14 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         // issue 116: the shiny pixels the draws recorded (shine maps) reflect what one ray along their mirror direction
         // hits (the hit's light as the bounce light's: the game's light colour and ambient after the two planes)
         mark(10);
-        float la[6] = {fx.lightColor[0], fx.lightColor[1], fx.lightColor[2], fx.ambient[0], fx.ambient[1], fx.ambient[2]};
+        // issue 121: then the sky's rotation (9) and the panorama's share (0: no sky; SKY NEW drew one this frame)
+        float la[16] = {fx.lightColor[0], fx.lightColor[1], fx.lightColor[2], fx.ambient[0], fx.ambient[1], fx.ambient[2]};
+        const bool skyInReflections = m_skySun.valid && m_skySun.share > 0.0f && impl.skyPano;
+        if (skyInReflections)
+        {
+            std::memcpy(la + 6, m_skySun.viewToWorld, sizeof(m_skySun.viewToWorld));
+            la[15] = m_skySun.share;
+        }
         std::memcpy(cmd.update_buffer(*impl.scratch, VkDeviceSize(s.W) * s.H * 8u, sizeof(la)), la, sizeof(la));
         Impl::barrierAll(cmd);
         static const float s_strength = [] {   // PS2X_REFLECT_STRENGTH: at most this share of the reflected light
@@ -3519,19 +3605,32 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         rp.giRadius = 3000.0f;
         rp.giStrength = s_strength;
         static const bool s_view = [] { const char *e = std::getenv("PS2X_RT_VIEW"); return e && std::strcmp(e, "reflections") == 0; }();
-        rtPass(impl.rt, 6u, 1u, rp);
+        rtPass(impl.rt, 6u, 1u, rp, skyInReflections);
         rtPass(impl.rt, 7u, 1u | (s_view ? 0x200u : 0u), rp);   // DW5XL-DEBUG PS2X_RT_VIEW=reflections
         mark(11);
         ++native::counters().rtPasses[4];
     }
     if (fx.sun && fx.view == 0)
     {
-        // issue 114: light shafts and the lens flare, from the sun at the game's light direction (view space)
+        // issue 114: light shafts and the lens flare, from the sun at the game's light direction (view space); issue 121:
+        // from the disc the sky drew this frame, dimmed by the clouds over it
         float sunDir[3] = {fx.light[0], fx.light[1], fx.light[2]};
         skySunOverride(sunDir);
+        const SkySun disc = m_skySun;
+        m_skySun.valid = false;
+        float game[2] = {-1.0f, -1.0f};   // DW5XL-DEBUG issue 121: the game's light on the picture (trace, the disc check)
+        if (disc.valid)
+            skySunWorldOverride(disc.viewToWorld, sunDir);
+        if (sunDir[2] > 1e-6f)
+        {
+            game[0] = (fx.camera[0] * sunDir[0] / sunDir[2] + fx.camera[2] - fx.ofx) * s.kx;
+            game[1] = (fx.camera[1] * sunDir[1] / sunDir[2] + fx.camera[3] - ap.ofy) * s.ky;
+        }
+        if (disc.valid)
+            std::memcpy(sunDir, disc.view, sizeof(sunDir));
         const float lx = sunDir[0], ly = sunDir[1], lz = sunDir[2];
         const float len = std::sqrt(lx * lx + ly * ly + lz * lz);
-        float p[16] = {};
+        float p[17] = {};   // issue 121: 13..16 the disc (up space) and the panorama share
         if (len > 1e-6f && lz / len > 0.05f)
         {
             p[0] = (fx.camera[0] * lx / lz + fx.camera[2] - fx.ofx) * s.kx;
@@ -3544,18 +3643,24 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         for (int k = 0; k < 3; ++k) p[3 + k] = 0.5f * (1.0f + fx.lightColor[k] / top) * (night > 0.5f ? 0.8f : 1.0f);
         p[6] = 0.35f * (1.0f - 0.7f * night);
         p[7] = 1.0f - night;
-        p[8] = std::fabs(fx.camera[0]) * 0.02f * s.kx;   // a little over the drawn disc (0.012 rad)
+        p[8] = std::fabs(fx.camera[0]) * 0.01f * s.kx;   // a little over the drawn disc (issue 121: 0.3 degrees, 0.00524 rad)
+        const bool pano = disc.valid && disc.share > 0.0f && impl.skyPano;
+        if (pano)
+        {
+            std::memcpy(p + 13, disc.up, sizeof(disc.up));
+            p[16] = disc.share;
+        }
         p[9] = std::floor(float(fx.frame[0]) * s.kx); p[10] = std::floor(float(fx.frame[1]) * s.ky);
         p[11] = std::ceil(float(fx.frame[2] + 1) * s.kx) - 1.0f; p[12] = std::ceil(float(fx.frame[3] + 1) * s.ky) - 1.0f;
         static const bool s_trace = std::getenv("PS2X_SKY_TRACE") != nullptr;   // DW5XL-DEBUG issue 114
         if (s_trace)
-            std::fprintf(stderr, "[sky:sun] front=%d at=%.1f,%.1f picture=%ux%u one_degree=%.2f px\n", int(p[2]), p[0], p[1], s.W, s.H,
-                         std::fabs(fx.camera[0]) * 0.0174533f * s.kx);
+            std::fprintf(stderr, "[sky:sun] front=%d at=%.1f,%.1f picture=%ux%u one_degree=%.2f px disc=%d share=%.2f game=%.1f,%.1f\n", int(p[2]), p[0], p[1], s.W, s.H,
+                         std::fabs(fx.camera[0]) * 0.0174533f * s.kx, int(disc.valid), double(p[16]), game[0], game[1]);
         if (p[2] > 0.5f)
         {
             std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
             Impl::barrierAll(cmd);
-            effect(impl.sunFx);
+            effect(impl.sunFx, pano);
             ++native::counters().sunPasses;
         }
     }
@@ -3568,6 +3673,40 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
 }
 
 // Issue 114 (SKY NEW): the sky over the game's sky quad's rectangle (native_sky.comp), with the last frame's camera
+// Issue 121: textures/<serial>/sky_stages.txt: "<stage> dawn|day|overcast|dusk|night" per line (# comments), read once;
+// the look a stage is listed with, or -1
+namespace {
+int skyStageLook(int stage)
+{
+    static const std::vector<int> table = [] {
+        std::vector<int> t(256, -1);
+        namespace fs = std::filesystem;
+        const auto &io = PS2Runtime::getIoPaths();
+        std::string serial = fs::path(io.elfPath).filename().string();
+        for (char &c : serial) c = char(std::toupper(static_cast<unsigned char>(c)));
+        serial.erase(std::remove(serial.begin(), serial.end(), '.'), serial.end());
+        std::replace(serial.begin(), serial.end(), '_', '-');
+        const char *root = std::getenv("PS2X_TEXTURES");
+        const fs::path file = ((root && *root) ? fs::path(root) : io.elfDirectory / "textures") / serial / "sky_stages.txt";
+        std::ifstream in(file);
+        std::string line;
+        int listed = 0;
+        while (std::getline(in, line))
+        {
+            if (const size_t hash = line.find('#'); hash != std::string::npos) line.erase(hash);
+            std::istringstream words(line);
+            int id = -1; std::string name;
+            if (!(words >> id >> name) || id < 0 || id > 255) continue;
+            const char *names[5] = {"day", "overcast", "dusk", "dawn", "night"};
+            for (int k = 0; k < 5; ++k) if (name == names[k]) { t[size_t(id)] = k; ++listed; }
+        }
+        if (listed) std::fprintf(stderr, "[sky] %s: %d stages listed\n", file.string().c_str(), listed);
+        return t;
+    }();
+    return stage >= 0 && stage < 256 ? table[size_t(stage)] : -1;
+}
+} // namespace
+
 void NativeRenderer::runSky(void *command, void *surface)
 {
     CommandBuffer &cmd = *static_cast<CommandBuffer *>(command);
@@ -3655,6 +3794,7 @@ void NativeRenderer::runSky(void *command, void *surface)
     if (v.rotation)
     {
         const float *R = v.viewToWorld;   // world_i = sum_c R[3c + i] * view_c
+        skySunWorldOverride(R, v.light);   // DW5XL-DEBUG issue 121
         if (!st.sunHave)
         {
             const float len = std::sqrt(v.light[0] * v.light[0] + v.light[1] * v.light[1] + v.light[2] * v.light[2]);
@@ -3671,9 +3811,11 @@ void NativeRenderer::runSky(void *command, void *surface)
     }
     impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
     float p[36] = {};
+    GpuMarks own;   // issue 121: GPU time of the sky pass ([native:gpu] sky=) and of its bake (skyBake=)
     std::memcpy(p, v.viewToWorld, sizeof(v.viewToWorld));
-    static const bool s_key = std::getenv("PS2X_SKY_KEY") != nullptr;   // DW5XL-DEBUG issue 114: the sky in magenta (test mask)
-    p[32] = s_key ? 1.0f : 0.0f;
+    // DW5XL-DEBUG issue 114: PS2X_SKY_KEY=1 the sky in magenta (test mask); issue 121: =2 the sun disc alone, white on black
+    static const float s_key = [] { const char *e = std::getenv("PS2X_SKY_KEY"); return e ? (e[0] == '2' ? 2.0f : 1.0f) : 0.0f; }();
+    p[32] = s_key;
     p[9] = v.rotation ? 1.0f : 0.0f;
     std::memcpy(p + 10, v.light, sizeof(v.light));
     // issue 117: the sky's time in seconds from the PS2's fields (59.94 a second), not from frames drawn
@@ -3701,16 +3843,114 @@ void NativeRenderer::runSky(void *command, void *surface)
     p[24] = std::ceil(float(sky.rect[2] + 1) * s.kx) - 1.0f; p[25] = std::ceil(float(sky.rect[3] + 1) * s.ky) - 1.0f;
     static const float s_alpha = [] { const char *e = std::getenv("PS2X_SKY_ALPHA"); return e ? float(std::atof(e)) : 128.0f; }();   // DW5XL-DEBUG
     p[26] = s_alpha / 255.0f;   // the alpha the game's quad leaves (vertex alpha 0x80)
+    // Issue 121: the battle's look (time of day) and its sky panorama, baked in bands of rows once the sun is known
+    {
+        int look = p[17] > 0.5f ? 4 : 0;
+        const float sunUp = st.sunHave ? -st.sunWorld[1] : 0.5f;
+        if (look == 0 && v.lightColor[0] > 1.25f * v.lightColor[2] && sunUp < 0.26f) look = 2;   // warm and low: dusk
+        else if (look == 0 && mood < 0.35f) look = 1;                                             // dim: overcast
+        const int stage = native::Scene::skyStage();
+        const int listed = skyStageLook(stage);
+        if (listed >= 0) look = listed;
+        const bool restart = newBattle || look != st.bakeLook || stage != st.stage || (st.sunHave && st.bakeLook >= 0 && st.bakeSun[1] == 0.0f && st.bakeRow == 0);
+        if (restart)
+        {
+            st.bakeLook = look; st.stage = stage; st.bakeRow = 0; st.bakeDone = false;
+            st.bakeSun[0] = st.bakeSun[1] = st.bakeSun[2] = 0.0f;
+        }
+        if (!st.bakeDone && st.sunHave && impl.skyBake)
+        {
+            if (st.bakeRow == 0)
+            {
+                // towards the sun in up space (the world's y points down); a light from below the horizon just above it
+                float u[3] = {st.sunWorld[0], std::max(-st.sunWorld[1], 0.02f), st.sunWorld[2]};
+                const float len = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                for (int k = 0; k < 3; ++k) st.bakeSun[k] = u[k] / len;
+            }
+            impl.ensureSkyPano();
+            static const float s_steps = [] { const char *e = std::getenv("PS2X_SKY_CLOUD_STEPS"); return e ? float(std::atof(e)) : 48.0f; }();   // DW5XL-DEBUG
+            const float b[8] = {st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], float(st.bakeLook), s_steps, 0.0f, 0.0f, 0.0f};
+            if (gpuTimes()) own.fx[14] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(b)), b, sizeof(b));
+            Impl::barrierAll(cmd);
+            const uint32_t rows = std::min(kSkyBandRows, kSkyPanoH - st.bakeRow);
+            ApplyPush bp{};
+            bp.size[0] = kSkyPanoW; bp.size[1] = kSkyPanoH;
+            bp.lightCount = st.bakeRow; bp.lightFlags = rows;
+            ShadowBlock bakeBlock{};
+            cmd.set_program(impl.skyBake);
+            cmd.enable_subgroup_size_control(false);
+            cmd.set_subgroup_size_log2(false, 0, 0);
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_storage_texture(0, 0, impl.skyPano->get_view());
+            cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
+            std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(bakeBlock)), &bakeBlock, sizeof(bakeBlock));
+            cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+            cmd.set_storage_buffer(0, 4, *impl.scratch);
+            cmd.set_storage_buffer(0, 5, *impl.viewStats);
+            cmd.push_constants(&bp, 0, sizeof(bp));
+            cmd.dispatch(kSkyPanoW / 8u, (rows + 7u) / 8u, 1u);
+            Impl::barrierAll(cmd);
+            if (gpuTimes()) own.fx[15] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+            ++native::counters().skyBakeBands;
+            st.bakeRow += rows;
+            if (st.bakeRow >= kSkyPanoH)
+            {
+                st.bakeDone = true; st.bakeDoneField = field; ++st.bakes;
+                ++native::counters().skyBakes;
+                static const char *s_dump = std::getenv("PS2X_SKY_DUMP");   // DW5XL-DEBUG issue 121
+                if (s_dump && *s_dump && !m_skyDump.buffer && m_skyDump.frame == 0)
+                {
+                    BufferCreateInfo rinfo{};
+                    rinfo.size = VkDeviceSize(kSkyPanoW) * kSkyPanoH * 8u;
+                    rinfo.domain = BufferDomain::CachedHost;
+                    rinfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    m_skyDump.buffer = impl.device.create_buffer(rinfo);
+                    VkBufferImageCopy copy{};
+                    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.imageExtent = {kSkyPanoW, kSkyPanoH, 1};
+                    cmd.copy_image_to_buffer(*m_skyDump.buffer, *impl.skyPano, 1, &copy);
+                    cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+                    m_skyDump.done = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+                    m_skyDump.frame = 1;
+                }
+                std::fprintf(stderr, "[sky:bake] done look=%d stage=%d sun(up)=%.3f,%.3f,%.3f field=%llu bakes=%llu\n", st.bakeLook, st.stage,
+                             st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], (unsigned long long)field, (unsigned long long)st.bakes);
+            }
+        }
+        p[34] = st.bakeDone ? std::clamp(float(int64_t(field - st.bakeDoneField)) / 30.0f, 0.0f, 1.0f) : 0.0f;   // fades in over 0.5 s
+        p[35] = float(st.bakeLook);
+    }
+    // issue 121: the disc as native_sky.comp draws it (the pinned sun, lifted to at least 0.02 above the horizon in up
+    // space), for the shafts and the flare; without the world's rotation the sky has no up space: they keep the light
+    m_skySun.valid = false;
+    if (v.rotation && st.sunHave)
+    {
+        const float *R = v.viewToWorld;
+        float up[3] = {st.sunWorld[0], std::max(-st.sunWorld[1], 0.02f), st.sunWorld[2]};
+        const float len = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+        for (float &c : up) c /= len;
+        const float world[3] = {up[0], -up[1], up[2]};
+        for (int c = 0; c < 3; ++c)
+        {
+            m_skySun.view[c] = R[3 * c] * world[0] + R[3 * c + 1] * world[1] + R[3 * c + 2] * world[2];
+            m_skySun.up[c] = up[c];
+        }
+        m_skySun.share = impl.skyPano ? p[34] : 0.0f;
+        std::memcpy(m_skySun.viewToWorld, v.viewToWorld, sizeof(v.viewToWorld));
+        m_skySun.valid = true;
+    }
     static const bool s_trace = std::getenv("PS2X_SKY_TRACE") != nullptr;   // DW5XL-DEBUG issue 114
     if (s_trace)
         std::fprintf(stderr, "[sky] rect=%.0f,%.0f..%.0f,%.0f rotation=%d (pieces %zu, record %d) light=%.3f,%.3f,%.3f colour=%.3f,%.3f,%.3f "
                      "ambient=%.3f,%.3f,%.3f night=%.2f up(view)=%.3f,%.3f,%.3f fog=%.3f,%.3f,%.3f(%d) field=%llu time=%.3f battle=%llu "
-                     "from=%s sun(world)=%.4f,%.4f,%.4f raw=%.3f,%.3f,%.3f moodChanges=%llu kept=%llu\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
+                     "from=%s sun(world)=%.4f,%.4f,%.4f raw=%.3f,%.3f,%.3f moodChanges=%llu kept=%llu look=%d stage=%d share=%.2f bakeRow=%u bakes=%llu\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
                      int(m_worldValid), v.light[0], v.light[1], v.light[2], v.lightColor[0], v.lightColor[1], v.lightColor[2],
                      v.ambient[0], v.ambient[1], v.ambient[2], p[17], v.viewToWorld[1], v.viewToWorld[4], v.viewToWorld[7],
                      v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown), (unsigned long long)field, p[13], (unsigned long long)st.battleField,
                      rotationFrom, st.sunWorld[0], st.sunWorld[1], st.sunWorld[2], in[0], in[1], in[2],
-                     (unsigned long long)st.moodChanges, (unsigned long long)st.rotationKept);
+                     (unsigned long long)st.moodChanges, (unsigned long long)st.rotationKept, st.bakeLook, st.stage, p[34], st.bakeRow,
+                     (unsigned long long)st.bakes);
     std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
     Impl::barrierAll(cmd);
     ApplyPush ap{};
@@ -3721,6 +3961,7 @@ void NativeRenderer::runSky(void *command, void *surface)
     ap.fx = v.camera[0]; ap.fy = v.camera[1]; ap.cx = v.camera[2]; ap.cy = v.camera[3];
     ap.za = v.camera[4]; ap.zb = v.camera[5];
     ShadowBlock block{};
+    if (gpuTimes()) own.fx[12] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     cmd.set_program(impl.sky);
     cmd.enable_subgroup_size_control(false);
     cmd.set_subgroup_size_log2(false, 0, 0);
@@ -3728,12 +3969,22 @@ void NativeRenderer::runSky(void *command, void *surface)
     cmd.set_storage_texture(0, 0, s.color->get_view());
     cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
     std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
-    cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+    if (impl.skyPano && p[34] > 0.0f)   // issue 121: the panorama (longitude wraps)
+        cmd.set_texture(0, 3, impl.skyPano->get_view(), StockSampler::LinearWrap);
+    else
+        cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
     cmd.set_storage_buffer(0, 4, *impl.scratch);
     cmd.set_storage_buffer(0, 5, *impl.viewStats);
     cmd.push_constants(&ap, 0, sizeof(ap));
     cmd.dispatch((s.W + 7u) / 8u, (s.H + 7u) / 8u, 1u);
     Impl::barrierAll(cmd);
+    if (gpuTimes())
+    {
+        own.fx[13] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+        own.effectsOnly = true;
+        own.period = cmd.get_device().get_gpu_properties().limits.timestampPeriod;
+        m_gpuMarks.push_back(std::move(own));
+    }
     ++native::counters().skyPasses;
     if (v.rotation) ++native::counters().skyWithRotation;
 }
@@ -3766,6 +4017,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     if (NativeTaa::gpuTimes()) m_taa->collectGpuTimes();
     if (NativeTaa::gpuTimes()) m_bloom->collectGpuTimes();   // issue 111
     if (!m_viewReadbacks.empty()) collectViewStats(false);
+    if (m_skyDump.buffer) collectSkyDump();   // DW5XL-DEBUG issue 121
     static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {

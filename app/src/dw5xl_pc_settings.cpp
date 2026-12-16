@@ -1109,7 +1109,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "How high the sun stands for shadows. GAME: the game's light (long shadows). 45, 60: shorter (NEW RENDERER).",
                             "A soft glow around fire, sparks and musou effects (NEW RENDERER).",
                             "Fire, sparks and musou light what is around them. NEW FIRE: real 3D flames too (NEW RENDERER).",
-                            "NEW: a moving sky with clouds, the sun or moon, light shafts and a lens flare (NEW RENDERER).",
+                            "NEW: a sky with 3D clouds and the sun (or moon) for the stage's time of day (NEW RENDERER).",
                             "Traces real rays for shadows, occlusion, bounce light and fire shadows (NEW RENDERER, a GPU with ray tracing).",
                             "FREE: the camera stays where you turn it (right stick, mouse); L1 puts it behind you. FOLLOW: it swings behind you.",
                             "Restores this page's settings."};

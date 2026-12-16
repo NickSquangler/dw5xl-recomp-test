@@ -171,7 +171,7 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
         // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
         // its own (no group around it: a picture read, a frame's end, a write-back)
-        Vulkan::QueryPoolHandle fx[12];  // (10, 11: around the traced reflections)
+        Vulkan::QueryPoolHandle fx[16];  // (10, 11: around the traced reflections; issue 121: 12, 13 the sky pass, 14, 15 its bake)
          // issue 112: fx[4], fx[5] around the effect lights; issue 116: fx[6], fx[7]
                                          // around the ray-tracing scene's build, fx[8], fx[9] around the traced shadows
         bool effectsOnly = false;
@@ -189,6 +189,8 @@ private:
         uint64_t frame = 0;
     };
     std::deque<ViewReadback> m_viewReadbacks;
+    ViewReadback m_skyDump;   // DW5XL-DEBUG issue 121 (PS2X_SKY_DUMP=<file.ppm>): the baked sky panorama, once
+    void collectSkyDump();
     uint64_t m_viewFrames = 0;
     std::array<uint32_t, 64> m_lastViewStats{};
     void collectViewStats(bool wait);
@@ -348,7 +350,23 @@ private:
         float lastViewToWorld[9] = {};
         int source = 0;
         uint64_t moodChanges = 0, rotationKept = 0;
+        // issue 121: the battle's sky panorama: its look and sun, the next row to bake (bakeRows: done), when it was
+        // done (the fade-in), bakes started
+        int bakeLook = -1, stage = -1;
+        float bakeSun[3] = {};
+        uint32_t bakeRow = 0;
+        bool bakeDone = false;
+        uint64_t bakeDoneField = 0, bakes = 0;
     } m_skySettle;
+    // issue 121: the sun disc the sky pass drew this frame (view space and up space) and the panorama's share, for the
+    // light shafts and the lens flare at the HUD start (used once, then cleared)
+    struct SkySun
+    {
+        bool valid = false;
+        float view[3] = {}, up[3] = {};
+        float share = 0.0f;
+        float viewToWorld[9] = {};   // the sky's rotation (ray-traced reflections that miss show the sky)
+    } m_skySun;
     void runSky(void *cmd, void *surface);
     ShadowFrame m_shadow;
     // Issue 106: shadow cascades (SHADOW QUALITY MEDIUM, HIGH, ULTRA; gs_native_shadows.h). The space their texels

@@ -7,18 +7,23 @@
 // fire drawn over the sky without depth still blend over the new sky).
 // The direction: the pixel through the game's projection (view space: x right, y down, z ahead), turned into the
 // world by the camera's rotation (from a piece of ground drawn in world coordinates; world y points down).
-// Procedural: a gradient by height, a sun (or at night a moon) at the game's light direction (the direction the
-// shadows and shading use), two cloud layers drifting at their own speeds and lit from the sun's side, slowly turning
-// stars at night, and a haze at the horizon in the colour the world fades to.
-// Parameters (scratch buffer, 32 floats from index 0):
+// Issue 121 (2026-12-16): a real sky. The atmosphere and the 3D clouds (native_sky_model.h) are baked once per battle
+// into a panorama (native_sky_bake.comp, binding 3); this pass reads it, adds the sun disc (or the moon) where the
+// clouds let it through, stars at night, and the haze at the horizon. Until the panorama is ready the atmosphere is
+// computed here, without clouds, and the panorama fades in over it.
+// Parameters (scratch buffer, from index 0):
 //   0..8   view-to-world rotation (rows: world x, y, z of the view axes)   9 rotation known (1) or not (0)
 //   10..12 towards the light, view space        13 time (seconds)
 //   14..16 light colour (0..1)                    17 night (0 day .. 1 night)
-//   18..20 ambient colour (0..1)                  21 cloud cover (0..1)
+//   18..20 ambient colour (0..1)                  21 (unused since issue 121)
 //   22..25 rectangle (picture pixels x0, y0, x1, y1, inclusive)   26 alpha written (0..1)
 //   27..29 horizon haze colour (0..1)             30 haze known (1) or not (0)
-//   31     mood (0 dim, overcast .. 1 bright, clear)   32 debug: magenta instead of the sky (PS2X_SKY_KEY, tests)
+//   31     mood (0 dim .. 1 bright)               32 debug: magenta instead of the sky (PS2X_SKY_KEY, tests;
+//                                                    2: black with the sun disc white, the disc test)
+//   33     (unused since issue 121)               34 the panorama's share (0 not ready .. 1)
+//   35     the look (0 day, 1 overcast, 2 dusk, 3 dawn, 4 night)
 #include "native_apply_common.h"
+#include "native_sky_model.h"
 
 float P(uint k) { return uintBitsToFloat(scratch.data[k]); }
 
@@ -29,40 +34,6 @@ float hash12(vec2 p)
 	return fract((p3.x + p3.y) * p3.z);
 }
 
-float noise2(vec2 p)
-{
-	vec2 i = floor(p), f = fract(p);
-	vec2 u = f * f * (3.0 - 2.0 * f);
-	return mix(mix(hash12(i), hash12(i + vec2(1, 0)), u.x), mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), u.x), u.y);
-}
-
-float fbm(vec2 p)
-{
-	float s = 0.0, a = 0.5;
-	for (int i = 0; i < 5; i++)
-	{
-		s += a * noise2(p);
-		p = mat2(1.6, 1.2, -1.2, 1.6) * p;
-		a *= 0.5;
-	}
-	return s;
-}
-
-// a cloud layer seen in direction w (world, y down): its density (0..1) and how lit its top is towards the sun
-vec2 cloud_layer(vec3 w, float elevation, vec3 sun, float scale, vec2 wind, float cover, float t)
-{
-	if (elevation <= 0.0)
-		return vec2(0.0);
-	vec2 p = w.xz / (elevation + 0.08) * scale + wind * t;
-	float n = fbm(p);
-	float density = smoothstep(1.0 - cover, 1.0 - cover + 0.35, n);
-	// lit side: the noise a little towards the sun is thinner -> the near edge is lit (silver lining)
-	vec2 toSun = normalize(sun.xz + vec2(1e-4));
-	float ahead = fbm(p + toSun * 0.12);
-	float lit = clamp(0.55 + (n - ahead) * 4.0, 0.0, 1.0);
-	return vec2(density, lit);
-}
-
 void main()
 {
 	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
@@ -71,7 +42,7 @@ void main()
 	if (X.x < int(P(22u)) || X.y < int(P(23u)) || X.x > int(P(24u)) || X.y > int(P(25u)))
 		return;
 
-	if (P(32u) > 0.5)
+	if (P(32u) > 0.5 && P(32u) < 1.5)
 	{
 		imageStore(uColor, X, vec4(1.0, 0.0, 1.0, P(26u)));
 		return;
@@ -83,79 +54,64 @@ void main()
 	vec3 sunView = vec3(P(10u), P(11u), P(12u));
 	vec3 sun = world ? viewToWorld * sunView : sunView;
 	sun = dot(sun, sun) > 1e-8 ? normalize(sun) : normalize(vec3(0.3, -0.6, 0.7));
-	if (sun.y > -0.05)   // a light from below the horizon: shown just above it
-		sun = normalize(vec3(sun.x, -0.05, sun.z));
 	float t = P(13u);
-	float tWind = t * P(33u);   // issue 117: cloud drift slowed (a quarter of issue 114's)
 	vec3 lightColor = vec3(P(14u), P(15u), P(16u));
 	float night = P(17u);
-	vec3 ambient = vec3(P(18u), P(19u), P(20u));
-	float cover = P(21u);
+	float lookKind = P(35u);
+	SkyLook look = sky_look(lookKind);
 	vec3 haze = P(30u) > 0.5 ? vec3(P(27u), P(28u), P(29u)) : mix(vec3(0.72, 0.78, 0.86), vec3(0.07, 0.08, 0.12), night) * (0.35 + 0.65 * P(31u));
 
-	float elevation = -w.y;   // world y points down
-	float h = clamp(elevation, 0.0, 1.0);
-	float sunHeight = clamp(-sun.y, 0.0, 1.0);
+	// up space (y up): the model's
+	vec3 dUp = vec3(w.x, -w.y, w.z);
+	vec3 sUp = vec3(sun.x, max(-sun.y, 0.02), sun.z);   // a light from below the horizon: shown just above it
+	sUp = normalize(sUp);
+	float elevation = dUp.y;
 
-	// the gradient: deep at the zenith, pale at the horizon; warmer when the sun is low
-	vec3 zenithDay = vec3(0.18, 0.36, 0.78), horizonDay = vec3(0.62, 0.74, 0.88);
-	vec3 zenithNight = vec3(0.008, 0.012, 0.035), horizonNight = vec3(0.04, 0.05, 0.09);
-	vec3 zenith = mix(zenithDay, zenithNight, night), horizon = mix(horizonDay, horizonNight, night);
-	float dusk = (1.0 - night) * (1.0 - smoothstep(0.05, 0.35, sunHeight));
-	horizon = mix(horizon, vec3(0.85, 0.55, 0.35), dusk * 0.6);
-	vec3 col = mix(horizon, zenith, pow(h, 0.45));
-	// a dim stage: greyer and darker (overcast)
-	float mood = P(31u);
-	float grey = dot(col, vec3(0.3, 0.59, 0.11));
-	col = mix(vec3(grey), col, 0.25 + 0.75 * mood) * (0.35 + 0.65 * mood);
-	// the stage's own light colour tints the whole sky a little (the game's mood)
-	vec3 tint = clamp(lightColor / max(max(lightColor.r, max(lightColor.g, lightColor.b)), 1e-3), 0.0, 1.0);
-	col *= mix(vec3(1.0), tint, 0.35);
-
-	// stars (night): a field turning slowly around the world's up axis
-	if (night > 0.01 && elevation > 0.0)
+	vec4 sky;
+	float share = clamp(P(34u), 0.0, 1.0);
+	if (share < 1.0)
+		sky = sky_colour(vec3(dUp.x, max(dUp.y, 0.0), dUp.z), sUp, look, 0.0);   // the atmosphere alone, until the panorama is ready
+	if (share > 0.0)
 	{
-		float a = t * 0.004;
-		vec3 r = vec3(w.x * cos(a) - w.z * sin(a), w.y, w.x * sin(a) + w.z * cos(a));
-		vec2 uv = vec2(atan(r.x, r.z), asin(clamp(-r.y, -1.0, 1.0))) * 180.0;
-		vec2 cell = floor(uv);
+		vec4 pano = textureLod(uShadow, sky_dome_texcoord(dUp), 0.0);   // the dome bent (native_sky_model.h)
+		sky = share < 1.0 ? mix(sky, pano, share) : pano;
+	}
+	vec3 col = sky.rgb;
+	float through = sky.a;
+
+	// the stage's own light colour tints the sky a little (the game's mood)
+	vec3 tint = clamp(lightColor / max(max(lightColor.r, max(lightColor.g, lightColor.b)), 1e-3), 0.0, 1.0);
+	col *= mix(vec3(1.0), tint, 0.2);
+
+	// stars (night), where the clouds let them through; steady (a slow shimmer)
+	if (look.night > 0.5 && elevation > 0.0)
+	{
+		vec2 uvs = vec2(atan(w.x, w.z), asin(clamp(-w.y, -1.0, 1.0))) * 180.0;
+		vec2 cell = floor(uvs);
 		float s = hash12(cell);
 		if (s > 0.985)
 		{
 			vec2 c = cell + 0.5 + (vec2(hash12(cell + 7.1), hash12(cell + 3.7)) - 0.5) * 0.6;
-			float d = length(uv - c);
-			float twinkle = 0.7 + 0.3 * sin(t * (2.0 + s * 5.0) + s * 40.0);
+			float d = length(uvs - c);
+			float shimmer = 0.85 + 0.15 * sin(t * 0.6 + s * 40.0);
 			float brightness = (s - 0.985) / 0.015;
-			col += vec3(0.8, 0.85, 1.0) * smoothstep(0.35, 0.0, d) * brightness * twinkle * night * smoothstep(0.0, 0.15, elevation);
+			col += vec3(0.8, 0.85, 1.0) * smoothstep(0.35, 0.0, d) * brightness * shimmer * through * smoothstep(0.0, 0.15, elevation);
 		}
 	}
 
-	// the sun (day) or moon (night) at the light direction, with a glow
-	float c = dot(w, sun);
-	vec3 discColor = mix(vec3(1.0, 0.95, 0.85) * 1.6, vec3(0.85, 0.9, 1.0) * 0.9, night);
-	float discSize = mix(0.99993, 0.99995, night);
-	float disc = smoothstep(discSize - 0.00004, discSize, c);
-	float glow = mix(pow(max(c, 0.0), 600.0) * 0.6 + pow(max(c, 0.0), 24.0) * 0.18,
-	                 pow(max(c, 0.0), 300.0) * 0.25 + pow(max(c, 0.0), 30.0) * 0.06, night);
-	vec3 sunLight = mix(vec3(1.0, 0.92, 0.78), vec3(0.6, 0.7, 0.9), night);
+	// the sun (day) or the moon (night): a disc where the clouds let it through
+	float cosA = dot(dUp, sUp);
+	float disc = sky_sun_disc(cosA);
+	vec3 discColour = look.night > 0.5 ? vec3(0.85, 0.9, 1.0) * 0.9 : sky_sun_colour(sUp.y, look.haze) * 4.0;
+	if (look.night > 0.5)
+		col += vec3(0.6, 0.7, 0.9) * (pow(max(cosA, 0.0), 300.0) * 0.25 + pow(max(cosA, 0.0), 30.0) * 0.04) * through;
+	col += discColour * disc * through;
 
-	// clouds: two layers, a high thin one and a lower fuller one, drifting at their own speeds
-	vec2 high = cloud_layer(w, elevation, sun, 0.6, vec2(0.010, 0.004), cover * 0.7, tWind);
-	vec2 low = cloud_layer(w, elevation, sun, 1.4, vec2(0.025, 0.012), cover, tWind);
-	vec3 cloudBright = mix(vec3(1.0, 0.98, 0.95), vec3(0.22, 0.25, 0.32), night) * mix(vec3(1.0), tint, 0.3) * (0.4 + 0.6 * mood);
-	vec3 cloudDark = mix(vec3(0.55, 0.58, 0.64), vec3(0.03, 0.035, 0.05), night) * (0.4 + 0.6 * mood) + ambient * 0.15;
-	float sunSide = pow(max(c, 0.0), 6.0);
-	vec3 highColor = mix(cloudDark, cloudBright, 0.6 + 0.4 * high.y) + sunLight * sunSide * 0.3;
-	vec3 lowColor = mix(cloudDark, cloudBright, low.y) + sunLight * sunSide * 0.5 * low.y;
-	float horizonFade = smoothstep(0.0, 0.12, elevation);
+	// haze at the horizon, in the colour the world fades to (a thin band, issue 121: the game camera mostly sees the
+	// first few degrees of sky, where the clouds are); below the horizon only the haze
+	col = mix(col, haze, 1.0 - smoothstep(0.0, 0.06, elevation));
 
-	col += discColor * disc * (1.0 - low.x * 0.9) * (1.0 - high.x * 0.6);
-	col += sunLight * glow * (1.0 - low.x * 0.7);
-	col = mix(col, highColor, high.x * 0.55 * horizonFade);
-	col = mix(col, lowColor, low.x * 0.85 * horizonFade);
-
-	// haze at the horizon, in the colour the world fades to; below the horizon only the haze
-	col = mix(col, haze, 1.0 - smoothstep(0.0, 0.18, elevation));
-
+	if (P(32u) > 1.5)   // DW5XL-DEBUG issue 121 (PS2X_SKY_KEY=2): the sun disc alone, white on black (the disc test)
+		col = vec3(disc > 0.0 ? 1.0 : 0.0);
 	imageStore(uColor, X, vec4(clamp(col, 0.0, 1.0), P(26u)));
 }

@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 121 (2026-12-16): the battle's sky baked once (atmosphere and 3D clouds, native_sky_model.h) into a
+// panorama of the upper half (rgba16f; u across longitude, rows from the zenith (row 0) to the horizon, v = sqrt(height);
+// alpha: how much sky shows through the clouds). Run in bands of rows over the battle's first frames; native_sky.comp
+// reads it each frame. Bindings as the effect passes' (effectsLayout): 0 the panorama (storage), 4 the parameters.
+// Parameters (scratch, floats): 0..2 towards the sun (up space: y up), 3 the look (0 day, 1 overcast, 2 dusk, 3 dawn,
+// 4 night), 4 cloud steps. Push constants: size = the panorama's size, light_count = the band's first row,
+// light_flags = its rows.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uSky;
+layout(std430, set = 0, binding = 4) buffer Scratch { uint data[]; } scratch;
+layout(push_constant) uniform Registers
+{
+	uvec2 size;
+	float kx, ky, ofx, ofy, fx, fy, cx, cy, za, zb;
+	float ao_radius, ao_strength, gi_radius, gi_strength;
+	uint gi_step, view, view_step, ao_step;
+	uint light_count, light_flags;
+} registers;
+
+#include "native_sky_model.h"
+
+float P(uint k) { return uintBitsToFloat(scratch.data[k]); }
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	X.y += int(registers.light_count);
+	if (X.x >= int(registers.size.x) || X.y >= int(registers.size.y) || X.y >= int(registers.light_count + registers.light_flags))
+		return;
+	vec3 d = sky_panorama_dir((float(X.x) + 0.5) / float(registers.size.x), 1.0 - (float(X.y) + 0.5) / float(registers.size.y));
+	vec3 sun = normalize(vec3(P(0u), P(1u), P(2u)));
+	vec4 c = sky_colour(d, sun, sky_look(P(3u)), P(4u));
+	imageStore(uSky, X, c);
+}

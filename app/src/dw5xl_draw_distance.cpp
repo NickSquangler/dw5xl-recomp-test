@@ -28,6 +28,7 @@
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_settings.h"
+#include "runtime/native/native_scene.h"   // issue 121: the stage for the sky
 
 #include <algorithm>
 #include <atomic>
@@ -99,6 +100,12 @@ void fogStep(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     const uint32_t caller = getRegU32(ctx, 4);
     const unsigned cam = ram[(caller + 0x10u) & 0x1FFFFFFu];
     const unsigned stage = ram[uint32_t(kStage) & 0x1FFFFFFu];
+    // issue 121: the sky's per-stage list
+    if (stage < kStages && ps2x::native::Scene::skyStage() != int(stage))
+    {
+        std::fprintf(stderr, "[sky] stage %u (camera %u)\n", stage, cam);
+        ps2x::native::Scene::setSkyStage(int(stage));
+    }
     if (cam != 0 || stage >= kStages || twoPlayers(ram)) { originalFogStep(ram, ctx, runtime); return; }
     const uint32_t row = kFogTable + stage * 8u, record = kCameras + cam * kCameraSize;
     const FogRow ps2{real(ram, row), real(ram, row + 4u)};

@@ -14,6 +14,7 @@
 //   colour: the picture's own where that point is seen on screen, else its texel lit by the game's light (with its own
 //   sun shadow) and ambient; added tinted by the pixel's own colour (as native_gi.comp).
 #include "native_rt.h"
+#include "native_sky_model.h"   // issue 121: the sky in reflections that leave the scene
 
 uint plane0(ivec2 X) { return uint(X.y) * registers.size.x + uint(X.x); }
 uint plane1(ivec2 X) { return registers.size.x * registers.size.y + plane0(X); }
@@ -225,7 +226,8 @@ void bounce_apply(ivec2 X)
 // theirs) send one ray along the mirror direction, spread by how blurry the surface is, out to gi_radius; the hit's
 // light (as the bounce light's) times the surface's reflectivity (more at grazing angles), tinted by its texel,
 // at most gi_strength of it, goes into plane 0; the apply step adds it. A ray that leaves the scene adds nothing (the
-// sky and the specular highlight stay the draw's).
+// sky and the specular highlight stay the draw's); issue 121: with SKY NEW it adds the sky it looks at (the panorama,
+// binding 3, through the sky's rotation after the light and ambient: index pixels * 2 + 6..14, its share at + 15).
 bool reflect_record(ivec2 X, out vec3 n, out vec4 tint, out float sharp)
 {
 	const uvec4 r = rt_reflect.r[plane0(X)];
@@ -264,6 +266,9 @@ void reflect_trace(ivec2 X)
 		d = reflect(v, n);
 	const vec3 o = rt_origin(P, n);
 	const float R = registers.gi_radius;
+	const float cosv = clamp(-dot(v, n), 0.0, 1.0);
+	const float fresnel = 0.25 + 0.75 * pow(1.0 - cosv, 5.0);
+	const float k = tint.a * fresnel * registers.gi_strength;
 	float t, tg; uint prim, pg; vec2 bary, bg;
 	const bool object = rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary);
 	if (rt_trace(o, d, R * 0.02, object ? t : R, false, kRtGround, tg, pg, bg))
@@ -272,12 +277,21 @@ void reflect_trace(ivec2 X)
 	}
 	else if (!object)
 	{
+		const uint b = registers.size.x * registers.size.y * 2u;
+		const float share = uintBitsToFloat(scratch.data[b + 15u]);
+		if (share > 0.0)
+		{
+			mat3 toWorld;   // columns: the view axes in the world (world y down)
+			for (uint c = 0u; c < 3u; c++)
+				toWorld[c] = vec3(uintBitsToFloat(scratch.data[b + 6u + c * 3u]), uintBitsToFloat(scratch.data[b + 7u + c * 3u]), uintBitsToFloat(scratch.data[b + 8u + c * 3u]));
+			const vec3 w = normalize(toWorld * d);
+			const vec3 sky = textureLod(uShadow, sky_dome_texcoord(vec3(w.x, -w.y, w.z)), 0.0).rgb * share;
+			scratch.data[plane0(X)] = packUnorm4x8(vec4(clamp(sky * tint.rgb * 2.0 * k, 0.0, 1.0), 0.875));   // the sky
+			return;
+		}
 		scratch.data[plane0(X)] = packUnorm4x8(vec4(0.0, 0.0, 0.0, 0.5));   // recorded, nothing hit
 		return;
 	}
-	const float cosv = clamp(-dot(v, n), 0.0, 1.0);
-	const float fresnel = 0.25 + 0.75 * pow(1.0 - cosv, 5.0);
-	const float k = tint.a * fresnel * registers.gi_strength;
 	const vec3 seen = hit_light(o, d, t, prim, bary) * (1.0 - smoothstep(R * 0.7, R, t));
 	scratch.data[plane0(X)] = packUnorm4x8(vec4(clamp(seen * tint.rgb * 2.0 * k, 0.0, 1.0), 1.0));
 }

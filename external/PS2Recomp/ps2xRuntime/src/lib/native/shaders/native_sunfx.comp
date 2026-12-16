@@ -7,11 +7,16 @@
 // edges of walls, trees and soldiers in front of it (DW5 leaves Z 1 where only the sky is: its depth reset). Flare: the share of open sky in a small disc around the sun
 // (the sun hidden behind a wall shows none), then a halo and a row of soft rings along the line through the screen's
 // centre. Only the picture's own pixel is written; the depth alone is read, so it runs in place.
+// Issue 121: the sun is where the sky pass drew its disc this frame (pinned in the world, at least just above the
+// horizon; the renderer passes that direction), and the clouds over it (the panorama's share of sky let through at
+// the disc, binding 3) dim the shafts and the flare: none under a closed overcast.
 // Parameters (scratch buffer, from index 0):
 //   0, 1  the sun on the picture (pixels)   2 sun in front of the camera (1) or not (0)
 //   3..5  light colour (0..1)                6 shaft strength   7 flare strength   8 the sun's disc radius (pixels)
 //   9..12 the scene's rectangle (picture pixels, inclusive)
+//   13..15 the disc's direction (up space)  16 the panorama's share (0: not read)
 #include "native_apply_common.h"
+#include "native_sky_model.h"
 
 float P(uint k) { return uintBitsToFloat(scratch.data[k]); }
 
@@ -42,6 +47,14 @@ void main()
 	vec2 sun = vec2(P(0u), P(1u));
 	vec3 light = vec3(P(3u), P(4u), P(5u));
 	float shafts = P(6u), flare = P(7u), radius = max(P(8u), 1.0);
+	float share = clamp(P(16u), 0.0, 1.0);
+	if (share > 0.0)
+	{
+		float through = textureLod(uShadow, sky_dome_texcoord(vec3(P(13u), P(14u), P(15u))), 0.0).a;
+		float clear = mix(1.0, through, share);
+		shafts *= clear;
+		flare *= clear;
+	}
 	vec2 size = vec2(registers.size);
 	float diag = length(size);
 	vec2 p = vec2(X) + 0.5;

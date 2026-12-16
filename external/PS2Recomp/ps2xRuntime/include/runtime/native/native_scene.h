@@ -172,6 +172,8 @@ namespace ps2x::native
             fireDrawsSkipped{0}, effectLightPasses{0}, gpuLightsNs{0};
         // issue 114: the game's sky quads left out (SKY NEW), sky passes drawn, of them with the world's rotation
         std::atomic<uint64_t> skyDraws{0}, skyPasses{0}, skyWithRotation{0}, sunPasses{0};
+        // issue 121: GPU ns of the sky pass and of its once-per-battle bakes (atmosphere table, cloud panorama), bakes done
+        std::atomic<uint64_t> gpuSkyNs{0}, gpuSkyBakeNs{0}, skyBakes{0}, skyBakeBands{0};
         // issue 116: ray-tracing scenes built, their triangles and decoded batches, the frames' traced passes by effect
         // (shadows, occlusion, lights, bounce, reflections), scenes missing (RT on but nothing to trace), GPU time
         std::atomic<uint64_t> rtScenes{0}, rtTriangles{0}, rtBatches{0}, rtPasses[5] = {}, rtEmpty{0}, gpuRtBuildNs{0}, gpuRtNs{0}, gpuRtReflectNs{0};
@@ -270,6 +272,9 @@ namespace ps2x::native
         // Issue 114: the battle sky: 0 the game's picture, 1 the new sky (procedural, sun at the game's light)
         static int skyMode();
         static void setSkyMode(int mode);
+        // Issue 121: the battle's stage (the game's stage byte; -1 unknown, e.g. replays), for sky_stages.txt
+        static int skyStage();
+        static void setSkyStage(int stage);
         // Issue 116: RAY TRACING (default off): the existing effects traced against the frame's decoded geometry where
         // the GPU can (ray query). The mask holds each effect's own switch (dw5xl.ini rt_shadows ... rt_reflections,
         // default all on); rayTraced(effect): RAY TRACING on, the effect's switch on, the GPU able, NEW RENDERER on.

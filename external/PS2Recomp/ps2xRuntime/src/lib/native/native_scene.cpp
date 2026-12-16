@@ -180,6 +180,9 @@ namespace ps2x::native
     namespace { std::atomic<int> g_skyMode{0}; }   // issue 114: the game's sky until judged
     int Scene::skyMode() { return g_skyMode.load(std::memory_order_relaxed); }
     void Scene::setSkyMode(int mode) { g_skyMode.store(std::clamp(mode, 0, 1), std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_skyStage{-1}; }   // issue 121
+    int Scene::skyStage() { return g_skyStage.load(std::memory_order_relaxed); }
+    void Scene::setSkyStage(int stage) { g_skyStage.store(stage, std::memory_order_relaxed); }
     // issue 116: RAY TRACING off until judged; each effect's own switch on (A/B); the renderer says whether the GPU can
     namespace { std::atomic<bool> g_rayTracing{false}, g_rtSupported{false}; std::atomic<uint32_t> g_rtMask{Scene::RtAll}; }
     bool Scene::rayTracing() { return g_rayTracing.load(std::memory_order_relaxed); }
