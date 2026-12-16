@@ -1736,7 +1736,12 @@ void drawOverlay()
     // (issue 110: nine rows on RENDERER: closer still, no gap, the page as tall as eight rows were)
     const auto screenRow = [&](int r) { return r == shownRows - 1 && shownRows < 8 ? r + 1 : r; };
     const float pitch = shownRows > 10 ? 22.0f : shownRows > 9 ? 24.0f : shownRows > 8 ? 26.5f : shownRows > 6 ? 30.0f : 34.0f;   // seven or eight rows: closer, clear of the help text
-    image(dl, m, A.glow, 0, 100.0f + pitch * screenRow(s.row) - 2, 144, 32, IM_COL32(255, 208, 96, 128));
+    // owner 2026-12-16: the rows' text two sizes smaller (28 -> 20 high), so rows 22 apart (RENDERER) do not collide;
+    // each row is drawn through a map shrunk about its top-left corner (x 24, the row's top)
+    constexpr float kRowText = 0.72f;
+    constexpr float kRowRight = 24.0f + (624.0f - 24.0f) / kRowText;   // the screen's right edge (624) in a row's own units
+    const Map mPage = m;
+    image(dl, mPage, A.glow, 0, 100.0f + pitch * screenRow(s.row) - 2 * kRowText, 144, 32 * kRowText, IM_COL32(255, 208, 96, 128));
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
@@ -1744,21 +1749,22 @@ void drawOverlay()
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
+        const Map m{mPage.x + mPage.sx * 24.0f * (1.0f - kRowText), mPage.y + mPage.sy * y * (1.0f - kRowText), mPage.sx * kRowText, mPage.sy * kRowText};
         // SPECULAR needs SHADING (and the new renderer): dimmed while either is off
         const bool inactive = (r == RowSpecular && (s.values.lighting != 0 || s.values.newRenderer != 0)) ||
                               ((r == RowSmaa || r == RowBloom || r == RowEffectLights || r == RowSky || r == RowRayTracing) && s.values.newRenderer != 0) ||   // SMAA, BLOOM: the new renderer's
                               (r == RowRayTracing && !ps2x::native::Scene::rayTracingSupported());   // issue 116: a GPU without ray tracing
         const ImU32 labelTint = inactive ? IM_COL32(96, 96, 96, 255) : i == s.row ? IM_COL32_WHITE : IM_COL32(160, 160, 160, 255);
-        if (r == RowDefault) { image(dl, m, A.labelDefault, 24, y, float(A.labelDefault.w), 28, labelTint); separator(dl, m, y + 27, 136, 184); continue; }
+        if (r == RowDefault) { image(dl, m, A.labelDefault, 24, y, float(A.labelDefault.w), 28, labelTint); separator(dl, mPage, y + 27 * kRowText, 136, 184); continue; }
         image(dl, m, A.label[r], 24 - 4, y, float(A.label[r].w), 28, labelTint);
-        separator(dl, m, y + 27, 448, 496);
+        separator(dl, mPage, y + 27 * kRowText, 448, 496);
         float x = valueX;
         if (r == RowFov || r == RowC1Speed || r == RowRunSpeed) {      // one value at a time
             const Tex &t = r == RowFov ? A.fov[values[r]] : A.percent[values[r]];
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
-        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowSmaa || r == RowShadowAngle || r == RowEffectLights ? 3 : r == RowBloom ? 4 : r == RowScale || r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 5 : 2;
+        const int count = r == RowAspect || r == RowVsync || r == RowDisplay ? 3 : r == RowSmaa || r == RowShadowAngle || r == RowEffectLights || r == RowSpecular ? 3 : r == RowBloom ? 4 : r == RowScale || r == RowAntiAliasing || r == RowFilter || r == RowShadows ? 5 : 2;
         for (int v = 0; v < count; ++v) {
             const int cur = v == values[r] ? 1 : 0;
             if (r == RowVsync && v == 2) {                    // A3.5: FAST, a built word
@@ -1786,7 +1792,7 @@ void drawOverlay()
                 // A3.5: three words; narrowed together if they would pass the screen's right edge (640, less 16)
                 float total = 0.0f;
                 for (int k = 0; k < 3; ++k) total += float(A.word[k][0].w) - 8.0f + 12.0f;
-                const float k = std::min(1.0f, (624.0f - valueX) / std::max(total, 1.0f));
+                const float k = std::min(1.0f, (kRowRight - valueX) / std::max(total, 1.0f));
                 const Tex &t = A.word[v][cur];
                 image(dl, m, t, x - 4 * k, y + 14.0f * (1.0f - k), float(t.w) * k, 28 * k); x += (float(t.w) - 8 + 12) * k;   // built words carry a 4-texel margin
             } else if (r == RowAspect) {
@@ -1812,7 +1818,7 @@ void drawOverlay()
                               : r == RowBounce ? ps2x::native::Scene::RtBounce : 0u;
         if (traced && values[r] != (r == RowShadows ? 0 : 1) && s.values.rayTracing == 0 && s.values.newRenderer == 0 &&
             ps2x::native::Scene::rayTracingSupported() && ps2x::native::Scene::rayTraced(traced) && A.rayTraced.w > 0) {
-            const float k = std::clamp((624.0f - x) / float(A.rayTraced.w), 0.4f, 0.75f);
+            const float k = std::clamp((kRowRight - x) / float(A.rayTraced.w), 0.4f, 0.75f);
             image(dl, m, A.rayTraced, x - 4 * k, y + 14.0f * (1.0f - k), float(A.rayTraced.w) * k, 28 * k);
         }
     }
