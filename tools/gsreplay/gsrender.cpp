@@ -155,6 +155,12 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "shadow_angle")   // issue 110 step 2: game|45|60
+                {
+                    if (value != "game" && value != "45" && value != "60") throw std::runtime_error("--set shadow_angle=game|45|60");
+                    ps2x::native::Scene::setShadowAngle(value == "game" ? 0 : value == "60" ? 60 : 45);
+                    continue;
+                }
                 if (key == "shadow_quality")   // issue 106: off|low|medium|high|ultra
                 {
                     const char *names[5] = {"off", "low", "medium", "high", "ultra"};
@@ -182,7 +188,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));

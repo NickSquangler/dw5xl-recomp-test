@@ -898,12 +898,16 @@ namespace ps2x_dev
                                 maps += buf;
                             }
                             std::fprintf(stderr, "[native:shadow] tick=%llu quality=%s maps(texel/casters)=%s leftOut=%llu beyond=%llu "
-                                         "snap record/motion/view=%llu/%llu/%llu ms/frame map=%.3f ground=%.3f\n",
+                                         "snap record/motion/view=%llu/%llu/%llu ms/frame map=%.3f ground=%.3f light world=%s(%.3f,%.3f,%.3f) "
+                                         "casters batches/cutout=%llu/%llu\n",
                                          static_cast<unsigned long long>(tick), kLevels[std::min<uint32_t>(n.shadowLevel.load(), 4u)],
                                          maps.c_str(), (unsigned long long)n.shadowLeftOut.load(), (unsigned long long)n.shadowBeyond.load(),
                                          (unsigned long long)n.shadowSnap[0].load(), (unsigned long long)n.shadowSnap[1].load(),
                                          (unsigned long long)n.shadowSnap[2].load(), ns[1] / 1e6 / double(perFrame),
-                                         applyNs / 1e6 / double(perFrame));
+                                         applyNs / 1e6 / double(perFrame), n.shadowLightKnown.load() ? "" : "unknown",
+                                         n.shadowLightWorld[0].load() / 1000.0, n.shadowLightWorld[1].load() / 1000.0,
+                                         n.shadowLightWorld[2].load() / 1000.0, (unsigned long long)n.casterBatches.load(),
+                                         (unsigned long long)n.casterCutout.load());
                         }
                     }
                     if (const uint64_t passes = n.taaPasses.load())

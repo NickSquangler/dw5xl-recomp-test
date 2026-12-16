@@ -79,6 +79,10 @@ struct Result
 bool build(const Input &in, const Level &level, Result &out);
 // build()'s checks before its work: false when it would give no maps at all (it can still find no caster in them)
 bool canBuild(const Input &in, const Level &level);
+// Issue 110 step 2 (SHADOW ANGLE): the light (towards it) raised to at least minDegrees above the ground, its compass
+// direction (the part across `up`, the world's up, unit) kept; the result is unit length. minDegrees <= 0, or a light
+// already that high: the light unchanged (GAME). A light with no part across up goes straight up.
+void steepenLight(const float light[3], const float up[3], float minDegrees, float out[3]);
 
 // Issue 109 step 6: build() on a helper thread, so the GS worker does not wait for it. start() takes the casters (they
 // stay with the builder until finish()) and copies everything else the input points to; finish() waits for the build

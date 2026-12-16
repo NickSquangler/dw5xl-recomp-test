@@ -73,6 +73,26 @@ void sliceSphere(const View &v, double zn, double zf, V3 &centre, double &radius
 }
 } // namespace
 
+void steepenLight(const float light[3], const float up[3], float minDegrees, float out[3])
+{
+    for (int k = 0; k < 3; ++k) out[k] = light[k];
+    const float len = std::sqrt(light[0] * light[0] + light[1] * light[1] + light[2] * light[2]);
+    if (!(minDegrees > 0.0f) || !(len > 1e-9f)) return;
+    const float minSin = std::sin(std::min(minDegrees, 90.0f) * 3.14159265358979f / 180.0f);
+    const float l[3] = {light[0] / len, light[1] / len, light[2] / len};
+    const float height = l[0] * up[0] + l[1] * up[1] + l[2] * up[2];
+    if (height >= minSin) return;
+    float h[3] = {l[0] - height * up[0], l[1] - height * up[1], l[2] - height * up[2]};
+    const float hl = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+    if (!(hl > 1e-6f))
+    {
+        for (int k = 0; k < 3; ++k) out[k] = up[k];
+        return;
+    }
+    const float minCos = std::sqrt(std::max(0.0f, 1.0f - minSin * minSin));
+    for (int k = 0; k < 3; ++k) out[k] = minCos * h[k] / hl + minSin * up[k];
+}
+
 bool canBuild(const Input &in, const Level &level)
 {
     const View &v = in.view;

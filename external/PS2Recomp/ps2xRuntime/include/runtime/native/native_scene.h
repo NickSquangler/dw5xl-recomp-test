@@ -177,6 +177,11 @@ namespace ps2x::native
         std::atomic<float> shadowTexel[4] = {};
         std::atomic<uint64_t> shadowCasters[4] = {};
         std::atomic<uint64_t> shadowLeftOut{0}, shadowBeyond{0}, shadowSnap[3] = {}, gpuShadowApplyNs{0};
+        // DW5XL-DEBUG issue 110 step 0: the last shadow light in world coordinates (x1000; known when the frame record's
+        // camera splits), and the caster batches, those with see-through textures (alpha test or blend) among them
+        std::atomic<int32_t> shadowLightWorld[3] = {};
+        std::atomic<uint32_t> shadowLightKnown{0};
+        std::atomic<uint64_t> casterBatches{0}, casterCutout{0};
         std::atomic<uint32_t> refuseLine{0};      // the renderer's last refusal (source line)
         // Issue 102 step 0 (census, PS2X_STATS line [native:census]): what still needs paraLLEl-GS in normal play
         enum Refusal : uint32_t
@@ -234,6 +239,10 @@ namespace ps2x::native
         static bool shadows();
         static void setShadows(bool on);
         static int shadowQuality();
+        // Issue 110 step 2: SHADOW ANGLE, the least height of the shadow light above the ground in degrees (0: GAME,
+        // the game's character light as it is; 45 the default; 60)
+        static int shadowAngle();
+        static void setShadowAngle(int degrees);
         static void setShadowQuality(int quality);
         // Phase 2: ambient occlusion on what the GS drew before the characters (default on)
         static bool ambientOcclusion();

@@ -32,6 +32,8 @@ class UiLayer;   // issue 103 step 4 (gs_ui_layer.h)
 class NativeRenderer
 {
 public:
+    // Issue 110 step 1: a cut-out caster: its texture and rule (native_shadow.frag CasterState)
+    struct CasterState { uint32_t tex0, tex1, texa, regionU, regionV, rule, pad[2]; };
     explicit NativeRenderer(Vulkan::Device &device);
     ~NativeRenderer();
 
@@ -253,6 +255,10 @@ private:
     // xyzw per vertex, 3 per triangle: this frame's casters (characters; phase 3 also buildings, trees and fences),
     // last frame's, and those of last frame's that make this frame's shadow map (near the characters)
     std::vector<float> m_casters, m_shadowCasters, m_shadowDraw;
+    // Issue 110 step 1: per caster vertex its texel coordinate (u, v), in step with the lists above; a cut-out caster's
+    // w holds its rule's index + 1 into the states (0: solid). States of this frame's casters and of last frame's.
+    std::vector<float> m_casterTexels, m_shadowCasterTexels, m_shadowDrawTexels, m_frameCasterTexels;
+    std::vector<CasterState> m_casterStates, m_shadowCasterStates;
     // A2 step 2: pieces of ground seen this frame and in the last one (their model-to-view transforms): the last
     // frame's casters are moved by the camera's motion between the two before they make this frame's shadow map
     std::vector<native::WorldPiece> m_pieces, m_piecesBefore;
@@ -283,8 +289,10 @@ private:
     uint32_t m_anchorKind = 2;   // 0 from the record, 1 moved by the camera's motion, 2 this frame's view
     uint64_t m_frameSeq = 0, m_anchorSeq = 0;   // renderer frames; the one the anchor was last set for
     void updateShadowAnchor(bool moved, const float motion[3][4]);
+    void noteShadowLight(const native::Batch &mesh);   // DW5XL-DEBUG issue 110 step 0
+    void shadowLight(const native::Batch &mesh, float out[3]) const;   // issue 110 step 2: SHADOW ANGLE applied
     void buildCascades(const native::Batch &mesh, int quality);
-    void drawCascadeMaps(Vulkan::CommandBuffer &cmd);
+    void drawCascadeMaps(Vulkan::CommandBuffer &cmd, const void *nativePass);   // a ParallelGS::GSInterface::NativePass
     void cascadeBlock(float *block) const;   // the cascades' part of the shadow block (ShadowBlock after params)
     // Issue 101 M3 step 2 (ANTI-ALIASING = TAA): the buffers' state (below); the resolve
     // waiting for the next group (the HUD's first draw: it runs before that group's draws); this frame's camera (the

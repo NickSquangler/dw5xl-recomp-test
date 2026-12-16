@@ -447,7 +447,10 @@ bool vulkanChecks(bool blend, bool fog, int texture = 0, bool lit = false, bool 
 // building (phase 3): the quad is a building; a small character in the top right corner starts the ground pass
 // (issue 106: SHADOW QUALITY LOW, the single map these cases were made for; the cascades are fitted to the game's
 // scale, cascadeChecks)
-std::vector<uint32_t> shadowFrame(bool on, bool building = false)
+// Issue 110 step 1: texture 1: the quad carries a 64x64 texture whose left half has alpha 0 and right half alpha 0x80,
+// drawn with an alpha test (GEQUAL 0x40): only its right half is seen, so only it casts; 2: the same texture without
+// its alpha (TCC 0) and no test: the whole quad casts, as an untextured one
+std::vector<uint32_t> shadowFrame(bool on, bool building = false, int texture = 0)
 {
     ps2x::native::Scene::setShadowQuality(on ? 1 : 0);
     ps2x::native::Scene::setAmbientOcclusion(false);
@@ -458,6 +461,19 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
     try { b.Initialize(vram.data(), uint32_t(vram.size())); }
     catch (const std::exception &) { return {}; }
     const uint32_t fb = 0, zb = 100;
+    const uint32_t cutTbp = 200u * 32u;   // issue 110 step 1: the cut-out texture at page 200
+    if (texture)
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = cutTbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        std::vector<uint32_t> texels(64 * 64);
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x)
+                texels[y * 64 + x] = x < 32 ? 0x00406080u : 0x80406080u;
+        b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+    }
     const std::vector<StripVertex> quad = {{100.f, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
                                            {100.f, 120.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
                                            {160.f, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
@@ -501,6 +517,21 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false)
                 p.state = drawState(fb, zb);
                 p.vertexCount = 3;
                 for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(shape[e - 2 + i]);
+                if (texture && part == 0)   // issue 110 step 1: textured across the quad (s, t 0..1)
+                {
+                    p.state.prim.tme = true;
+                    p.state.context.tex0.tbp0 = cutTbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+                    p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tfx = 1;
+                    p.state.context.tex0.tcc = texture == 1 ? 1 : 0;
+                    p.state.textureWidth = 64; p.state.textureHeight = 64;
+                    if (texture == 1) p.state.context.test |= 1ull | (5ull << 1) | (0x40ull << 4);   // ATE, GEQUAL 0x40
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        p.vertices[size_t(i)].s = (shape[e - 2 + i].px - 100.0f) / 60.0f;
+                        p.vertices[size_t(i)].t = (shape[e - 2 + i].py - 60.0f) / 60.0f;
+                        p.vertices[size_t(i)].q = 1.0f;
+                    }
+                }
                 draw.triangles.push_back(p);
                 draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
             }
@@ -841,6 +872,33 @@ void shadowChecks(bool building = false)
     CHECK(shadowed * 10u >= region * 9u);
     CHECK(changedFar == 0u);
 }
+// Issue 110 step 1: a cut-out caster shadows only its visible part. The quad's shadow covers ground x 33..67 px (see
+// shadowChecks); its texture's left half (alpha 0, failing the test) lands on x 33..50, its right half on 50..67.
+void cutoutShadowChecks()
+{
+    const std::vector<uint32_t> off = shadowFrame(false, false, 1), cut = shadowFrame(true, false, 1),
+                                plain = shadowFrame(true), noAlpha = shadowFrame(true, false, 2);
+    if (off.empty() || cut.empty() || plain.empty() || noAlpha.empty()) return;
+    uint32_t leftDark = 0, left = 0, rightDark = 0, right = 0, plainLeftDark = 0, noAlphaSame = 0;
+    for (uint32_t y = 40; y <= 60; ++y)
+        for (uint32_t x = 36; x <= 64; ++x)
+        {
+            const uint32_t a = off[y * 256u + x] & 0xFFu, c = cut[y * 256u + x] & 0xFFu;
+            if (x <= 46) { ++left; leftDark += c * 100u < a * 98u; plainLeftDark += (plain[y * 256u + x] & 0xFFu) * 10u < a * 8u; }
+            if (x >= 54) { ++right; rightDark += c * 10u < a * 8u; }
+        }
+    uint32_t shadowArea = 0;   // the ground under the shadow (the quad itself looks different when textured)
+    for (uint32_t y = 28; y <= 72; ++y)
+        for (uint32_t x = 28; x <= 72; ++x, ++shadowArea) noAlphaSame += plain[y * 256u + x] == noAlpha[y * 256u + x];
+    std::printf("cut-out shadows: under the clear half %u/%u darkened (untextured quad: %u), under the seen half %u/%u; "
+                "texture without alpha: %u/%u shadow pixels as the untextured quad\n", leftDark, left, plainLeftDark, rightDark, right,
+                noAlphaSame, shadowArea);
+    CHECK(plainLeftDark * 10u >= left * 9u);   // the case is real: a solid quad shadows the left part
+    CHECK(leftDark == 0u);
+    CHECK(rightDark * 10u > right * 9u);
+    CHECK(noAlphaSame == shadowArea);
+}
+
 // Issue 106 (shadow cascades): a scene at the game's scale (view units about 1 cm; the test camera fx 1000 on a
 // 256 x 192 frame): a GS-drawn ground at view depth 5000, a building quad at depth 3000 in front of it, and one small
 // character at depth 900 in a corner. Today's single map (LOW) reaches only 1.5 x the farthest character (1350), so the
@@ -2817,6 +2875,7 @@ int main()
         ps2x::gs::NativeRenderer::setTextureCache(false);
         shadowChecks();
         shadowChecks(true);   // phase 3: buildings cast shadows too
+        cutoutShadowChecks();   // issue 110 step 1
         cascadeChecks();      // issue 106
         occlusionChecks();
         bounceChecks();

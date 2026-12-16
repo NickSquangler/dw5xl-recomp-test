@@ -186,11 +186,22 @@ ResourceLayout smaaFragmentLayout(uint32_t samplers)
     return l;
 }
 
+// Issue 110 step 1: the shadow maps' shaders: positions (w: the cut-out rule) and texel coordinates; the fragment
+// shader reads VRAM (0) and the casters' states (1); push constants: the light's rows and the VRAM size in words
+constexpr uint32_t kShadowPush = 52;
 ResourceLayout shadowVertexLayout()
 {
     ResourceLayout l{};
-    l.input_mask = 1u;
-    l.push_constant_size = 48;
+    l.input_mask = 3u;
+    l.push_constant_size = kShadowPush;
+    return l;
+}
+ResourceLayout shadowFragmentLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 3u;
+    for (int i = 0; i < 2; ++i) l.sets[0].meta[i].array_size = 1;
+    l.push_constant_size = kShadowPush;
     return l;
 }
 
@@ -669,7 +680,7 @@ struct NativeRenderer::Impl
         texDecode = device.request_program(device.request_shader(k_native_texdecode_comp, sizeof(k_native_texdecode_comp), &dl));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
-        const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl{};
+        const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
         ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
         gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
@@ -907,7 +918,9 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     m_shadow.view = int(native::Scene::effectView());
     m_shadow.groundPending = true;
     if (!shadows) return;
-    float L[3] = {mesh.light[0], mesh.light[1], mesh.light[2]};
+    if (gpuTimes()) noteShadowLight(mesh);   // DW5XL-DEBUG issue 110 step 0
+    float L[3];
+    shadowLight(mesh, L);   // issue 110 step 2
     const float ll = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
     if (!(ll > 1e-6f)) return;
     const float d[3] = {-L[0] / ll, -L[1] / ll, -L[2] / ll};   // the way the light travels
@@ -957,12 +970,18 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     // its resolution stays on what is around the soldiers; farther buildings and trees cast no shadow.
     const float reach = std::max(m_shadowCharactersFar * 1.5f, 1.0f);
     m_shadowDraw.clear();
+    m_shadowDrawTexels.clear();
     for (size_t i = 0; i + 12 <= m_shadowCasters.size(); i += 12)
     {
         const float *t = &m_shadowCasters[i];
         bool inReach = true;
         for (int k = 0; k < 3; ++k) inReach = inReach && t[4 * k + 2] > 1e-3f && t[4 * k + 2] <= reach;
-        if (inReach) m_shadowDraw.insert(m_shadowDraw.end(), t, t + 12);
+        if (inReach)
+        {
+            m_shadowDraw.insert(m_shadowDraw.end(), t, t + 12);
+            const float *uv = m_shadowCasterTexels.data() + i / 2u;   // issue 110 step 1: 2 floats per vertex
+            m_shadowDrawTexels.insert(m_shadowDrawTexels.end(), uv, uv + 6);
+        }
     }
     if (m_shadowDraw.empty()) return;
     float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
@@ -1034,7 +1053,7 @@ void NativeRenderer::buildCascades(const native::Batch &mesh, int quality)
     shadows::Input in;
     in.casters = m_shadowCasters.data();
     in.floats = m_shadowCasters.size();
-    std::memcpy(in.light, mesh.light, sizeof(in.light));
+    shadowLight(mesh, in.light);   // issue 110 step 2
     in.view.fx = m_shadow.camera[0]; in.view.fy = m_shadow.camera[1];
     in.view.cx = m_shadow.camera[2]; in.view.cy = m_shadow.camera[3];
     in.view.ofx = m_shadow.ofx; in.view.ofy = m_shadow.ofy;
@@ -1042,6 +1061,7 @@ void NativeRenderer::buildCascades(const native::Batch &mesh, int quality)
     in.view.x1 = float(m_shadow.frame[2] + 1); in.view.y1 = float(m_shadow.frame[3] + 1);
     in.anchorToView = m_anchorValid ? m_anchorToView : nullptr;
     in.countMissed = gpuTimes();   // the left-out count only feeds [native:shadow] (PS2X_STATS)
+    if (gpuTimes()) noteShadowLight(mesh);
     // Issue 109 step 6: the build runs on a helper thread while this frame's draws are taken; the flush that draws the
     // maps takes its result (finishCascades). The draws queued meanwhile are told now that there are maps: the same
     // checks the build makes first. (When none of the casters falls in a map the build finds that later: before, the
@@ -1072,10 +1092,28 @@ void NativeRenderer::finishCascades()
     ++n.shadowSnap[m_anchorValid ? m_anchorKind : 2];
 }
 
+// Issue 110 step 1: the shadow maps' texel coordinates (vertex binding 1) and cut-out rules (storage, binding 1);
+// never empty buffers
+static void shadowCasterBuffers(Device &device, const std::vector<float> &texelList,
+                                const std::vector<NativeRenderer::CasterState> &stateList, BufferHandle &texels, BufferHandle &states)
+{
+    BufferCreateInfo t{};
+    t.size = std::max<size_t>(texelList.size(), 2u) * sizeof(float);
+    t.domain = BufferDomain::Host;
+    t.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    texels = device.create_buffer(t, texelList.empty() ? nullptr : texelList.data());
+    BufferCreateInfo s{};
+    s.size = std::max<size_t>(stateList.size(), 1u) * sizeof(NativeRenderer::CasterState);
+    s.domain = BufferDomain::Host;
+    s.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    states = device.create_buffer(s, stateList.empty() ? nullptr : stateList.data());
+}
+
 // Issue 106: the cascades' maps: every cascade's casters from the light into its tile of the atlas
-void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
+void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd, const void *nativePass)
 {
     Impl &impl = *m_impl;
+    const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
     const uint32_t size = m_cascades.size;
     impl.ensureCascadeAtlas(uint32_t(m_cascades.count), size);
     // issue 109 step 6: every caster once, and each cascade's triangles as numbers into them
@@ -1084,6 +1122,8 @@ void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
     binfo.domain = BufferDomain::Host;
     binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     BufferHandle casters = impl.device.create_buffer(binfo, m_shadowCasters.empty() ? nullptr : m_shadowCasters.data());
+    BufferHandle texels, states;
+    shadowCasterBuffers(impl.device, m_shadowCasterTexels, m_shadowCasterStates, texels, states);
     BufferCreateInfo iinfo{};
     iinfo.size = std::max<size_t>(m_cascades.indices.size(), 1u) * sizeof(uint32_t);
     iinfo.domain = BufferDomain::Host;
@@ -1109,6 +1149,12 @@ void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
     cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     cmd.set_vertex_binding(0, *casters, 0, 16);
     cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
+    cmd.set_vertex_binding(1, *texels, 0, 8);   // issue 110 step 1
+    cmd.set_vertex_attrib(1, 1, VK_FORMAT_R32G32_SFLOAT, 0);
+    cmd.set_storage_buffer(0, 0, *pass.vram);
+    cmd.set_storage_buffer(0, 1, *states);
+    const uint32_t vramWords = uint32_t(pass.vram_size / 4u);
+    cmd.push_constants(&vramWords, 48, 4);
     cmd.set_index_buffer(*indices, 0, VK_INDEX_TYPE_UINT32);
     for (int i = 0; i < m_cascades.count; ++i)
     {
@@ -1200,6 +1246,43 @@ bool worldToViewFromScreenForTest(const float screen[16], const native::Camera &
     return worldToViewFromScreen(screen, cam, out);
 }
 
+// Issue 110 step 2 (SHADOW ANGLE): the light the shadow maps are drawn from: the game's character light, raised to the
+// setting's least angle above the ground (world up: -y, the game's y points down; issue 110 step 0) with its compass
+// direction kept. Without the frame record's camera (or with GAME) the game's light as it is.
+void NativeRenderer::shadowLight(const native::Batch &mesh, float out[3]) const
+{
+    for (int k = 0; k < 3; ++k) out[k] = mesh.light[k];
+    const int degrees = native::Scene::shadowAngle();
+    float rows[3][4];
+    if (degrees <= 0 || !m_gameFrame.id || !worldToViewFromScreen(m_gameFrame.screen, mesh.camera, rows)) return;
+    float up[3] = {-rows[0][1], -rows[1][1], -rows[2][1]};
+    const float len = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (!(len > 1e-9f)) return;
+    for (float &v : up) v /= len;
+    const float game[3] = {mesh.light[0], mesh.light[1], mesh.light[2]};
+    shadows::steepenLight(game, up, float(degrees), out);
+}
+
+// DW5XL-DEBUG issue 110 step 0: the shadow light (view space, towards the light) in world coordinates, from the frame
+// record's camera, for [native:shadow]
+void NativeRenderer::noteShadowLight(const native::Batch &mesh)
+{
+    auto &n = native::counters();
+    float rows[3][4];
+    if (!m_gameFrame.id || !worldToViewFromScreen(m_gameFrame.screen, mesh.camera, rows))
+    {
+        n.shadowLightKnown = 0u;
+        return;
+    }
+    float w[3] = {};
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) w[c] += rows[r][c] * mesh.light[r];
+    const float len = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    if (!(len > 1e-6f)) { n.shadowLightKnown = 0u; return; }
+    for (int c = 0; c < 3; ++c) n.shadowLightWorld[c] = int32_t(std::lround(w[c] / len * 1000.0f));
+    n.shadowLightKnown = 1u;
+}
+
 bool blendSetupForTest(uint64_t alpha, bool &blend, bool &writeColor, VkBlendFactor &src, VkBlendFactor &dst, VkBlendOp &op)
 {
     const BlendSetup b = blendSetup(alpha);
@@ -1214,6 +1297,7 @@ void NativeRenderer::beginCollectedFrame(const GSGameFrame &frame, const std::ve
     m_collectedStart = true;
     // this frame's casters, as the queued draws would collect them (natively drawn batches other than the ground)
     m_frameCasters.clear();
+    m_frameCasterTexels.clear();
     m_frameCharactersFar = 0;
     const native::Batch *first = nullptr;
     const native::Batch *ground = nullptr;
@@ -1229,7 +1313,8 @@ void NativeRenderer::beginCollectedFrame(const GSGameFrame &frame, const std::ve
             {
                 if (k >= mesh->vertices.size()) continue;
                 const float *p = mesh->vertices[k].pos;
-                m_frameCasters.insert(m_frameCasters.end(), {p[0], p[1], p[2], 1.0f});
+                m_frameCasters.insert(m_frameCasters.end(), {p[0], p[1], p[2], 0.0f});   // issue 110: solid (no texels here)
+                m_frameCasterTexels.insert(m_frameCasterTexels.end(), {0.0f, 0.0f});
                 if (mesh->kind == native::Kind::Character) m_frameCharactersFar = std::max(m_frameCharactersFar, p[2]);
             }
     }
@@ -1649,15 +1734,22 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             m_shadowFromThisFrame = true;
             m_shadowCasters.swap(m_frameCasters);
             m_frameCasters.clear();
+            m_shadowCasterTexels.swap(m_frameCasterTexels);
+            m_frameCasterTexels.clear();
+            m_shadowCasterStates.clear();
             m_shadowCharactersFar = m_frameCharactersFar;
         }
         else
         {
             m_shadowFromThisFrame = false;
             m_shadowCasters.swap(m_casters);
+            m_shadowCasterTexels.swap(m_casterTexels);
+            m_shadowCasterStates.swap(m_casterStates);
             m_shadowCharactersFar = m_charactersFar;
         }
         m_casters.clear();
+        m_casterTexels.clear();
+        m_casterStates.clear();
         m_piecesBefore.swap(m_pieces);
         m_pieces.clear();
         m_charactersFar = 0;
@@ -2301,7 +2393,34 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (shadowsOn)
     {
         if (mesh->kind != native::Kind::Terrain)
-            for (const Vertex &v : dv) m_casters.insert(m_casters.end(), v.view, v.view + 4);
+        {
+            // issue 110 step 1: a textured caster whose texture alpha decides what is seen (an alpha test, or alpha
+            // blending without one) keeps its texels and rule; others stay solid (w 0)
+            float rule = 0.0f;
+            const bool texAlpha = s.prim.tme && c.tex0.tcc;
+            if (texAlpha && ((ate && atst != 0u) || s.prim.abe))
+            {
+                CasterState cs{};
+                cs.tex0 = st.tex0; cs.tex1 = st.tex1; cs.texa = st.texa; cs.regionU = st.regionU & 0xFFFFFu; cs.regionV = st.regionV;
+                cs.rule = (c.clamp & 3u) | (((c.clamp >> 2) & 3u) << 2) | (ate ? 16u | (atst << 5) | (aref << 8) : 0u);
+                if (m_casterStates.empty() || std::memcmp(&m_casterStates.back(), &cs, sizeof(cs)) != 0) m_casterStates.push_back(cs);
+                rule = float(m_casterStates.size());
+            }
+            const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
+            for (const Vertex &v : dv)
+            {
+                m_casters.insert(m_casters.end(), {v.view[0], v.view[1], v.view[2], rule});
+                float u = 0.0f, w = 0.0f;
+                if (rule != 0.0f)
+                {
+                    if (s.prim.fst) { u = v.stqf[0] / 16.0f; w = v.stqf[1] / 16.0f; }
+                    else if (v.stqf[2] != 0.0f) { u = v.stqf[0] / v.stqf[2] * tw; w = v.stqf[1] / v.stqf[2] * th; }
+                }
+                m_casterTexels.insert(m_casterTexels.end(), {u, w});
+            }
+            ++native::counters().casterBatches;   // DW5XL-DEBUG issue 110 step 0
+            if (rule != 0.0f) ++native::counters().casterCutout;
+        }
         if (character)
             for (const Vertex &v : dv) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
@@ -2910,7 +3029,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         {
             // issue 106: the cascades' maps, then the ground against them
             if (gpuTimes()) marks.t[2] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
-            drawCascadeMaps(cmd);
+            drawCascadeMaps(cmd, &pass);
             if (gpuTimes()) marks.t[3] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             if (gpuTimes()) marks.t[6] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             effect(impl.shadowApply);
@@ -2926,6 +3045,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             binfo.domain = BufferDomain::Host;
             binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
             BufferHandle casters = impl.device.create_buffer(binfo, m_shadowDraw.data());
+            BufferHandle texels, states;   // issue 110 step 1
+            shadowCasterBuffers(impl.device, m_shadowDrawTexels, m_shadowCasterStates, texels, states);
             RenderPassInfo srp;
             srp.num_color_attachments = 0;
             srp.depth_stencil = &impl.shadowMap->get_view();
@@ -2943,7 +3064,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
             cmd.set_vertex_binding(0, *casters, 0, 16);
             cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
+            cmd.set_vertex_binding(1, *texels, 0, 8);
+            cmd.set_vertex_attrib(1, 1, VK_FORMAT_R32G32_SFLOAT, 0);
+            cmd.set_storage_buffer(0, 0, *pass.vram);
+            cmd.set_storage_buffer(0, 1, *states);
             cmd.push_constants(m_shadow.rows, 0, sizeof(m_shadow.rows));
+            const uint32_t vramWords = uint32_t(pass.vram_size / 4u);
+            cmd.push_constants(&vramWords, 48, 4);
             cmd.draw(uint32_t(m_shadowDraw.size() / 4u));
             cmd.end_render_pass();
             fullBarrier();
