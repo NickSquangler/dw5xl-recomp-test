@@ -61,6 +61,27 @@ void Offset::step(float dyaw, float dpitch)
     pitch += dpitch;
 }
 
+void Free::update(bool driven, float gameAz, float gameElev, float dyaw, float dpitch, bool l1, float seconds)
+{
+    if (!active || driven) {
+        az = gameAz; elev = gameElev; easeLeft = 0.0f;
+        active = !driven;
+        return;
+    }
+    az = std::remainder(az + dyaw, 2.0f * kPi);
+    // positive pitch tilts the view up: the eye goes down (as orbit)
+    elev = std::clamp(elev - dpitch, std::min(kMinElevation, gameElev), std::max(kMaxElevation, gameElev));
+    if (l1) easeLeft = kEaseSeconds;
+    if (easeLeft > 0.0f) {
+        const float share = std::clamp(seconds / easeLeft, 0.0f, 1.0f);
+        az = std::remainder(az + std::remainder(gameAz - az, 2.0f * kPi) * share, 2.0f * kPi);
+        elev += (gameElev - elev) * share;
+        easeLeft = std::max(0.0f, easeLeft - seconds);
+    }
+}
+
+float Free::yawOffset(float gameAz) const { return std::remainder(az - gameAz, 2.0f * kPi); }
+
 void turn(const Settings &settings, float stickX, float stickY, float mouseYaw, float mousePitch, float seconds,
           float &yaw, float &pitch)
 {
@@ -88,6 +109,7 @@ void setSettings(const Settings &s)
     ps2x::settings::saveText("camera_stick", s.enabled ? "on" : "off");
     ps2x::settings::saveText("camera_invert_y", s.invertY ? "on" : "off");
     ps2x::settings::saveText("camera_speed", std::to_string(int(std::lround(s.degreesPerSecond))));
+    ps2x::settings::saveText("camera_mode", s.free ? "free" : "follow");   // issue 124
 }
 
 void loadSettings()
@@ -96,6 +118,7 @@ void loadSettings()
     std::string text;
     if (ps2x::settings::loadText("camera_stick", text)) s.enabled = text != "off";
     if (ps2x::settings::loadText("camera_invert_y", text)) s.invertY = text == "on";
+    if (ps2x::settings::loadText("camera_mode", text)) s.free = text != "follow";   // issue 124
     if (ps2x::settings::loadText("camera_speed", text)) {
         const float v = std::strtof(text.c_str(), nullptr);
         if (v >= 10.0f && v <= 720.0f) s.degreesPerSecond = v;

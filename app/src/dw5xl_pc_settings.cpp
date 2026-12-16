@@ -19,6 +19,7 @@
 #include "dw5xl_draw_distance.h"
 #include "dw5xl_region.h"
 #include "dw5xl_widescreen.h"
+#include "dw5xl_camera_orbit.h"   // issue 124: CAMERA FREE / FOLLOW
 #include "dw5xl_main_menu.h"
 #include "imgui.h"
 #include "raylib.h"
@@ -596,7 +597,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 3, 2, 3, 3, 4, 3, 2, 2, 0};   // SPECULAR: ON, OFF, PBR (issue 118)
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 3, 2, 3, 3, 4, 3, 2, 2, 2, 0};   // CAMERA: FREE, FOLLOW (issue 124)   // SPECULAR: ON, OFF, PBR (issue 118)
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -627,7 +628,7 @@ bool input(Input in)
     const Snapshot before = s;
     int *value[kRows] = {&s.values.vsync, &s.values.resolution, &s.values.antiAliasing, &s.values.display, &s.values.showFps, &s.values.aspect, &s.values.fov, &s.values.upscaler,
                          &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, &s.values.world, &s.values.filter, &s.values.specular, &s.values.drawDistance, &s.values.smaa,
-                         &s.values.shadowAngle, &s.values.bloom, &s.values.effectLights, &s.values.sky, &s.values.rayTracing, nullptr};
+                         &s.values.shadowAngle, &s.values.bloom, &s.values.effectLights, &s.values.sky, &s.values.rayTracing, &s.values.camera, nullptr};
     const int rows = s.page == PageMenu ? kMenuChoices : pageRows(s.page);
     int *current = s.page == PageMenu ? nullptr : value[kPages[s.page - 1][s.row]];
     const int count = s.page == PageMenu ? 0 : kValueCount[kPages[s.page - 1][s.row]];
@@ -648,7 +649,7 @@ bool input(Input in)
                     : row == RowBounce ? defaults.bounce : row == RowWorld ? defaults.world
                     : row == RowFilter ? defaults.filter : row == RowSpecular ? defaults.specular : row == RowDrawDistance ? defaults.drawDistance
                     : row == RowSmaa ? defaults.smaa : row == RowShadowAngle ? defaults.shadowAngle : row == RowBloom ? defaults.bloom : row == RowEffectLights ? defaults.effectLights : row == RowSky ? defaults.sky
-                    : row == RowRayTracing ? defaults.rayTracing : defaults.upscaler;
+                    : row == RowRayTracing ? defaults.rayTracing : row == RowCamera ? defaults.camera : defaults.upscaler;
             s.changed = true;
         }
         break;
@@ -1084,7 +1085,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOW QUALITY", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING", "CAMERA"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1110,6 +1111,7 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "Fire, sparks and musou light what is around them. NEW FIRE: real 3D flames too (NEW RENDERER).",
                             "NEW: a moving sky with clouds, the sun or moon, light shafts and a lens flare (NEW RENDERER).",
                             "Traces real rays for shadows, occlusion, bounce light and fire shadows (NEW RENDERER, a GPU with ray tracing).",
+                            "FREE: the camera stays where you turn it (right stick, mouse); L1 puts it behind you. FOLLOW: it swings behind you.",
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
@@ -1125,6 +1127,7 @@ struct Assets {
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex smoothing[2][2];                              // SMOOTHING SMAA / TAA, white / yellow (issue 101 M3; OFF is the OFF picture)
     Tex skyWords[2][2];                               // SKY GAME / NEW, white / yellow (issue 114)
+    Tex cameraWords[2][2];                            // CAMERA FREE / FOLLOW, white / yellow (issue 124)
     Tex pbrWord[2];                                   // SPECULAR PBR, white / yellow (issue 118)
     Tex rayTraced;                                    // RAY TRACED after a row ray tracing has taken over (issue 116)
     Tex effectWords[2][2];                            // EFFECT LIGHTS LIGHTS / NEW FIRE, white / yellow (issue 112)
@@ -1287,6 +1290,8 @@ void buildAssets()
     const char *effectWords[2] = {"LIGHTS", "NEW FIRE"};   // issue 112
     const char *skyWords[2] = {"GAME", "NEW"};   // issue 114
     for (int i = 0; i < 2; ++i) { const MImage w = word(skyWords[i]); if (!w.w) return fail(skyWords[i]); A.skyWords[i][0] = upload(w); A.skyWords[i][1] = upload(tinted(w, k)); }
+    const char *cameraWords[2] = {"FREE", "FOLLOW"};   // issue 124
+    for (int i = 0; i < 2; ++i) { const MImage w = word(cameraWords[i]); if (!w.w) return fail(cameraWords[i]); A.cameraWords[i][0] = upload(w); A.cameraWords[i][1] = upload(tinted(w, k)); }
     { const MImage w = word("PBR"); if (!w.w) return fail("PBR"); A.pbrWord[0] = upload(w); A.pbrWord[1] = upload(tinted(w, k)); }   // issue 118
     {   // issue 116: a light blue RAY TRACED
         const MImage w = word("RAY TRACED"); if (!w.w) return fail("RAY TRACED");
@@ -1586,6 +1591,10 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("effect_lights", s.values.effectLights == 2 ? "new_fire" : s.values.effectLights == 1 ? "on" : "off");
     ps2x::native::Scene::setSkyMode(s.values.sky);   // issue 114: GAME, NEW
     ps2x::settings::saveText("sky", s.values.sky == 1 ? "new" : "game");
+    {   // issue 124: CAMERA FREE / FOLLOW (saved as camera_mode)
+        dw5xl::camera::Settings cs = dw5xl::camera::settings();
+        if (cs.free != (s.values.camera == 0)) { cs.free = s.values.camera == 0; dw5xl::camera::setSettings(cs); }
+    }
     ps2x::native::Scene::setRayTracing(s.values.rayTracing == 0);   // issue 116: ON, OFF
     ps2x::settings::saveText("ray_tracing", s.values.rayTracing == 0 ? "on" : "off");
     ps2x::settings::saveText("bloom", s.values.bloom == 3 ? "high" : s.values.bloom == 2 ? "medium" : s.values.bloom == 1 ? "low" : "off");
@@ -1664,6 +1673,7 @@ void drawOverlay()
         v.effectLights = ps2x::native::Scene::fireLook() == 1 ? 2 : ps2x::native::Scene::effectLights() ? 1 : 0;   // issue 112
         v.sky = ps2x::native::Scene::skyMode();   // issue 114
         v.rayTracing = ps2x::native::Scene::rayTracing() ? 0 : 1;   // issue 116
+        v.camera = dw5xl::camera::settings().free ? 0 : 1;   // issue 124
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
         v.world = ps2x::native::Scene::nativeTerrain() || ps2x::native::Scene::nativeBuildings() || ps2x::native::Scene::nativeProps() ? 0 : 1;
@@ -1745,7 +1755,7 @@ void drawOverlay()
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
-                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle, s.values.bloom, s.values.effectLights, s.values.sky, s.values.rayTracing};
+                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle, s.values.bloom, s.values.effectLights, s.values.sky, s.values.rayTracing, s.values.camera};
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
@@ -1779,8 +1789,8 @@ void drawOverlay()
             } else if (r == RowSpecular && v == 2) {          // issue 118: PBR, a built word
                 const Tex &t = A.pbrWord[cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
-            } else if (r == RowSky) {                         // issue 114: GAME / NEW, built words
-                const Tex &t = A.skyWords[v][cur];
+            } else if (r == RowSky || r == RowCamera) {       // issue 114: GAME / NEW; issue 124: FREE / FOLLOW (built words)
+                const Tex &t = r == RowSky ? A.skyWords[v][cur] : A.cameraWords[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowDrawDistance) {                // issue 101 M4: NORMAL / FAR, built words
                 const Tex &t = A.distance[v][cur];

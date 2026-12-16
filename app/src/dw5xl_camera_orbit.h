@@ -12,6 +12,7 @@ struct Settings {
     bool enabled = true;         // CAMERA STICK (dw5xl.ini camera_stick=on|off)
     bool invertY = false;        // INVERT Y (camera_invert_y=on|off)
     float degreesPerSecond = 120.0f;   // camera_speed
+    bool free = true;            // issue 124: CAMERA FREE/FOLLOW (camera_mode=free|follow)
 };
 
 // The stick (-1..1 each way, +x right, +y down as the PS2 reports it) with a dead zone of 0.2, rescaled so that just
@@ -31,6 +32,24 @@ struct Offset {
     float yaw = 0.0f, pitch = 0.0f;
     void step(float dyaw, float dpitch);
     void clear() { yaw = pitch = 0.0f; }
+};
+
+// Issue 124: the free camera. It keeps its own direction around the player (azimuth: atan2(x, z) of eye - pivot;
+// elevation: the eye's angle above the pivot), so the game's swing behind the running character no longer turns the
+// view; only the stick and the mouse do. Each frame `update` takes the game's own direction (`gameAz`, `gameElev`)
+// and this frame's turn; `yawOffset`/`pitchOffset` give what `orbit` must add to the game's eye to reach ours.
+// While the game drives the camera itself (`driven`: cut scenes, the camera not on the player), the free camera
+// follows the game's direction, so it goes on from there without a jump. L1 eases it to the game's direction
+// (behind the character, the game's own snap) over kEaseSeconds.
+struct Free {
+    static constexpr float kEaseSeconds = 0.25f;
+    bool active = false;
+    float az = 0.0f, elev = 0.0f;
+    float easeLeft = 0.0f;
+    void update(bool driven, float gameAz, float gameElev, float dyaw, float dpitch, bool l1, float seconds);
+    float yawOffset(float gameAz) const;
+    float pitchOffset(float gameElev) const { return gameElev - elev; }
+    void reset() { active = false; easeLeft = 0.0f; }
 };
 
 // This frame's turn from the stick and the mouse (radians, already scaled), for `seconds` since the last frame.

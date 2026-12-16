@@ -107,6 +107,44 @@ int main()
     stored.clear();
     check(stored.yaw == 0.0f && stored.pitch == 0.0f, "offset: L1 clears it");
 
+    // Issue 124: the free camera keeps its own direction; the game's swing does not turn it
+    {
+        Free f;
+        const float elev0 = 0.3f;
+        f.update(false, 1.0f, elev0, 0.0f, 0.0f, false, 0.02f);
+        check(f.active && f.az == 1.0f && f.elev == elev0, "free: starts at the game's direction (no jump)");
+        // the game swings 90 degrees behind a running character over 3 s; no input
+        for (int i = 0; i < 150; ++i) f.update(false, 1.0f + 0.5f * kPi * float(i + 1) / 150.0f, elev0, 0.0f, 0.0f, false, 0.02f);
+        check(near(f.az, 1.0f, 1e-5f), "free: the game's swing does not turn it (pass: < 2 degrees)");
+        const float gameAz = 1.0f + 0.5f * kPi;
+        check(near(std::remainder(gameAz + f.yawOffset(gameAz) - f.az, 2.0f * kPi), 0.0f, 1e-5f),
+              "free: game direction + offset = its own direction");
+        // full right stick for 1 s at 120 degrees/s, at 50 frames a second
+        Settings s;
+        const float start = f.az;
+        for (int i = 0; i < 50; ++i) {
+            float y, p;
+            turn(s, 1.0f, 0.0f, 0.0f, 0.0f, 0.02f, y, p);
+            f.update(false, gameAz, elev0, y, p, false, 0.02f);
+        }
+        const float turned = std::fabs(std::remainder(f.az - start, 2.0f * kPi)) * 180.0f / kPi;
+        check(near(turned, 120.0f, 6.0f), "free: full stick 1 s turns 120 degrees +- 5 %");
+        // pitch kept within 5..80 degrees
+        for (int i = 0; i < 200; ++i) f.update(false, gameAz, elev0, 0.0f, 0.05f, false, 0.02f);
+        check(near(f.elev, 5.0f * kPi / 180.0f, 1e-4f), "free: never below 5 degrees");
+        check(near(f.pitchOffset(elev0), elev0 - f.elev, 1e-6f), "free: pitch offset = game elevation - its own");
+        // L1 eases to the game's direction within the ease time
+        f.update(false, gameAz, elev0, 0.0f, 0.0f, true, 0.02f);
+        for (int i = 0; i < 13; ++i) f.update(false, gameAz, elev0, 0.0f, 0.0f, false, 0.02f);
+        check(near(std::remainder(f.az - gameAz, 2.0f * kPi), 0.0f, 1e-4f) && near(f.elev, elev0, 1e-4f),
+              "free: L1 brings it behind (the game's direction) within 0.25 s");
+        // the game drives the camera (cut scene): it follows the game, and goes on from there
+        f.update(true, 2.5f, 0.6f, 0.3f, 0.0f, false, 0.02f);
+        check(!f.active && f.az == 2.5f && f.elev == 0.6f, "free: follows a camera the game drives");
+        f.update(false, 2.6f, 0.6f, 0.0f, 0.0f, false, 0.02f);
+        check(f.active && f.az == 2.6f, "free: resumes from the game's direction");
+    }
+
     std::printf(g_failures ? "camera_orbit: FAIL (%d)\n" : "camera_orbit: PASS\n", g_failures);
     return g_failures ? 1 : 0;
 }

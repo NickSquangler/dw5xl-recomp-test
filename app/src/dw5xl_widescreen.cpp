@@ -112,6 +112,12 @@ bool usesFov(int cam) { return g_scene && g_sceneFov != dw5xl::widescreen::kFovD
 // are built; the game's camera block is put back afterwards, so its own camera code (the follow, L1's snap behind)
 // goes on unchanged. L1 clears the offset.
 dw5xl::camera::Offset g_orbit;
+// Issue 124: the free camera (its own direction around the player) and the angles of the picture it built, which the
+// game's camera-angle getter hands to the movement code (left stick relative to this camera)
+dw5xl::camera::Free g_free;
+float g_pictureAngles[2] = {};
+bool g_pictureValid = false;
+PS2Runtime::RecompiledFunction originalCameraAngles;
 uint64_t g_scenes = 0, g_otherCameraScene = 0;       // two-player battles build cameras 1 and 2
 constexpr uint16_t kPadL1 = 0x0400u;
 // Camera 0's block (PAL 0x473720, US 0x471E20; 0x100 per camera): +0x20 pitch, +0x24 yaw, +0x30 eye, +0x40 target.
@@ -145,11 +151,13 @@ SavedCamera orbitCamera(uint8_t *ram)
                 std::fprintf(stderr, "[camera:block] +%02X %.3f %.3f %.3f %.3f\n", row * 16, f[row * 4], f[row * 4 + 1], f[row * 4 + 2], f[row * 4 + 3]);
         }
     }
-    if (!settings.enabled || (g_otherCameraScene && g_scenes - g_otherCameraScene < 3)) { g_orbit.clear(); return saved; }
-    if (pressed & kPadL1) { g_orbit.clear(); return saved; }
+    g_pictureValid = false;
+    if (!settings.enabled || (g_otherCameraScene && g_scenes - g_otherCameraScene < 3)) { g_orbit.clear(); g_free.reset(); return saved; }
+    const bool l1 = (pressed & kPadL1) != 0;
+    if (!settings.free && l1) { g_orbit.clear(); return saved; }
     float yaw = 0.0f, pitch = 0.0f;
     dw5xl::camera::turn(settings, sx, sy, mouse.yawRadians, mouse.pitchRadians, seconds, yaw, pitch);
-    g_orbit.step(yaw, pitch);
+    if (!settings.free) g_orbit.step(yaw, pitch);
     uint8_t *block = cameraBlock(ram);
     float eye[3], target[3], angles[2];
     std::memcpy(eye, block + 0x30, sizeof(eye));
@@ -161,21 +169,47 @@ SavedCamera orbitCamera(uint8_t *ram)
     // the target when +0x70 is not on the line of sight (cut scenes, other cameras)
     float pivot[3];
     std::memcpy(pivot, block + 0x70, sizeof(pivot));
+    bool onLine;
     {
         const float tx = target[0] - eye[0], ty = target[1] - eye[1], tz = target[2] - eye[2];
         const float px = pivot[0] - eye[0], py = pivot[1] - eye[1], pz = pivot[2] - eye[2];
         const float lt = std::sqrt(tx * tx + ty * ty + tz * tz), lp = std::sqrt(px * px + py * py + pz * pz);
-        const bool onLine = std::isfinite(lp) && lp > 100.0f && lp < 5000.0f && lt > 1e-3f &&
+        onLine = std::isfinite(lp) && lp > 100.0f && lp < 5000.0f && lt > 1e-3f &&
                             (tx * px + ty * py + tz * pz) / (lt * lp) > 0.98f;
         if (!onLine) std::memcpy(pivot, target, sizeof(pivot));
     }
-    if (!dw5xl::camera::orbit(eye, pivot, g_orbit.yaw, g_orbit.pitch, angles)) return saved;
+    float offsetYaw = g_orbit.yaw, offsetPitch = g_orbit.pitch;
+    if (settings.free) {
+        // issue 124: the game's own direction around the pivot this frame, then ours
+        const float ox = eye[0] - pivot[0], oy = eye[1] - pivot[1], oz = eye[2] - pivot[2];
+        const float gameAz = std::atan2(ox, oz), gameElev = std::atan2(std::fabs(oy), std::sqrt(ox * ox + oz * oz));
+        g_free.update(!onLine, gameAz, gameElev, yaw, pitch, l1, std::min(seconds, 0.1f));
+        if (!onLine) return saved;   // the game drives the camera: its own view, the free camera follows it
+        offsetYaw = g_free.yawOffset(gameAz);
+        offsetPitch = g_free.pitchOffset(gameElev);
+    }
+    if (!dw5xl::camera::orbit(eye, pivot, offsetYaw, offsetPitch, angles)) return saved;
     saved.saved = true;
+    if (settings.free) {
+        g_pictureAngles[0] = angles[0]; g_pictureAngles[1] = angles[1];
+        g_pictureValid = true;
+    }
     std::memcpy(block + 0x30, eye, sizeof(eye));
     std::memcpy(block + 0x20, angles, sizeof(angles));
-    if (g_trace) std::fprintf(stderr, "[camera:orbit] offset yaw=%.4f pitch=%.4f eye=%.1f,%.1f,%.1f pivot=%.1f,%.1f,%.1f\n", g_orbit.yaw,
-                              g_orbit.pitch, eye[0], eye[1], eye[2], pivot[0], pivot[1], pivot[2]);   // DW5XL-DEBUG
+    if (g_trace) std::fprintf(stderr, "[camera:orbit] free=%d az=%.4f elev=%.4f offset yaw=%.4f pitch=%.4f eye=%.1f,%.1f,%.1f pivot=%.1f,%.1f,%.1f\n",
+                              int(settings.free), g_free.az, g_free.elev, offsetYaw, offsetPitch, eye[0], eye[1], eye[2], pivot[0], pivot[1], pivot[2]);   // DW5XL-DEBUG
     return saved;
+}
+
+// Issue 124: the game's getter of a camera's angles (FUN_00147340 US: copies block +0x20 pitch, yaw, roll to a1). The
+// player's movement (FUN_001D12C0) turns the left stick by these, so with the free camera camera 0 answers with the
+// angles of the picture it drew: up on the stick goes away from the camera. Billboards (FUN_001D3040) follow too.
+void cameraAngles(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t cam = getRegU32(ctx, 4), dest = getRegU32(ctx, 5);
+    originalCameraAngles(ram, ctx, runtime);
+    if (cam == 0 && g_scene && g_pictureValid && dest + 8u <= PS2_RAM_SIZE)
+        std::memcpy(ram + dest, g_pictureAngles, sizeof(g_pictureAngles));
 }
 
 void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
@@ -419,6 +453,17 @@ void install(PS2Runtime &runtime)
         originalDrawCharacter = runtime.lookupFunction(kDrawCharacter);
         runtime.replaceFunction(kStageObjectCheck, &stageObjectCheck);
         runtime.replaceFunction(kDrawCharacter, &drawCharacter);
+    }
+    // issue 124: the camera-angle getter, 0x140 before the view-angle function in the same camera module (the US
+    // table has no entry for it: reached from its neighbour, as the camera block is; its code checked first)
+    {
+        const uint32_t getter = uint32_t(kViewAngle) - 0x140u;
+        if (runtime.memory().read32(getter) == 0x3C020047u && runtime.memory().read32(getter + 4u) == 0x00041A00u &&
+            runtime.memory().read32(getter + 8u) == 0x24421E20u && runtime.hasFunction(getter)) {
+            originalCameraAngles = runtime.lookupFunction(getter);
+            runtime.replaceFunction(getter, &cameraAngles);
+        } else
+            std::fprintf(stderr, "[widescreen] camera-angle getter not found at 0x%X: the left stick keeps the game's camera\n", getter);
     }
     dw5xl::camera::loadSettings();   // issue 115
     ps2_host_input::enableMouseLook(true);
