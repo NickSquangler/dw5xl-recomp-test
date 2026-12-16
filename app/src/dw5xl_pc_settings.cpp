@@ -1386,12 +1386,15 @@ const Tex &numberTex(const std::string &text)
     return it->second;
 }
 // The help text above the button bar, wrapped at word boundaries to the picture's width (464 game pixels; the small
-// font is drawn at 0.75 per texel); a save or load message replaces it while it shows.
-void helpLines(ImDrawList *dl, const Map &m, std::string text)
+// font is drawn at 0.75 per texel and 20 high, or smaller: PC SETTINGS, owner 2026-12-16: one size smaller, wrapped
+// instead of running off the screen); a save or load message replaces it while it shows.
+constexpr float kHelpScale = 0.75f, kHelpHeight = 20.0f;
+constexpr float kSmallHelpScale = 0.64f, kSmallHelpHeight = 17.0f;
+void helpLines(ImDrawList *dl, const Map &m, std::string text, float scale = kHelpScale, float height = kHelpHeight)
 {
     if (std::string message = g_runtime->stateMessage(); !message.empty()) text = std::move(message);
-    static std::map<std::string, std::vector<std::string>> wrapped;
-    auto it = wrapped.find(text);
+    static std::map<std::pair<std::string, float>, std::vector<std::string>> wrapped;
+    auto it = wrapped.find({text, scale});
     if (it == wrapped.end()) {
         std::vector<std::string> lines;
         std::string line;
@@ -1400,18 +1403,18 @@ void helpLines(ImDrawList *dl, const Map &m, std::string text)
             const size_t space = std::min(text.find(' ', at), text.size());
             const std::string word = text.substr(at, space - at);
             const std::string longer = line.empty() ? word : line + " " + word;
-            if (!line.empty() && float(smallImage(g_assets.exe, longer).w) * 0.75f > 464.0f) { lines.push_back(line); line = word; }
+            if (!line.empty() && float(smallImage(g_assets.exe, longer).w) * scale > 464.0f) { lines.push_back(line); line = word; }
             else line = longer;
             at = space + 1;
         }
         if (!line.empty()) lines.push_back(line);
-        it = wrapped.emplace(text, std::move(lines)).first;
+        it = wrapped.emplace(std::make_pair(text, scale), std::move(lines)).first;
     }
     const auto &lines = it->second;
-    const float top = lines.size() <= 2 ? 372.0f - 10.0f * float(lines.size() - 1) : 405.0f - 20.0f * float(lines.size());
+    const float top = lines.size() <= 2 ? 372.0f - height * 0.5f * float(lines.size() - 1) : 405.0f - height * float(lines.size());
     for (size_t i = 0; i < lines.size(); ++i) {
         const Tex &t = smallTex(lines[i]);
-        image(dl, m, t, 24, top + 20.0f * float(i), float(t.w) * 0.75f, 20);
+        image(dl, m, t, 24, top + height * float(i), float(t.w) * scale, height);
     }
 }
 const ImU32 kDim = IM_COL32(160, 160, 160, 255);
@@ -1683,9 +1686,8 @@ void drawOverlay()
         if (screen == Screen::Menu) { drawMenu(dl, m); return; }
         if (screen != Screen::Settings) { drawList(dl, m); return; }
     }
-    const auto help = [&](const Tex &line) {
-        if (s.mode == Mode::InPlay && !g_runtime->stateMessage().empty()) helpLines(dl, m, "");
-        else image(dl, m, line, 24, 372, float(line.w) * 0.75f, 20);
+    const auto help = [&](const char *text) {   // wrapped, one size smaller (a save/load message replaces it)
+        helpLines(dl, m, s.mode == Mode::InPlay && !g_runtime->stateMessage().empty() ? "" : text, kSmallHelpScale, kSmallHelpHeight);
     };
     if (s.page == PageMenu) {                          // PC SETTINGS: GRAPHICS, DISPLAY, GAMEPLAY, RENDERER
         rowGlow(dl, m, 100.0f + 34.0f * s.row, A.pageLabel[s.row]);
@@ -1694,7 +1696,7 @@ void drawOverlay()
             image(dl, m, A.pageLabel[r], 24 - 4, y, float(A.pageLabel[r].w), 28, r == s.row ? IM_COL32_WHITE : IM_COL32(160, 160, 160, 255));
             separator(dl, m, y + 27, 448, 496);
         }
-        help(A.pageHelp[s.row]);
+        help(kPageHelp[s.row]);
         return;
     }
     const Tex &pageName = A.pageLabel[s.page - 1];     // which page, at the title's right
@@ -1767,7 +1769,7 @@ void drawOverlay()
             }
         }
     }
-    help(A.help[rows[s.row]]);
+    help(kHelp[rows[s.row]]);
 }
 }
 
