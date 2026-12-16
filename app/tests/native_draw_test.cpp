@@ -19,6 +19,7 @@
 #include "gs/gs_native_renderer.h"   // issue 103 step 3: the texture cache switch
 #include "gs/gs_native_shadows.h"    // issue 106: shadow cascades
 #include "gs/gs_ui_layer.h"          // issue 103 step 4: the 2D layer
+#include "gs/gs_native_denoise.h"     // issue 125: the traced shadows' denoiser
 
 #include <array>
 #include <chrono>
@@ -3047,6 +3048,331 @@ void rtChecks()
     Scene::setRayTracing(false);
 }
 
+// Issue 125: the ray-traced sun shadows over frames, the denoiser on or off. The scene of shadowChecks (a quad 7.1
+// units over the ground, the light leaning right) for `frames` frames with a still camera; from frame `moveAt` on the
+// quad stands 2 units further right (its old shadow uncovered). Returns each frame's picture (frames 2.. with ground).
+std::vector<std::vector<uint32_t>> denoiseFrames(bool denoise, int frames, int moveAt, float k = 0.0f, bool ao = false)
+{
+    using ps2x::native::Scene;
+    ps2x::gs::NativeDenoise::setEnabled(denoise);
+    const int resolutionBefore = Scene::resolution();
+    if (k > 0.0f)   // pictures of k x 256 by k x 192 (the window's picture size)
+    {
+        Scene::setResolution(0);
+        Scene::setWindowPicture(256.0f * k, 192.0f * k);
+    }
+    Scene::setShadowQuality(1);
+    Scene::setAmbientOcclusion(ao);
+    Scene::setGlobalIllumination(false);
+    Scene::setPerPixelLighting(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    std::vector<std::vector<uint32_t>> out;
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return out; }
+    const uint32_t fb = 0, zb = 100;
+    for (int field = 1; field <= frames; ++field)
+    {
+        const float dx = field >= moveAt ? 128.f : 0.f;
+        const std::vector<StripVertex> quad = {{100.f + dx, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                               {100.f + dx, 120.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                               {160.f + dx, 60.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                               {160.f + dx, 120.f, 900000u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+        if (field >= 2)   // the ground: one Z everywhere (view depth 16), drawn by paraLLEl-GS
+        {
+            GSDrawState s = drawState(fb, zb);
+            s.context.test = (1ull << 16) | (1ull << 17);
+            s.prim.type = GS_PRIM_TRIANGLE;
+            const StripVertex g[4] = {{0, 0, 500000u, 120, 120, 120, 128}, {256, 0, 500000u, 120, 120, 120, 128},
+                                      {0, 192, 500000u, 120, 120, 120, 128}, {256, 192, 500000u, 120, 120, 120, 128}};
+            const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+            for (auto &t : tris)
+            {
+                GSPrimitiveBatch p{};
+                p.state = s;
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(g[t[i]]);
+                oldSubmit(b, p);
+            }
+        }
+        auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
+        mesh->field = uint64_t(field);
+        mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;
+        GSNativeDraw draw;
+        draw.mesh = mesh;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(fb, zb);
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(quad[e - 2 + i]);
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+        if (field < 2) continue;
+        std::vector<uint8_t> mem;
+        b.SnapshotVram(mem);
+        std::vector<uint32_t> pic(256u * 192u);
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+                std::memcpy(&pic[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        out.push_back(std::move(pic));
+    }
+    ps2x::gs::NativeDenoise::setEnabled(true);
+    if (k > 0.0f)
+    {
+        Scene::setResolution(resolutionBefore);
+        Scene::setWindowPicture(0.0f, 0.0f);
+    }
+    return out;
+}
+
+// Issue 125 (spec criteria 1, 3, 5): with a still camera the denoised shadow changes at least 4x less from frame to
+// frame than the raw one (one ray per pixel and the 4x4 average), keeps its core, and an uncovered shadow is gone within
+// 3 frames; off, no denoiser pass runs.
+void denoiseChecks()
+{
+    using ps2x::native::Scene;
+    auto &n = ps2x::native::counters();
+    Scene::setRayTracing(true);
+    if (!Scene::rayTracingSupported()) { std::printf("denoiser: no ray tracing, skipped\n"); Scene::setRayTracing(false); return; }
+    const int kFrames = 24, kMove = 20;
+    const uint64_t passes0 = n.rtDenoisePasses[0].load();
+    const auto raw = denoiseFrames(false, kFrames, kMove);
+    const uint64_t passesOff = n.rtDenoisePasses[0].load() - passes0;
+    const auto dn = denoiseFrames(true, kFrames, kMove);
+    // a picture of game size (15 x 256 = 3840 pixels across): it must run (the GPU not lost) and keep the shadow
+    const auto big = denoiseFrames(true, 6, 99, 15.0f);
+    std::printf("denoiser at 3840 x 2880: %zu frames\n", big.size());
+    CHECK(big.size() == 5u);
+    // and with occlusion denoised too, at a size that is not a multiple of the 8 x 8 tiles (13.3 x: 3405 x 2554)
+    const uint64_t aoPasses0 = n.rtDenoisePasses[1].load();
+    // (traced passes after the denoiser still find the scene bound: the GPU was lost when its bindings overwrote it)
+    const auto odd = denoiseFrames(true, 6, 99, 13.3f, true);
+    std::printf("denoiser with occlusion at 13.3 x: %zu frames, occlusion passes %llu\n", odd.size(),
+                (unsigned long long)(n.rtDenoisePasses[1].load() - aoPasses0));
+    CHECK(odd.size() == 5u && n.rtDenoisePasses[1].load() > aoPasses0);
+    const uint64_t passesOn = n.rtDenoisePasses[0].load() - passes0 - passesOff;
+    Scene::setRayTracing(false);
+    if (raw.size() != size_t(kFrames - 1) || dn.size() != raw.size()) { CHECK(false); return; }
+    // flicker: the mean change of the red channel from one frame to the next over the shadow and its edges (ground
+    // x, y 20..80), frames 10..18 (the history settled, the quad not moved yet; picture index = frame - 2)
+    const auto flicker = [](const std::vector<std::vector<uint32_t>> &f) {
+        double sum = 0.0; uint32_t count = 0;
+        for (int k = 9; k <= 17; ++k)
+            for (uint32_t y = 20; y <= 80; ++y)
+                for (uint32_t x = 20; x <= 80; ++x, ++count)
+                    sum += std::abs(int(f[size_t(k)][y * 256u + x] & 0xFFu) - int(f[size_t(k - 1)][y * 256u + x] & 0xFFu));
+        return sum / double(count);
+    };
+    const double fRaw = flicker(raw), fDn = flicker(dn);
+    // the core of the shadow (ground x, y 40..60) darkened by more than 20 % against the lit ground far right
+    const auto core = [](const std::vector<uint32_t> &p) {
+        const uint32_t lit = p[150u * 256u + 230u] & 0xFFu;
+        uint32_t dark = 0, all = 0;
+        for (uint32_t y = 40; y <= 60; ++y)
+            for (uint32_t x = 40; x <= 60; ++x, ++all) dark += (p[y * 256u + x] & 0xFFu) * 10u < lit * 8u;
+        return std::pair<uint32_t, uint32_t>(dark, all);
+    };
+    const auto [coreDark, coreAll] = core(dn[size_t(17)]);
+    // uncovered: the old shadow's core lit again (within 10 % of the lit ground) by the 3rd frame after the move
+    const std::vector<uint32_t> &after = dn[size_t(kMove + 2 - 2)];
+    const uint32_t lit = after[150u * 256u + 20u] & 0xFFu;
+    uint32_t stale = 0, region = 0;
+    for (uint32_t y = 40; y <= 60; ++y)
+        for (uint32_t x = 40; x <= 60; ++x, ++region) stale += (after[y * 256u + x] & 0xFFu) * 10u < lit * 9u;
+    std::printf("denoiser: flicker raw %.3f denoised %.3f (%.1fx less), shadow core %u/%u dark, uncovered still dark after 3 "
+                "frames %u/%u, passes off/on %llu/%llu\n", fRaw, fDn, fDn > 0.0 ? fRaw / fDn : 0.0, coreDark, coreAll, stale, region,
+                (unsigned long long)passesOff, (unsigned long long)passesOn);
+    CHECK(passesOff == 0u && passesOn > 0u);
+    CHECK(fRaw > 0.0 && fDn * 4.0 <= fRaw);
+    CHECK(coreDark * 10u >= coreAll * 9u);
+    CHECK(stale * 20u <= region);
+}
+
+// Issue 125 M4: the ray-traced reflections over frames, the denoiser on or off. A shiny quad (texture with a shine map:
+// shiny, half sharp, so its rays spread) at view depth 10 turned towards the right reflects a coloured quad at depth 9 on
+// its right; a still camera for `frames` frames. Returns each frame's picture (frames 2..). The reflections at 4x
+// strength (PS2X_REFLECT_STRENGTH, read once: this is the first test that traces them), so their noise shows.
+std::vector<std::vector<uint32_t>> reflectFrames(bool denoise, int frames)
+{
+    namespace fs = std::filesystem;
+    using ps2x::native::Scene;
+    const fs::path root = fs::temp_directory_path() / "dw5xl_native_reflect_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path folder = root / "NATIVE-DRAW-TESTELF" / "replacements";
+    fs::create_directories(folder, ec);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", root.string().c_str());
+    _putenv_s("PS2X_TEXTURE_PACK", "0");
+    _putenv_s("PS2X_TEXTURE_WAIT", "1");
+    _putenv_s("PS2X_REFLECT_STRENGTH", "4");
+#else
+    setenv("PS2X_TEXTURES", root.string().c_str(), 1);
+    setenv("PS2X_TEXTURE_PACK", "0", 1);
+    setenv("PS2X_TEXTURE_WAIT", "1", 1);
+    setenv("PS2X_REFLECT_STRENGTH", "4", 1);
+#endif
+    const uint32_t page = 400u, checkerPage = 410u, texel = 0x80606060u;
+    {
+        auto namer = ps2x::gs::GSTextureReplacer::createForTest();
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        namer->memory().beginTransfer(c);
+        std::vector<uint32_t> img(64 * 64, texel);
+        namer->memory().upload(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+        ps2x::gs::TextureName n;
+        CHECK(namer->name(specTex0(page), 0, n));
+        n.shine = true;
+        std::vector<uint32_t> map(4 * 4, 0x01FFFFFFu);   // fully shiny, alpha 1: not sharp (the widest spread)
+        CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 4, 4));
+    }
+    ps2x::gs::NativeDenoise::setEnabled(denoise);
+    const uint32_t maskBefore = Scene::rayTracingMask();
+    Scene::setRayTracingMask(Scene::RtReflections);
+    Scene::setSpecular(true);
+    Scene::setShadows(false);
+    Scene::setAmbientOcclusion(false);
+    Scene::setGlobalIllumination(false);
+    Scene::setPerPixelLighting(true);
+    std::vector<std::vector<uint32_t>> out;
+    {
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return out; }
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            b.BeginTransfer(c);
+            std::vector<uint32_t> img(64 * 64, texel);
+            b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+            // the reflected quad's texture: a checkerboard of 8-texel squares (what the spread rays see changes)
+            c.bitbltbuf.dbp = checkerPage * 32u;
+            b.BeginTransfer(c);
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x) img[y * 64 + x] = ((x / 8u + y / 8u) & 1u) ? 0x80F0F0F0u : 0x80101010u;
+            b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+        }
+        const uint32_t fb = 0, zb = 100;
+        // the shiny quad (Z 800000: depth 10) and the reflected one (Z 888889: depth 9), colours changing across it
+        const std::vector<StripVertex> mirror = {{20.f, 40.f, 800000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                                 {20.f, 150.f, 800000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                                 {100.f, 40.f, 800000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                                 {100.f, 150.f, 800000u, 128, 128, 128, 128, 0, 0, 1, 255, false}};
+        const std::vector<StripVertex> target = {{120.f, 20.f, 888889u, 250, 30, 30, 128, 0, 0, 1, 255, false},
+                                                 {120.f, 180.f, 888889u, 30, 250, 30, 128, 0, 0, 1, 255, false},
+                                                 {250.f, 20.f, 888889u, 30, 30, 250, 128, 0, 0, 1, 255, false},
+                                                 {250.f, 180.f, 888889u, 250, 250, 30, 128, 0, 0, 1, 255, false}};
+        const float tilt[3] = {0.38f / 0.9954f, 0.0f, -0.92f / 0.9954f};   // the mirror's normal: towards the camera, right
+        for (int field = 1; field <= frames; ++field)
+        {
+            for (int q = 0; q < 2; ++q)
+            {
+                const auto &v = q == 0 ? target : mirror;
+                auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(v));
+                mesh->field = uint64_t(field);
+                mesh->light[0] = 0.0f; mesh->light[1] = 0.0f; mesh->light[2] = -1.0f;
+                for (int k = 0; k < 3; ++k) { mesh->lightColor[k] = 100.0f; mesh->ambient[k] = 60.0f; mesh->maxColor[k] = 255.0f; }
+                if (q == 1)
+                    for (auto &mv : mesh->vertices) std::memcpy(mv.normal, tilt, sizeof(tilt));
+                GSNativeDraw draw;
+                draw.mesh = mesh;
+                for (uint16_t e : {uint16_t(2), uint16_t(3)})
+                {
+                    GSPrimitiveBatch p{};
+                    p.state = drawState(fb, zb);
+                    {
+                        p.state.prim.tme = true;
+                        p.state.context.tex0.tbp0 = (q == 1 ? page : checkerPage) * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+                        p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+                        p.state.textureWidth = 64; p.state.textureHeight = 64;
+                    }
+                    p.vertexCount = 3;
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        p.vertices[size_t(i)] = gsVertex(v[e - 2 + i]);
+                        p.vertices[size_t(i)].s = (v[e - 2 + i].px - v[0].px) / (v[3].px - v[0].px);
+                        p.vertices[size_t(i)].t = (v[e - 2 + i].py - v[0].py) / (v[3].py - v[0].py);
+                    }
+                    draw.triangles.push_back(p);
+                    draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+                }
+                CHECK(b.SubmitNative(draw));
+            }
+            b.Flush();
+            if (field < 2) continue;
+            std::vector<uint8_t> mem;
+            b.SnapshotVram(mem);
+            std::vector<uint32_t> pic(256u * 192u);
+            for (uint32_t y = 0; y < 192; ++y)
+                for (uint32_t x = 0; x < 256; ++x)
+                    std::memcpy(&pic[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            out.push_back(std::move(pic));
+        }
+    }
+    ps2x::gs::NativeDenoise::setEnabled(true);
+    Scene::setRayTracingMask(maskBefore);
+    Scene::setSpecular(false);
+    Scene::setPerPixelLighting(false);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", "");
+    _putenv_s("PS2X_TEXTURE_WAIT", "");
+#else
+    unsetenv("PS2X_TEXTURES");
+    unsetenv("PS2X_TEXTURE_PACK");
+    unsetenv("PS2X_TEXTURE_WAIT");
+#endif
+    return out;
+}
+
+// Issue 125 M4: the reflections' flicker (spec criterion 1: at least 3x lower with the denoiser), their light kept
+void reflectDenoiseChecks()
+{
+    using ps2x::native::Scene;
+    auto &n = ps2x::native::counters();
+    Scene::setRayTracing(true);
+    if (!Scene::rayTracingSupported()) { std::printf("reflection denoiser: no ray tracing, skipped\n"); Scene::setRayTracing(false); return; }
+    const int kFrames = 20;
+    const uint64_t passes0 = n.rtDenoisePasses[2].load(), traced0 = n.rtPasses[4].load();
+    const auto raw = reflectFrames(false, kFrames);
+    const uint64_t passesOff = n.rtDenoisePasses[2].load() - passes0;
+    const auto dn = reflectFrames(true, kFrames);
+    const uint64_t passesOn = n.rtDenoisePasses[2].load() - passes0 - passesOff, traced = n.rtPasses[4].load() - traced0;
+    Scene::setRayTracing(false);
+    if (raw.size() != size_t(kFrames - 1) || dn.size() != raw.size()) { CHECK(false); return; }
+    // over the mirror (x 24..96, y 44..146), frames 10..18 (picture index = frame - 2): the mean change of each channel
+    // from one frame to the next, and the mean brightness (the reflected light kept)
+    const auto stats = [](const std::vector<std::vector<uint32_t>> &f, double &flicker, double &mean) {
+        double sum = 0.0, level = 0.0; uint32_t count = 0;
+        for (int k = 9; k <= 16; ++k)
+            for (uint32_t y = 44; y <= 146; ++y)
+                for (uint32_t x = 24; x <= 96; ++x, ++count)
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const int a = int((f[size_t(k)][y * 256u + x] >> (8 * c)) & 0xFFu), b = int((f[size_t(k - 1)][y * 256u + x] >> (8 * c)) & 0xFFu);
+                        sum += std::abs(a - b);
+                        level += a;
+                    }
+        flicker = sum / double(count * 3u);
+        mean = level / double(count * 3u);
+    };
+    double fRaw = 0, mRaw = 0, fDn = 0, mDn = 0;
+    stats(raw, fRaw, mRaw);
+    stats(dn, fDn, mDn);
+    std::printf("reflection denoiser: flicker raw %.3f denoised %.3f (%.1fx less), mean level raw %.1f denoised %.1f, "
+                "traced passes %llu, denoiser passes off/on %llu/%llu\n", fRaw, fDn, fDn > 0.0 ? fRaw / fDn : 0.0, mRaw, mDn,
+                (unsigned long long)traced, (unsigned long long)passesOff, (unsigned long long)passesOn);
+    CHECK(traced > 0u && passesOff == 0u && passesOn > 0u);
+    CHECK(fRaw > 0.5 && fDn * 3.0 <= fRaw);
+    CHECK(std::abs(mDn - mRaw) <= 0.15 * mRaw);
+}
+
 bool vulkanAvailable()
 {
     try { GSVulkanBackend probe; return true; }
@@ -3114,6 +3440,8 @@ int main()
         effectViewChecks();   // issue 105 (A1)
         effectsAfterSceneChecks();   // issue 105 (A2)
         rtChecks();                  // issue 116
+        denoiseChecks();             // issue 125
+        reflectDenoiseChecks();      // issue 125 M4
         for (int aa : {1, 2})   // issue 101 M3: the same checks with SMAA and with TAA on (one HUD start for all of them)
         {
             ps2x::native::Scene::setAntiAliasing(aa);

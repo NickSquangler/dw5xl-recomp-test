@@ -19,6 +19,9 @@
 uint plane0(ivec2 X) { return uint(X.y) * registers.size.x + uint(X.x); }
 uint plane1(ivec2 X) { return registers.size.x * registers.size.y + plane0(X); }
 const float kNone = -1.0;   // no depth or no surface direction: left as it is, not averaged in
+// issue 125: plane 1 was denoised over frames (gs_native_denoise.cpp, between the trace and apply steps): one yes/no
+// ray per pixel traced, the apply step takes the value as it is
+bool denoised() { return (registers.rt_info.z & 0x400u) != 0u; }
 
 // the 4x4 neighbours' average of a plane-1 value at about the pixel's depth; own: the pixel's value
 float smooth1(ivec2 X, float own, float d)
@@ -79,7 +82,7 @@ void shadow_apply(ivec2 X)
 	}
 	if (share <= 0.0)
 		return;
-	const float lit = smooth1(X, own, view_depth(gs_z(X)));
+	const float lit = denoised() ? own : smooth1(X, own, view_depth(gs_z(X)));
 	const float f = mix(1.0, registers.light_strength, (1.0 - lit) * share);
 	if (f >= 0.999)
 		return;
@@ -104,6 +107,13 @@ void ao_trace(ivec2 X)
 		if (rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary))
 			occluded += 1.0 - t / R;   // a near surface encloses more
 	}
+	if (denoised())
+	{
+		// issue 125: a yes/no answer for the denoiser, occluded with the chance a near surface encloses (the same
+		// average as above); the strength is applied after the denoising
+		scratch.data[plane1(X)] = floatBitsToUint(rt_hash(X, 17u) < occluded ? 0.0 : 1.0);
+		return;
+	}
 	const float ao = max(1.0 - registers.ao_strength * occluded / float(rays), 0.0);
 	scratch.data[plane1(X)] = floatBitsToUint(ao);
 }
@@ -113,7 +123,7 @@ void ao_apply(ivec2 X)
 	const float own = uintBitsToFloat(scratch.data[plane1(X)]);
 	if (own == kNone)
 		return;
-	const float ao = smooth1(X, own, view_depth(gs_z(X)));
+	const float ao = denoised() ? max(1.0 - registers.ao_strength * (1.0 - own), 0.0) : smooth1(X, own, view_depth(gs_z(X)));
 	if (ao >= 0.999)
 		return;
 	vec4 c = imageLoad(uColor, X);
@@ -269,6 +279,10 @@ void reflect_trace(ivec2 X)
 	const float cosv = clamp(-dot(v, n), 0.0, 1.0);
 	const float fresnel = 0.25 + 0.75 * pow(1.0 - cosv, 5.0);
 	const float k = tint.a * fresnel * registers.gi_strength;
+	// issue 125 M4: for the denoiser, plane 1 holds the ray's length (metres: view units / 100) and the roughness the
+	// cone above stands for; nothing hit: as far as the ray went
+	const float rough = clamp((1.0 - sharp) * 0.5, 0.01, 0.5);
+	scratch.data[plane1(X)] = packHalf2x16(vec2(R * 0.01, rough));
 	float t, tg; uint prim, pg; vec2 bary, bg;
 	const bool object = rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary);
 	if (rt_trace(o, d, R * 0.02, object ? t : R, false, kRtGround, tg, pg, bg))
@@ -292,6 +306,7 @@ void reflect_trace(ivec2 X)
 		scratch.data[plane0(X)] = packUnorm4x8(vec4(0.0, 0.0, 0.0, 0.5));   // recorded, nothing hit
 		return;
 	}
+	scratch.data[plane1(X)] = packHalf2x16(vec2(t * 0.01, rough));
 	const vec3 seen = hit_light(o, d, t, prim, bary) * (1.0 - smoothstep(R * 0.7, R, t));
 	scratch.data[plane0(X)] = packUnorm4x8(vec4(clamp(seen * tint.rgb * 2.0 * k, 0.0, 1.0), 1.0));
 }

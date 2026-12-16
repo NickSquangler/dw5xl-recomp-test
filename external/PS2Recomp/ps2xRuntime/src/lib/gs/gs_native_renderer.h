@@ -28,6 +28,7 @@ namespace ps2x::gs
 class GSTextureReplacer;
 class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
 class NativeBloom;   // issue 111 (gs_native_bloom.h)
+class NativeDenoise;   // issue 125 (gs_native_denoise.h)
 class UiLayer;   // issue 103 step 4 (gs_ui_layer.h)
 
 class NativeRenderer
@@ -394,6 +395,7 @@ private:
     // first decoded batch drawn into m_taaCameraFbp) and the camera motion to the history's frame, found at the HUD
     std::unique_ptr<NativeTaa> m_taa;
     std::unique_ptr<NativeBloom> m_bloom;   // issue 111
+    std::unique_ptr<NativeDenoise> m_denoise;   // issue 125: the traced shadows' and occlusion's denoiser
     uint32_t m_bloomCaptureFbp = ~0u;       // the buffer whose picture the next group's start copies (its first additive draw)
     std::vector<uint32_t> m_bloomClosed;    // buffers whose HUD started: no glow until opaque 3D (the next frame's scene)
     // per buffer: nothing yet this frame, 3D drawn since the last resolve, resolved this frame (once per renderer
@@ -412,6 +414,9 @@ private:
     // notes 3D and the camera, and marks the draw for jitter. taaStartResolve: the draw is queued, the resolve runs at its group's start.
     void taaAdd(const native::Batch *mesh, const GSDrawState &s, Draw &d, bool clears, bool &resolveHere);
     void taaStartResolve(uint32_t fbp);
+    // the camera's motion from this frame's view space back to the last frame's (TAA, issue 125's denoiser): the
+    // game's records, else pieces of ground seen in both frames; source 0 records, 1 ground; false: unknown
+    bool viewMotionBack(float out[3][4], int &source);
     // DW5XL-DEBUG issue 103 step 4 (census): PS2X_PICTURE_READ_TRACE=1 logs every accepted draw that samples a
     // buffer drawn into before (this frame or an earlier one): colour or Z, which buffer, the draw's shape, blend,
     // alpha test, where it writes and where it sits in the frame. One [picread:frame] line per renderer frame.

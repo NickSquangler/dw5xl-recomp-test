@@ -1,0 +1,196 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 125 M4 (2026-12-16): the denoiser of the ray-traced reflections (RAY TRACING with SPECULAR), between
+// the reflection trace and its apply step (native_rt.comp). The trace leaves one ray per shiny pixel in the scratch
+// buffer: plane 0 what it saw (RGBA8: rgb added light, alpha 1 a hit, 0.875 the sky, 0.5 nothing, 0 no shiny pixel), plane
+// 1 the ray's length (view units / 100) and the surface's roughness as two halves. This shader, compiled once per STEP,
+// runs AMD's FidelityFX reflection denoiser over it (external/FidelityFX, v1.1.4, MIT, unchanged) and writes the result
+// back into plane 0, where the apply step adds it as before:
+//   STEP 0  the surfaces: this frame's normal (from the depth, as native_rt.h) and roughness, and the depth, kept for
+//           the next frame as its history
+//   STEP 1  FidelityFX's reprojection: last frame's result at the surface and at the reflected hit, the variance, the
+//           sample count, an average per 8x8 tile
+//   STEP 2  FidelityFX's spatial prefilter
+//   STEP 3  FidelityFX's temporal resolve; the result is next frame's history and goes into plane 0
+// FidelityFX's own entry points take their tiles from a list made by its classifier; ours run every 8x8 tile of the
+// picture and call its passes directly. The callbacks are ours (its GLSL callback file assumes its own bindings). Its
+// "world" is this frame's view space, scaled to metres (a soldier is about 180 view units): FidelityFX's edge-stopping
+// weights assume units of that size. Normals of the last frame are turned into this frame's view by the camera's motion.
+// Bindings in descriptor set 1: set 0 keeps the ray-traced passes' scene (see native_denoise_shadows.comp).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define FFX_SKIP_EXT 1
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_HALF 1
+#include "ffx_core.h"
+
+layout(set = 1, binding = 0) uniform sampler2D uZ;                              // GS Z / 2^32
+layout(std430, set = 1, binding = 1) buffer Scratch { uint data[]; } scratch;   // planes 0 and 1 (see above)
+layout(set = 1, binding = 2) uniform sampler2D uDepth;                          // STEP 0's depth (0: no shiny pixel)
+layout(set = 1, binding = 3) uniform sampler2D uSurface;                        // STEP 0's normal * 0.5 + 0.5, roughness
+layout(set = 1, binding = 4) uniform sampler2D uPrevDepth;
+layout(set = 1, binding = 5) uniform sampler2D uPrevSurface;
+layout(set = 1, binding = 6) uniform sampler2D uPrevRadiance;                   // last frame's result
+layout(set = 1, binding = 7) uniform sampler2D uPrevVariance;
+layout(set = 1, binding = 8) uniform sampler2D uPrevSamples;
+layout(set = 1, binding = 9) uniform sampler2D uAverage;                        // per 8x8 tile (STEP 1)
+layout(set = 1, binding = 10) uniform sampler2D uInA;                           // STEP 2: the variance; 3: the radiance
+layout(set = 1, binding = 11) uniform sampler2D uInB;                           // STEP 3: the variance
+layout(set = 1, binding = 12) uniform sampler2D uInC;                           // STEP 3: the sample count
+layout(set = 1, binding = 13) uniform sampler2D uInD;                           // STEP 3: the reprojected radiance
+layout(set = 1, binding = 14, rgba16f) uniform writeonly image2D o0;            // 1 reprojected, 2 prefiltered, 3 result
+layout(set = 1, binding = 15, r16f) uniform writeonly image2D o1;               // 1, 2, 3: the variance
+layout(set = 1, binding = 16, r16f) uniform writeonly image2D o2;               // 1: the sample count
+layout(set = 1, binding = 17, rgba16f) uniform writeonly image2D o3;            // 1: the average per tile
+layout(set = 1, binding = 18, rgba8) uniform writeonly image2D o4;              // 0: the surface
+layout(set = 1, binding = 19, r32f) uniform writeonly image2D o5;               // 0: the depth
+layout(std140, set = 1, binding = 20) uniform Params
+{
+	mat4 invProj;      // clip (FidelityFX's ndc, depth, 1) -> this frame's view space in metres (homogeneous)
+	mat4 prevViewProj; // this frame's view space in metres -> last frame's clip space
+	mat4 prevRot;      // last frame's view directions -> this frame's
+	vec4 size;         // W, H, 1 / W, 1 / H
+	uvec4 info;        // x: first frame (no history), y: plane 1's offset in the scratch buffer (W * H)
+	vec4 misc;         // x: temporal stability, y: the roughness threshold
+} params;
+
+FfxFloat32Mat4 InvProjection() { return params.invProj; }
+FfxFloat32Mat4 InvView() { return FfxFloat32Mat4(1.0); }   // "world" = this frame's view space
+FfxFloat32Mat4 PrevViewProjection() { return params.prevViewProj; }
+FfxFloat32 RoughnessThreshold() { return params.misc.y; }
+// FidelityFX's tile-list entry points (not used: our main() calls its passes for every tile) still ask for these
+FfxUInt32 GetDenoiserTile(FfxUInt32 group_id) { return 0u; }
+FfxUInt32x2 RenderSize() { return FfxUInt32x2(params.size.xy); }
+FfxFloat32x2 InverseRenderSize() { return params.size.zw; }
+FfxFloat32 TemporalStabilityFactor() { return params.misc.x; }
+
+ivec2 clampPixel(ivec2 p) { return clamp(p, ivec2(0), ivec2(params.size.xy) - 1); }
+uint pixelIndex(ivec2 p) { p = clampPixel(p); return uint(p.y) * uint(params.size.x) + uint(p.x); }
+uint traced(ivec2 p) { return scratch.data[pixelIndex(p)]; }
+vec2 rayInfo(ivec2 p) { return unpackHalf2x16(scratch.data[params.info.y + pixelIndex(p)]); }   // length (m), roughness
+// what the ray saw (the sky and hits; nothing hit and no shiny pixel: black)
+vec3 tracedRadiance(ivec2 p) { const vec4 v = unpackUnorm4x8(traced(p)); return v.a < 0.75 ? vec3(0.0) : v.rgb; }
+
+vec2 ndcOf(ivec2 p) { const vec2 uv = (vec2(p) + 0.5) * params.size.zw; return vec2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y); }
+vec3 viewOf(ivec2 p, float d) { const vec4 h = params.invProj * vec4(ndcOf(p), d, 1.0); return h.xyz / h.w; }
+
+FfxFloat32 FFX_DENOISER_LoadDepth(FfxInt32x2 p, FfxInt32 mip) { return texelFetch(uDepth, clampPixel(p), 0).r; }
+FfxFloat32 FFX_DNSR_Reflections_LoadDepth(FfxInt32x2 p) { return texelFetch(uDepth, clampPixel(p), 0).r; }
+FfxFloat32 FFX_DNSR_Reflections_LoadDepthHistory(FfxInt32x2 p) { return texelFetch(uPrevDepth, clampPixel(p), 0).r; }
+FfxFloat32 FFX_DNSR_Reflections_SampleDepthHistory(FfxFloat32x2 uv) { return textureLod(uPrevDepth, uv, 0.0).r; }
+// the normal (0 where no shiny pixel: FidelityFX's edge-stopping weights then leave it out)
+vec3 surfaceNormal(vec4 s) { return s.a > 0.0 ? s.xyz * 2.0 - 1.0 : vec3(0.0); }
+FfxFloat16x3 FFX_DNSR_Reflections_LoadWorldSpaceNormal(FfxInt32x2 p) { return FfxFloat16x3(surfaceNormal(texelFetch(uSurface, clampPixel(p), 0))); }
+FfxFloat16x3 FFX_DENOISER_LoadWorldSpaceNormalH(FfxInt32x2 p) { return FFX_DNSR_Reflections_LoadWorldSpaceNormal(p); }
+FfxFloat16x3 historyNormal(vec4 s) { return FfxFloat16x3(mat3(params.prevRot) * surfaceNormal(s)); }
+FfxFloat16x3 FFX_DNSR_Reflections_LoadWorldSpaceNormalHistory(FfxInt32x2 p) { return historyNormal(texelFetch(uPrevSurface, clampPixel(p), 0)); }
+FfxFloat16x3 FFX_DNSR_Reflections_SampleWorldSpaceNormalHistory(FfxFloat32x2 uv) { return historyNormal(textureLod(uPrevSurface, uv, 0.0)); }
+FfxFloat16 FFX_DNSR_Reflections_LoadRoughness(FfxInt32x2 p) { const vec4 s = texelFetch(uSurface, clampPixel(p), 0); return FfxFloat16(s.a > 0.0 ? s.a : 1.0); }
+FfxFloat16 FFX_DNSR_Reflections_SampleRoughnessHistory(FfxFloat32x2 uv) { const vec4 s = textureLod(uPrevSurface, uv, 0.0); return FfxFloat16(s.a > 0.0 ? s.a : 1.0); }
+FfxFloat16 FFX_DNSR_Reflections_LoadRayLength(FfxInt32x2 p) { return FfxFloat16(rayInfo(p).x); }
+// where the pixel was in the last frame's picture, minus where it is (uv): its depth and the camera's motion
+FfxFloat32x2 FFX_DNSR_Reflections_LoadMotionVector(FfxInt32x2 p)
+{
+	const float d = FFX_DNSR_Reflections_LoadDepth(p);
+	if (d <= 0.0)
+		return FfxFloat32x2(0.0);
+	const vec4 c = params.prevViewProj * vec4(viewOf(p, d), 1.0);
+	if (!(c.w > 1e-6))
+		return FfxFloat32x2(0.0);
+	const vec2 ndc = c.xy / c.w;
+	return vec2(0.5 * ndc.x + 0.5, 0.5 - 0.5 * ndc.y) - (vec2(p) + 0.5) * params.size.zw;
+}
+bool firstFrame() { return params.info.x != 0u; }
+FfxFloat16x3 FFX_DNSR_Reflections_LoadRadianceHistory(FfxInt32x2 p) { return firstFrame() ? FfxFloat16x3(0.0) : FfxFloat16x3(texelFetch(uPrevRadiance, clampPixel(p), 0).rgb); }
+FfxFloat16x3 FFX_DNSR_Reflections_SampleRadianceHistory(FfxFloat32x2 uv) { return firstFrame() ? FfxFloat16x3(0.0) : FfxFloat16x3(textureLod(uPrevRadiance, uv, 0.0).rgb); }
+FfxFloat16 FFX_DNSR_Reflections_SampleVarianceHistory(FfxFloat32x2 uv) { return firstFrame() ? FfxFloat16(1.0) : FfxFloat16(textureLod(uPrevVariance, uv, 0.0).r); }
+FfxFloat16 FFX_DNSR_Reflections_SampleNumSamplesHistory(FfxFloat32x2 uv) { return firstFrame() ? FfxFloat16(0.0) : FfxFloat16(textureLod(uPrevSamples, uv, 0.0).r); }
+FfxFloat16x3 FFX_DNSR_Reflections_SampleAverageRadiance(FfxFloat32x2 uv) { return FfxFloat16x3(textureLod(uAverage, uv, 0.0).rgb); }
+
+bool inPicture(ivec2 p) { return all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, ivec2(params.size.xy))); }
+
+#if STEP == 1
+FfxFloat16x3 FFX_DNSR_Reflections_LoadRadiance(FfxInt32x2 p) { return FfxFloat16x3(tracedRadiance(p)); }
+void FFX_DNSR_Reflections_StoreRadianceReprojected(FfxInt32x2 p, FfxFloat16x3 v) { if (inPicture(p)) imageStore(o0, p, vec4(v, 0.0)); }
+void FFX_DNSR_Reflections_StoreVariance(FfxInt32x2 p, FfxFloat16 v) { if (inPicture(p)) imageStore(o1, p, vec4(v)); }
+void FFX_DNSR_Reflections_StoreNumSamples(FfxInt32x2 p, FfxFloat16 v) { if (inPicture(p)) imageStore(o2, p, vec4(v)); }
+void FFX_DNSR_Reflections_StoreAverageRadiance(FfxInt32x2 p, FfxFloat16x3 v) { imageStore(o3, p, vec4(v, 0.0)); }
+#include "denoiser/ffx_denoiser_reflections_reproject.h"
+#elif STEP == 2
+FfxFloat16x3 LoadRadianceH(FfxInt32x3 p) { return FfxFloat16x3(tracedRadiance(p.xy)); }
+FfxFloat16 LoadVarianceH(FfxInt32x3 p) { return FfxFloat16(texelFetch(uInA, clampPixel(p.xy), 0).r); }
+void FFX_DNSR_Reflections_StorePrefilteredReflections(FfxInt32x2 p, FfxFloat16x3 radiance, FfxFloat16 variance)
+{
+	if (!inPicture(p))
+		return;
+	imageStore(o0, p, vec4(radiance, 0.0));
+	imageStore(o1, p, vec4(variance));
+}
+#include "denoiser/ffx_denoiser_reflections_prefilter.h"
+#elif STEP == 3
+FfxFloat16x3 FFX_DNSR_Reflections_LoadRadiance(FfxInt32x2 p) { return FfxFloat16x3(texelFetch(uInA, clampPixel(p), 0).rgb); }
+FfxFloat16 FFX_DNSR_Reflections_LoadVariance(FfxInt32x2 p) { return FfxFloat16(texelFetch(uInB, clampPixel(p), 0).r); }
+FfxFloat16 FFX_DNSR_Reflections_LoadNumSamples(FfxInt32x2 p) { return FfxFloat16(texelFetch(uInC, clampPixel(p), 0).r); }
+FfxFloat16x3 FFX_DNSR_Reflections_LoadRadianceReprojected(FfxInt32x2 p) { return FfxFloat16x3(texelFetch(uInD, clampPixel(p), 0).rgb); }
+// the result: next frame's history, and into plane 0 for every shiny pixel (as a hit: the apply step adds it)
+void FFX_DNSR_Reflections_StoreTemporalAccumulation(FfxInt32x2 p, FfxFloat16x3 radiance, FfxFloat16 variance)
+{
+	if (!inPicture(p))
+		return;
+	const vec3 r = clamp(vec3(radiance), vec3(0.0), vec3(1.0));
+	imageStore(o0, p, vec4(r, 0.0));
+	imageStore(o1, p, vec4(variance));
+	if (traced(p) != 0u)
+		scratch.data[pixelIndex(p)] = packUnorm4x8(vec4(r, 1.0));
+}
+#include "denoiser/ffx_denoiser_reflections_resolve_temporal.h"
+#endif
+
+#if STEP == 0
+// the surface direction from the neighbours' depth (as native_rt.h rt_surface), towards the camera
+float zDepth(ivec2 p) { p = clampPixel(p); return texelFetch(uZ, p, 0).r; }
+vec3 depthNormal(ivec2 p)
+{
+	const float d = zDepth(p);
+	const vec3 P = viewOf(p, d);
+	const float dx0 = zDepth(p - ivec2(1, 0)), dx1 = zDepth(p + ivec2(1, 0));
+	const float dy0 = zDepth(p - ivec2(0, 1)), dy1 = zDepth(p + ivec2(0, 1));
+	const vec3 X0 = viewOf(p - ivec2(1, 0), dx0), X1 = viewOf(p + ivec2(1, 0), dx1);
+	const vec3 Y0 = viewOf(p - ivec2(0, 1), dy0), Y1 = viewOf(p + ivec2(0, 1), dy1);
+	const vec3 ex = abs(X1.z - P.z) < abs(P.z - X0.z) ? X1 - P : P - X0;
+	const vec3 ey = abs(Y1.z - P.z) < abs(P.z - Y0.z) ? Y1 - P : P - Y0;
+	vec3 n = cross(ey, ex);
+	if (dot(n, n) < 1e-20)
+		return vec3(0.0, 0.0, -1.0);
+	n = normalize(n);
+	return dot(n, P) > 0.0 ? -n : n;
+}
+void main()
+{
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (!inPicture(p))
+		return;
+	if (traced(p) == 0u)
+	{
+		imageStore(o4, p, vec4(0.0));
+		imageStore(o5, p, vec4(0.0));
+		return;
+	}
+	imageStore(o4, p, vec4(depthNormal(p) * 0.5 + 0.5, clamp(rayInfo(p).y, 1.0 / 255.0, 1.0)));
+	imageStore(o5, p, vec4(zDepth(p)));
+}
+#elif STEP == 1
+void main() { FFX_DNSR_Reflections_Reproject(ivec2(gl_GlobalInvocationID.xy), ivec2(gl_LocalInvocationID.xy), uvec2(params.size.xy), params.misc.x, 8); }   // 8: the spec's shorter history (what is reflected moves)
+#elif STEP == 2
+void main() { FFX_DNSR_Reflections_Prefilter(ivec2(gl_GlobalInvocationID.xy), ivec2(gl_LocalInvocationID.xy), uvec2(params.size.xy)); }
+#else
+void main() { FFX_DNSR_Reflections_ResolveTemporal(ivec2(gl_GlobalInvocationID.xy), ivec2(gl_LocalInvocationID.xy), uvec2(params.size.xy), params.size.zw, params.misc.x); }
+#endif

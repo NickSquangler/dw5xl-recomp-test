@@ -921,6 +921,18 @@ namespace ps2x_dev
                                          static_cast<unsigned long long>(d[5]), static_cast<unsigned long long>(d[6]),
                                          static_cast<unsigned long long>(d[7]), d[8] / 1e6 / double(perFrame), shadowNs / 1e6 / double(perFrame),
                                          reflectNs / 1e6 / double(perFrame), static_cast<unsigned long long>(reflect));
+                            // issue 125: the denoiser of the traced shadows and occlusion (passes, without history or
+                            // motion, GPU ms per game frame; part of shadows= / the effects)
+                            static uint64_t s_dn[6] = {};
+                            const uint64_t dcur[6] = {n.rtDenoisePasses[0].load(), n.rtDenoisePasses[1].load(), n.rtDenoiseFresh.load(),
+                                                      n.rtDenoiseNoMotion.load(), n.gpuDenoiseNs.load(), n.rtDenoisePasses[2].load()};
+                            uint64_t dd[6];
+                            for (int i = 0; i < 6; ++i) { dd[i] = dcur[i] - s_dn[i]; s_dn[i] = dcur[i]; }
+                            std::fprintf(stderr, "[native:denoise] tick=%llu passes shadows/occlusion/reflections=%llu/%llu/%llu fresh=%llu noMotion=%llu ms/frame=%.3f\n",
+                                         static_cast<unsigned long long>(tick), static_cast<unsigned long long>(dd[0]),
+                                         static_cast<unsigned long long>(dd[1]), static_cast<unsigned long long>(dd[5]),
+                                         static_cast<unsigned long long>(dd[2]),
+                                         static_cast<unsigned long long>(dd[3]), dd[4] / 1e6 / double(perFrame));
                         }
                         // issue 106: SHADOW QUALITY, the last frame's maps (view units per texel, caster triangles), casters
                         // no map drew (in the view / beyond the last cascade, totals), how the cascades snapped (totals),

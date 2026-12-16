@@ -1,0 +1,181 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 125 (2026-12-16): the denoiser of the ray-traced sun shadows and occlusion (RAY TRACING), between
+// a pass's trace step and its apply step (native_rt.comp). The trace leaves one yes/no ray per pixel in the scratch
+// buffer's plane 1 (1 lit / not occluded, 0 blocked, -1 no surface); this shader, compiled once per STEP, runs AMD's
+// FidelityFX shadow denoiser over it (external/FidelityFX, v1.1.4, MIT, unchanged) and writes the result back into
+// plane 1, where the apply step takes it as it is:
+//   STEP 0  the rays into a bit per pixel, 8x4 pixels per word (ours: FidelityFX's prepare step with a shared-memory
+//           OR in place of its subgroup OR, so it does not depend on the GPU's subgroup size)
+//   STEP 1  FidelityFX's tile classification: last frame's result reprojected, the moments, the temporal blend
+//   STEP 2..4  FidelityFX's three edge-aware filter passes (1, 2, 4 pixels apart); pass 0's result is next frame's
+//           history, pass 2's goes into plane 1
+//   STEP 5  this frame's depth kept for the next frame's reprojection
+// The callbacks FidelityFX asks for are ours (its GLSL callback file assumes its own bindings): the depth is the PS2
+// picture's (GS Z / 2^32, larger = nearer: inverted depth), the motion of each pixel comes from its depth and the
+// camera's motion (as TAA, native_taa.comp), the surface direction from the neighbours' depth (as native_rt.h). The
+// matrices take FidelityFX's clip space (x right, y up, the depth) to this frame's view space and to the last frame's
+// clip space (gs_native_denoise.cpp builds them from the PS2 camera).
+// Its bindings are in descriptor set 1: set 0 keeps the ray-traced passes' scene (bound once per frame by the renderer,
+// bindings 7..11), which the passes after the denoiser still read.
+#if STEP == 0
+layout(local_size_x = 8, local_size_y = 4) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+
+// the extensions FidelityFX's core would ask for (FFX_SKIP_EXT), plus subgroup votes (ffxWaveAllTrue)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define FFX_SKIP_EXT 1
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_HALF 1
+#define FFX_WAVE 1
+#define FFX_WAVE_ALL_TRUE 1
+#define FFX_DENOISER_OPTION_INVERTED_DEPTH 1
+#include "ffx_core.h"
+
+layout(set = 1, binding = 0) uniform sampler2D uDepth;                          // GS Z / 2^32
+layout(std430, set = 1, binding = 1) buffer Scratch { uint data[]; } scratch;   // plane 1: the rays, then the result
+layout(std430, set = 1, binding = 2) buffer Mask { uint data[]; } mask;         // a bit per pixel, 8x4 per word
+layout(std430, set = 1, binding = 3) buffer Meta { uint data[]; } meta;         // per 8x8 tile: cleared, all lit
+layout(set = 1, binding = 4) uniform sampler2D uPrevDepth;                      // last frame's (0: no surface)
+layout(set = 1, binding = 5) uniform sampler2D uPrevMoments;                    // mean, M2, samples
+layout(set = 1, binding = 6) uniform sampler2D uHistory;                        // last frame's filter pass 0
+layout(set = 1, binding = 7) uniform sampler2D uFilterInput;                    // mean, variance
+layout(set = 1, binding = 8, rg16f) uniform writeonly image2D uOut;             // reprojection / history / filter
+layout(set = 1, binding = 9, rgba16f) uniform writeonly image2D uMoments;
+layout(set = 1, binding = 10, r32f) uniform writeonly image2D uSaveDepth;
+layout(std140, set = 1, binding = 11) uniform Params
+{
+	mat4 projInv;      // clip (FidelityFX's ndc, depth, 1) -> this frame's view space (homogeneous)
+	mat4 reproj;       // clip -> last frame's clip
+	vec4 size;         // W, H, 1 / W, 1 / H
+	uvec4 info;        // x: first frame (no history), y: plane 1's offset in the scratch buffer (W * H)
+	vec4 misc;         // x: the depth similarity sigma (view units)
+} params;
+
+const float kNone = -1.0;
+FfxInt32x2 BufferDimensions() { return FfxInt32x2(params.size.xy); }
+FfxFloat32x2 InvBufferDimensions() { return params.size.zw; }
+ivec2 clampPixel(ivec2 p) { return clamp(p, ivec2(0), ivec2(params.size.xy) - 1); }
+float traced(ivec2 p) { p = clampPixel(p); return uintBitsToFloat(scratch.data[params.info.y + uint(p.y) * uint(params.size.x) + uint(p.x)]); }
+// the depth where the trace found a surface, else 0 (no receiver: the sky, nothing drawn, no surface direction)
+FfxFloat32 LoadDepth(FfxInt32x2 p) { p = clampPixel(p); return traced(p) == kNone ? 0.0 : texelFetch(uDepth, p, 0).r; }
+FfxBoolean IsShadowReciever(FfxUInt32x2 p) { const float d = LoadDepth(FfxInt32x2(p)); return d > 0.0 && d < 1.0; }
+FfxFloat32Mat4 ProjectionInverse() { return params.projInv; }
+FfxFloat32Mat4 ViewProjectionInverse() { return params.projInv; }   // "world" = this frame's view space
+FfxFloat32Mat4 ReprojectionMatrix() { return params.reproj; }
+FfxFloat32x3 Eye() { return FfxFloat32x3(0.0); }
+FfxInt32 IsFirstFrame() { return FfxInt32(params.info.x); }
+FfxFloat32 DepthSimilaritySigma() { return params.misc.x; }
+
+vec2 ndcOf(ivec2 p) { const vec2 uv = (vec2(p) + 0.5) * params.size.zw; return vec2(2.0 * uv.x - 1.0, 1.0 - 2.0 * uv.y); }
+vec3 viewOf(ivec2 p, float d) { const vec4 h = params.projInv * vec4(ndcOf(p), d, 1.0); return h.xyz / h.w; }
+// the surface direction from the neighbours' depth (as native_rt.h rt_surface), towards the camera
+FfxFloat32x3 LoadNormals(FfxUInt32x2 q)
+{
+	const ivec2 p = ivec2(q);
+	const float d = LoadDepth(p);
+	if (d <= 0.0)
+		return FfxFloat32x3(0.0, 0.0, -1.0);
+	const vec3 P = viewOf(p, d);
+	const float dx0 = LoadDepth(p - ivec2(1, 0)), dx1 = LoadDepth(p + ivec2(1, 0));
+	const float dy0 = LoadDepth(p - ivec2(0, 1)), dy1 = LoadDepth(p + ivec2(0, 1));
+	const vec3 X0 = viewOf(p - ivec2(1, 0), dx0), X1 = viewOf(p + ivec2(1, 0), dx1);
+	const vec3 Y0 = viewOf(p - ivec2(0, 1), dy0), Y1 = viewOf(p + ivec2(0, 1), dy1);
+	const vec3 ex = (dx1 > 0.0 && (dx0 <= 0.0 || abs(X1.z - P.z) < abs(P.z - X0.z))) ? X1 - P : P - X0;
+	const vec3 ey = (dy1 > 0.0 && (dy0 <= 0.0 || abs(Y1.z - P.z) < abs(P.z - Y0.z))) ? Y1 - P : P - Y0;
+	vec3 n = cross(ey, ex);
+	if (dot(n, n) < 1e-20)
+		return FfxFloat32x3(0.0, 0.0, -1.0);
+	n = normalize(n);
+	return dot(n, P) > 0.0 ? -n : n;
+}
+// where the pixel was in the last frame's picture, minus where it is (uv): its depth and the camera's motion
+FfxFloat32x2 LoadVelocity(FfxInt32x2 p)
+{
+	const float d = LoadDepth(p);
+	if (d <= 0.0)
+		return FfxFloat32x2(0.0);
+	const vec4 c = params.reproj * vec4(ndcOf(p), d, 1.0);
+	if (!(c.w > 1e-6))
+		return FfxFloat32x2(0.0);
+	const vec2 ndc = c.xy / c.w;
+	return vec2(0.5 * ndc.x + 0.5, 0.5 - 0.5 * ndc.y) - (vec2(p) + 0.5) * params.size.zw;
+}
+FfxFloat32 LoadPreviousDepth(FfxInt32x2 p) { return texelFetch(uPrevDepth, clampPixel(p), 0).r; }
+FfxFloat32x3 LoadPreviousMomentsBuffer(FfxInt32x2 p) { return texelFetch(uPrevMoments, clampPixel(p), 0).xyz; }
+FfxFloat32 LoadHistory(FfxFloat32x2 uv) { return textureLod(uHistory, uv, 0.0).x; }
+FfxUInt32 LoadRaytracedShadowMask(FfxUInt32 i) { return mask.data[i]; }
+void StoreMetadata(FfxUInt32 i, FfxUInt32 v) { meta.data[i] = v; }
+FfxUInt32 LoadTileMetaData(FfxUInt32 i) { return meta.data[i]; }
+void StoreMoments(FfxUInt32x2 p, FfxFloat32x3 v) { imageStore(uMoments, ivec2(p), vec4(v, 0.0)); }
+void StoreReprojectionResults(FfxUInt32x2 p, FfxFloat32x2 v) { imageStore(uOut, ivec2(p), vec4(v, 0.0, 0.0)); }
+void StoreHistory(FfxUInt32x2 p, FfxFloat32x2 v) { imageStore(uOut, ivec2(p), vec4(v, 0.0, 0.0)); }
+FfxFloat16x2 LoadFilterInput(FfxUInt32x2 p) { return FfxFloat16x2(texelFetch(uFilterInput, clampPixel(ivec2(p)), 0).xy); }
+// the result into plane 1, only where the trace found a surface (the apply step leaves the others alone)
+void StoreFilterOutput(FfxUInt32x2 p, FfxFloat32 v)
+{
+	if (any(greaterThanEqual(p, uvec2(params.size.xy))) || traced(ivec2(p)) == kNone)
+		return;
+	scratch.data[params.info.y + p.y * uint(params.size.x) + p.x] = floatBitsToUint(clamp(v, 0.0, 1.0));
+}
+
+#if STEP == 1
+#include "denoiser/ffx_denoiser_shadows_tileclassification.h"
+#elif STEP >= 2 && STEP <= 4
+#include "denoiser/ffx_denoiser_shadows_filter.h"
+#else
+#include "denoiser/ffx_denoiser_shadows_util.h"
+#endif
+
+#if STEP == 0
+// FidelityFX's FFX_DNSR_Shadows_PrepareShadowMask (ffx_denoiser_shadows_prepare.h, MIT, AMD): 4x4 tiles of 8x4 pixels
+// per group, a bit per pixel that reaches the light; its subgroup OR replaced by an OR in shared memory. Pixels without
+// a surface (no receiver: the sky, the picture's first row and column) and outside the picture count as lit, so they do
+// not keep a tile from being skipped as all lit (FidelityFX's filter counts rows outside the picture as shadow).
+shared uint sTile;
+void main()
+{
+	const uvec2 gtid = gl_LocalInvocationID.xy;
+	const uvec2 gid = gl_WorkGroupID.xy * 4u;
+	const uvec2 tiles = (uvec2(params.size.xy) + uvec2(7u, 3u)) / uvec2(8u, 4u);
+	for (uint i = 0u; i < 4u; ++i)
+		for (uint j = 0u; j < 4u; ++j)
+		{
+			const uvec2 tile = min(uvec2(gid.x + i, gid.y + j), tiles - 1u);
+			if (gtid == uvec2(0u))
+				sTile = 0u;
+			barrier();
+			const uvec2 did = tile * uvec2(8u, 4u) + gtid;
+			if (any(greaterThanEqual(did, uvec2(params.size.xy))) || traced(ivec2(did)) > 0.5 || traced(ivec2(did)) == kNone)
+				atomicOr(sTile, FFX_DNSR_Shadows_GetBitMaskFromPixelPosition(did));
+			barrier();
+			if (gtid == uvec2(0u))
+				mask.data[FFX_DNSR_Shadows_LinearTileIndex(tile, uint(params.size.x))] = sTile;
+			barrier();
+		}
+}
+#elif STEP == 1
+void main() { FFX_DNSR_Shadows_TileClassification(gl_LocalInvocationIndex, gl_WorkGroupID.xy); }
+#elif STEP == 2
+void main() { DenoiserShadowsFilterPass0(gl_WorkGroupID.xy, gl_LocalInvocationID.xy, gl_GlobalInvocationID.xy); }
+#elif STEP == 3
+void main() { DenoiserShadowsFilterPass1(gl_WorkGroupID.xy, gl_LocalInvocationID.xy, gl_GlobalInvocationID.xy); }
+#elif STEP == 4
+void main() { DenoiserShadowsFilterPass2(gl_WorkGroupID.xy, gl_LocalInvocationID.xy, gl_GlobalInvocationID.xy); }
+#else
+void main()
+{
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(p, ivec2(params.size.xy))))
+		imageStore(uSaveDepth, p, vec4(LoadDepth(p)));
+}
+#endif

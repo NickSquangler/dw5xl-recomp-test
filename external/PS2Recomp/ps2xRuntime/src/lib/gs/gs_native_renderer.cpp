@@ -5,6 +5,7 @@
 #include "gs_scene_phase.h"
 #include "runtime/wait_times.h"
 #include "gs_native_taa.h"
+#include "gs_native_denoise.h"
 #include "gs_native_bloom.h"   // issue 111
 #include "gs_texture_replace.h"
 #include "gs_ui_layer.h"
@@ -961,7 +962,7 @@ struct NativeRenderer::Impl
 
 NativeRenderer::NativeRenderer(Vulkan::Device &device)
     : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)),
-      m_bloom(std::make_unique<NativeBloom>(device)) {}
+      m_bloom(std::make_unique<NativeBloom>(device)), m_denoise(std::make_unique<NativeDenoise>(device)) {}
 NativeRenderer::~NativeRenderer()
 {
     if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
@@ -2948,34 +2949,35 @@ void NativeRenderer::taaStartResolve(uint32_t fbp)
     // the camera's motion from this frame back to the last one: the game's records (a frame collected whole by the
     // frame queue), else pieces of ground seen in both frames (A2 step 2), else unknown
     m_taaMotionKnown = false;
-    if (m_taaResolveCameraValid)
+    int source = 2;
+    if (m_taaResolveCameraValid) m_taaMotionKnown = viewMotionBack(m_taaMotion, source);
+    ++n.taaMotion[m_taaMotionKnown ? source : 2];
+}
+
+bool NativeRenderer::viewMotionBack(float out[3][4], int &source)
+{
+    float inverse[3][4];
+    if (m_collected && m_worldValid && m_previousWorldValid && invertAffine(m_worldToView, inverse))
     {
-        float inverse[3][4];
-        if (m_collected && m_worldValid && m_previousWorldValid && invertAffine(m_worldToView, inverse))
-        {
-            // view now -> world -> view before
-            for (int r = 0; r < 3; ++r)
-                for (int col = 0; col < 4; ++col)
-                {
-                    float v = col == 3 ? m_previousWorldToView[r][3] : 0.0f;
-                    for (int k = 0; k < 3; ++k) v += m_previousWorldToView[r][k] * inverse[k][col];
-                    m_taaMotion[r][col] = v;
-                }
-            m_taaMotionKnown = true;
-            ++n.taaMotion[0];
-        }
-        else
-        {
-            float beforeToNow[3][4];
-            if (native::frameMotion(m_piecesBefore, m_pieces, beforeToNow) == native::MotionResult::Found &&
-                invertAffine(beforeToNow, m_taaMotion))
+        // view now -> world -> view before
+        for (int r = 0; r < 3; ++r)
+            for (int col = 0; col < 4; ++col)
             {
-                m_taaMotionKnown = true;
-                ++n.taaMotion[1];
+                float v = col == 3 ? m_previousWorldToView[r][3] : 0.0f;
+                for (int k = 0; k < 3; ++k) v += m_previousWorldToView[r][k] * inverse[k][col];
+                out[r][col] = v;
             }
-        }
+        source = 0;
+        return true;
     }
-    if (!m_taaMotionKnown) ++n.taaMotion[2];
+    float beforeToNow[3][4];
+    if (native::frameMotion(m_piecesBefore, m_pieces, beforeToNow) == native::MotionResult::Found &&
+        invertAffine(beforeToNow, out))
+    {
+        source = 1;
+        return true;
+    }
+    return false;
 }
 
 // DW5XL-DEBUG issue 121: writes the baked sky panorama (PS2X_SKY_DUMP) as an 8-bit PPM at a quarter size, alpha ignored
@@ -3435,9 +3437,29 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.dispatch(gx, gy, 1u);
         Impl::barrierAll(cmd);
     };
+    // Issue 125: the traced shadows and occlusion trace one ray per pixel and are denoised over frames (FidelityFX's
+    // shadow denoiser, gs_native_denoise.cpp) between their trace and apply steps, where the GPU can run it;
+    // DW5XL-DEBUG PS2X_RT_DENOISE=0: today's rays and 4x4 average instead
+    const bool aoTraced = fx.ao && (rt & native::Scene::RtOcclusion) != 0;
+    // M4: and the reflections (FidelityFX's reflection denoiser) between their trace and apply steps
+    const bool denoise = ((rt & (native::Scene::RtShadows | native::Scene::RtReflections)) != 0 || aoTraced) &&
+                         NativeDenoise::enabled() && m_denoise->supported();
+    const uint32_t planeOffset = s.W * s.H;
+    if (denoise)
+    {
+        NativeDenoise::Camera cam;
+        cam.valid = true;
+        cam.fx = ap.fx; cam.fy = ap.fy; cam.cx = ap.cx; cam.cy = ap.cy; cam.za = ap.za; cam.zb = ap.zb;
+        cam.ofx = ap.ofx; cam.ofy = ap.ofy; cam.kx = ap.kx; cam.ky = ap.ky;
+        float motion[3][4];
+        int source = 2;
+        const bool known = viewMotionBack(motion, source);
+        m_denoise->begin(s.fbp, s.W, s.H, cam, known ? motion : nullptr);
+    }
     if (rt & native::Scene::RtShadows)
     {
         // the sun's shadows: rays per pixel by SHADOW QUALITY (LOW 1 .. ULTRA 4); the ground keeps 60 % of its light
+        // (issue 125: denoised, one ray per pixel; flag 0x400 = the apply step takes the denoised value as it is)
         mark(8);
         ApplyPush sp = ap;
         sp.lightStrength = 0.6f;
@@ -3448,8 +3470,14 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             std::fprintf(stderr, "[rt] shadow light=%.3f,%.3f,%.3f game=%.3f,%.3f,%.3f triangles=%zu prev=%zu states=%zu\n",
                          fx.shadowLight[0], fx.shadowLight[1], fx.shadowLight[2], fx.light[0], fx.light[1], fx.light[2],
                          m_rtVerts.size() / 12u, m_rtPrevVerts.size() / 12u, m_rtStates.size());
-        const uint32_t rays = uint32_t(std::clamp(native::Scene::shadowQuality(), 1, 4)) | (s_view ? 0x100u : 0u);
+        const uint32_t rays = (denoise ? 0x401u : uint32_t(std::clamp(native::Scene::shadowQuality(), 1, 4))) |
+                              (s_view ? 0x100u : 0u);
         rtPass(impl.rt, 0u, rays, sp);
+        if (denoise)
+        {
+            m_denoise->run(cmd, NativeDenoise::Shadows, s.depth, *impl.scratch, planeOffset);
+            if (!aoTraced) m_denoise->save(cmd, s.depth, *impl.scratch, planeOffset);
+        }
         rtPass(impl.rt, 1u, rays, sp);
         mark(9);
         ++native::counters().rtPasses[0];
@@ -3567,8 +3595,14 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             // issue 116: two rays per pixel over the hemisphere, out to about a third of a soldier's height
             ApplyPush op = ap;
             op.aoRadius = 60.0f;
-            rtPass(impl.rt, 2u, 2u, op);
-            rtPass(impl.rt, 3u, 2u, op);
+            const uint32_t rays = denoise ? 0x401u : 2u;   // issue 125: one ray, denoised
+            rtPass(impl.rt, 2u, rays, op);
+            if (denoise)
+            {
+                m_denoise->run(cmd, NativeDenoise::Occlusion, s.depth, *impl.scratch, planeOffset);
+                m_denoise->save(cmd, s.depth, *impl.scratch, planeOffset);
+            }
+            rtPass(impl.rt, 3u, rays, op);
             ++native::counters().rtPasses[1];
         }
         else
@@ -3606,10 +3640,14 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         rp.giStrength = s_strength;
         static const bool s_view = [] { const char *e = std::getenv("PS2X_RT_VIEW"); return e && std::strcmp(e, "reflections") == 0; }();
         rtPass(impl.rt, 6u, 1u, rp, skyInReflections);
+        if (denoise)
+            m_denoise->runReflections(cmd, s.depth, *impl.scratch, planeOffset);   // issue 125 M4
         rtPass(impl.rt, 7u, 1u | (s_view ? 0x200u : 0u), rp);   // DW5XL-DEBUG PS2X_RT_VIEW=reflections
         mark(11);
         ++native::counters().rtPasses[4];
     }
+    if (denoise)
+        m_denoise->end();   // issue 125: a denoised signal that did not run this frame starts again
     if (fx.sun && fx.view == 0)
     {
         // issue 114: light shafts and the lens flare, from the sun at the game's light direction (view space); issue 121:
@@ -4014,7 +4052,11 @@ void NativeRenderer::runEffectsAlone(ParallelGS::GSInterface &gs)
 void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 {
     if (gpuTimes()) collectGpuTimes();
-    if (NativeTaa::gpuTimes()) m_taa->collectGpuTimes();
+    if (NativeTaa::gpuTimes())
+    {
+        m_taa->collectGpuTimes();
+        m_denoise->collectGpuTimes();
+    }
     if (NativeTaa::gpuTimes()) m_bloom->collectGpuTimes();   // issue 111
     if (!m_viewReadbacks.empty()) collectViewStats(false);
     if (m_skyDump.buffer) collectSkyDump();   // DW5XL-DEBUG issue 121
