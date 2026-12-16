@@ -9,6 +9,7 @@
 #include "gs_native_bloom.h"   // issue 111
 #include "gs_texture_replace.h"
 #include "gs_ui_layer.h"
+#include "native_rt_scene.h"   // issue 127
 #include "runtime/native/native_scene.h"
 
 #include "gs_interface.hpp"
@@ -2691,8 +2692,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
         const bool ground = mesh->kind == native::Kind::Terrain;
         std::vector<float> &vs = ground ? m_rtGround : m_rtVerts, &ts = ground ? m_rtGroundTexels : m_rtTexels;
-        vs.reserve(vs.size() + dv.size() * 4u);
-        ts.reserve(ts.size() + dv.size() * 2u);
+        native_rt::growFor(vs, dv.size() * 4u);   // issue 127: doubling, not an exact reserve per draw
+        native_rt::growFor(ts, dv.size() * 2u);
         for (const Vertex &v : dv)
         {
             vs.insert(vs.end(), {v.view[0], v.view[1], v.view[2], state});
