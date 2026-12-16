@@ -43,6 +43,7 @@ namespace
         uint16_t pressed = 0;
         std::array<uint8_t, 4> sticks{128, 128, 128, 128};
         bool verdite = false;
+        bool mouseLook = false;   // DW5XL issue 115: a click captures the mouse in gameplay to turn the camera
         bool gameplay = false;
         bool captured = false;
         bool focused = false;
@@ -197,10 +198,28 @@ namespace ps2_host_input
         gState.gameplayTime = Clock::now();
     }
 
+    void enableMouseLook(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        gState.mouseLook = enabled;
+    }
+
     void discardMouseLook()
     {
         std::lock_guard<std::mutex> lock(gMutex);
         gState.yaw = gState.pitch = 0.0;
+    }
+
+    void padSample(float &x, float &y, uint16_t &pressed)
+    {
+        std::array<uint8_t, 4> sticks;
+        {
+            std::lock_guard<std::mutex> lock(gSampleMutex);
+            sticks = gSampleSticks;
+            pressed = gSamplePressed;
+        }
+        x = (float(sticks[0]) - 128.0f) / 127.0f;
+        y = (float(sticks[1]) - 128.0f) / 127.0f;
     }
 
     MouseLook takeMouseLook()
@@ -268,10 +287,11 @@ namespace ps2_host_input
     {
         initScript();
         if (!ps2x::host::ready() && !gScripted) return;
-        bool verdite, gameplay, captured;
+        bool verdite, gameplay, captured, mouseLook;
         {
             std::lock_guard<std::mutex> lock(gMutex);
             verdite = gState.verdite;
+            mouseLook = gState.mouseLook && !gInputBlocked.load();
             gameplay = gState.gameplay;
             captured = gState.captured;
         }
@@ -341,6 +361,9 @@ namespace ps2_host_input
         }
         else if (gScripted)   // issue 058: the pad's Back and Start in a script, through the same rule as a real pad
         {
+            // DW5XL issue 115: the right stick held fully one way: RSX+ (right), RSX-, RSY+ (down), RSY-
+            if (scriptedDown("RSX+", vsyncTick)) sticks[0] = 255; else if (scriptedDown("RSX-", vsyncTick)) sticks[0] = 1;
+            if (scriptedDown("RSY+", vsyncTick)) sticks[1] = 255; else if (scriptedDown("RSY-", vsyncTick)) sticks[1] = 1;
             padBack = scriptedDown("PADBACK", vsyncTick);
             bind(scriptedDown("PADSTART", vsyncTick), PAD_START);
         }
@@ -371,7 +394,7 @@ namespace ps2_host_input
             gTapUntil.fill(0.0);
             gSwallowedMouse.fill(false);
         }
-        else if (verdite)
+        else if (verdite || mouseLook)
         {
             if (!gameplay)
             {
@@ -392,7 +415,7 @@ namespace ps2_host_input
                     gSwallowedMouse = mouse;
                     discardMotion = true;
                 }
-                if ((pressed & PAD_CIRCLE) && !(gPreviousPressed & PAD_CIRCLE))
+                if (verdite && (pressed & PAD_CIRCLE) && !(gPreviousPressed & PAD_CIRCLE))   // DW5 (mouse look): Circle is an attack
                 {
                     if (captured) gResumeCapture = true;
                     captured = false;
@@ -400,7 +423,8 @@ namespace ps2_host_input
             }
             for (int index = 0; index < 3; ++index)
                 if (!mouse[index]) gSwallowedMouse[index] = false;
-            if (gameplay)
+            if (!verdite) { }   // mouse look only: the buttons stay unbound
+            else if (gameplay)
             {
                 bind(captured && mouse[0] && !gSwallowedMouse[0], PAD_SQUARE);
                 bind(captured && mouse[1] && !gSwallowedMouse[1], PAD_TRIANGLE);
@@ -416,6 +440,7 @@ namespace ps2_host_input
                 bind(wheel < 0.0f, PAD_DOWN);
             }
         }
+        else captured = false;   // DW5XL issue 115: mouse look off, or a host screen open
         if (captured != wasCaptured) discardMotion = true;
         if (!gScripted && captured != gCursorDisabled)
         {
@@ -518,7 +543,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
                 gSamplePressed = gState.pressed;
                 gSampleSticks = gState.sticks;
             }
-            gSamplePressed |= static_cast<uint16_t>(ps2x_dev::g_padPressedMask.load(std::memory_order_relaxed));
+            const uint32_t devMask = ps2x_dev::g_padPressedMask.load(std::memory_order_relaxed);
+            gSamplePressed |= static_cast<uint16_t>(devMask);
+            // DW5XL-DEBUG issue 115: the control file's right stick (RRIGHT RLEFT RDOWN RUP)
+            if (devMask & 0x10000u) gSampleSticks[0] = 255; else if (devMask & 0x20000u) gSampleSticks[0] = 1;
+            if (devMask & 0x40000u) gSampleSticks[1] = 255; else if (devMask & 0x80000u) gSampleSticks[1] = 1;
             // DW5XL-DEBUG issue 023 5c: the field in which the game's sample changes.
             if (traceEnabled() && (!gSampleValid || gSamplePressed != previous))
                 std::fprintf(stderr, "[pad-sample] field=%llu pressed=%04x\n", static_cast<unsigned long long>(field),

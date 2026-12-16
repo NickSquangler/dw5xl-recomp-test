@@ -445,7 +445,7 @@ namespace
 //   PS2X_EXIT_TICK=<n>       dump final.png and _Exit(0) at vsync tick n
 //   PS2X_INPUT="t:BTN[+BTN]:dur,..."  scripted pad presses at vsync tick t
 //   PS2X_CTRL=<file>         command file polled ~10x/s, consumed on read:
-//       press BTN[+BTN] <ticks> | shot <path.png> | hostshot <path.png> | quit | tick <path.txt>
+//       press BTN[+BTN] <ticks> (RRIGHT RLEFT RUP RDOWN: right stick) | shot <path.png> | hostshot <path.png> | quit | tick <path.txt>
 //       threads <path.txt>   (EE threads, semaphores, event flags)
 //   PS2X_THREADS_AT_EXIT=1   print the thread dump to stderr at the exit tick
 // Buttons: UP DOWN LEFT RIGHT START SELECT CROSS CIRCLE SQUARE TRIANGLE
@@ -510,6 +510,8 @@ namespace ps2x_dev
         static const std::unordered_map<std::string, uint32_t> k{
             {"LEFT", 0x0080u}, {"DOWN", 0x0040u}, {"RIGHT", 0x0020u}, {"UP", 0x0010u},
             {"START", 0x0008u}, {"R3", 0x0004u}, {"L3", 0x0002u}, {"SELECT", 0x0001u},
+            // DW5XL-DEBUG issue 115: the right stick held fully one way (bits above the pad's 16, read by ps2_pad.cpp)
+            {"RRIGHT", 0x10000u}, {"RLEFT", 0x20000u}, {"RDOWN", 0x40000u}, {"RUP", 0x80000u},
             {"SQUARE", 0x8000u}, {"CROSS", 0x4000u}, {"X", 0x4000u}, {"CIRCLE", 0x2000u},
             {"O", 0x2000u}, {"TRIANGLE", 0x1000u}, {"R1", 0x0800u}, {"L1", 0x0400u},
             {"R2", 0x0200u}, {"L2", 0x0100u}};

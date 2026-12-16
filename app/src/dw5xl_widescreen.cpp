@@ -3,6 +3,8 @@
 #include "dw5xl_widescreen.h"
 #include "dw5xl_region.h"
 #include "dw5xl_gif_squeeze.h"
+#include "dw5xl_camera_orbit.h"
+#include "runtime/host_input.h"
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_settings.h"
@@ -10,6 +12,7 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -104,10 +107,83 @@ void widen(uint8_t *ram, int camera, float factor)
 // The player's FOV: the battle camera and the two-player cameras. Cut-scene (4) and other cameras keep Koei's framing.
 bool usesFov(int cam) { return g_scene && g_sceneFov != dw5xl::widescreen::kFovDefault && cam >= 0 && cam <= 2; }
 
+// Issue 115: the right stick and the mouse turn camera 0 around the point it looks at, in single-player battle
+// (dw5xl_camera_orbit.h). The turn is an offset kept here and added to the game's own camera each time its matrices
+// are built; the game's camera block is put back afterwards, so its own camera code (the follow, L1's snap behind)
+// goes on unchanged. L1 clears the offset.
+dw5xl::camera::Offset g_orbit;
+uint64_t g_scenes = 0, g_otherCameraScene = 0;       // two-player battles build cameras 1 and 2
+constexpr uint16_t kPadL1 = 0x0400u;
+// Camera 0's block (PAL 0x473720, US 0x471E20; 0x100 per camera): +0x20 pitch, +0x24 yaw, +0x30 eye, +0x40 target.
+// It starts 0x98 before the angle data the US table already moves.
+uint8_t *cameraBlock(uint8_t *ram) { return ram + uint32_t(kCameraAngles) - 0x98u; }
+struct SavedCamera { uint8_t bytes[0x30]; bool saved = false; };
+
+SavedCamera orbitCamera(uint8_t *ram)
+{
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point s_last{};
+    SavedCamera saved;
+    const Clock::time_point now = Clock::now();
+    const float seconds = s_last == Clock::time_point{} ? 0.0f : std::chrono::duration<float>(now - s_last).count();
+    s_last = now;
+    const dw5xl::camera::Settings settings = dw5xl::camera::settings();
+    float sx = 0.0f, sy = 0.0f;
+    uint16_t pressed = 0;
+    ps2_host_input::padSample(sx, sy, pressed);
+    const ps2_host_input::MouseLook mouse = ps2_host_input::takeMouseLook();
+    if (g_trace) {                                        // DW5XL-DEBUG issue 115: the block against the look-at formula
+        static unsigned s_calls = 0;
+        if (s_calls++ % 600 == 0) {
+            const uint8_t *b = cameraBlock(ram);
+            float f[64];
+            std::memcpy(f, b, sizeof(f));
+            const float dx = f[16] - f[12], dy = f[17] - f[13], dz = f[18] - f[14];
+            std::fprintf(stderr, "[camera:block] angles=%.4f,%.4f,%.4f lookat=%.4f,%.4f dist=%.1f\n", f[8], f[9], f[10],
+                         -std::atan2(dy, std::sqrt(dx * dx + dz * dz)), std::atan2(dx, dz), std::sqrt(dx * dx + dy * dy + dz * dz));
+            for (int row = 0; row < 16; ++row)
+                std::fprintf(stderr, "[camera:block] +%02X %.3f %.3f %.3f %.3f\n", row * 16, f[row * 4], f[row * 4 + 1], f[row * 4 + 2], f[row * 4 + 3]);
+        }
+    }
+    if (!settings.enabled || (g_otherCameraScene && g_scenes - g_otherCameraScene < 3)) { g_orbit.clear(); return saved; }
+    if (pressed & kPadL1) { g_orbit.clear(); return saved; }
+    float yaw = 0.0f, pitch = 0.0f;
+    dw5xl::camera::turn(settings, sx, sy, mouse.yawRadians, mouse.pitchRadians, seconds, yaw, pitch);
+    g_orbit.step(yaw, pitch);
+    uint8_t *block = cameraBlock(ram);
+    float eye[3], target[3], angles[2];
+    std::memcpy(eye, block + 0x30, sizeof(eye));
+    std::memcpy(target, block + 0x40, sizeof(target));
+    if (!std::isfinite(eye[0] + eye[1] + eye[2] + target[0] + target[1] + target[2])) return saved;
+    std::memcpy(saved.bytes, block + 0x20, sizeof(saved.bytes));
+    // the pivot: the point the camera follows (+0x70, the player; the game's target +0x40 is a point 300 along the
+    // line of sight towards it, found in the [camera:block] dumps 2026-12-16: +0x70 on that line, ~650 from the eye);
+    // the target when +0x70 is not on the line of sight (cut scenes, other cameras)
+    float pivot[3];
+    std::memcpy(pivot, block + 0x70, sizeof(pivot));
+    {
+        const float tx = target[0] - eye[0], ty = target[1] - eye[1], tz = target[2] - eye[2];
+        const float px = pivot[0] - eye[0], py = pivot[1] - eye[1], pz = pivot[2] - eye[2];
+        const float lt = std::sqrt(tx * tx + ty * ty + tz * tz), lp = std::sqrt(px * px + py * py + pz * pz);
+        const bool onLine = std::isfinite(lp) && lp > 100.0f && lp < 5000.0f && lt > 1e-3f &&
+                            (tx * px + ty * py + tz * pz) / (lt * lp) > 0.98f;
+        if (!onLine) std::memcpy(pivot, target, sizeof(pivot));
+    }
+    if (!dw5xl::camera::orbit(eye, pivot, g_orbit.yaw, g_orbit.pitch, angles)) return saved;
+    saved.saved = true;
+    std::memcpy(block + 0x30, eye, sizeof(eye));
+    std::memcpy(block + 0x20, angles, sizeof(angles));
+    if (g_trace) std::fprintf(stderr, "[camera:orbit] offset yaw=%.4f pitch=%.4f eye=%.1f,%.1f,%.1f pivot=%.1f,%.1f,%.1f\n", g_orbit.yaw,
+                              g_orbit.pitch, eye[0], eye[1], eye[2], pivot[0], pivot[1], pivot[2]);   // DW5XL-DEBUG
+    return saved;
+}
+
 void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     const int cam = int(getRegU32(ctx, 4));
     g_lastCamera = cam;   // issue 101 A2: the camera a picture is drawn with
+    if (cam == 1 || cam == 2) g_otherCameraScene = g_scenes;   // issue 115: two players
+    const SavedCamera orbitSaved = cam == 0 && g_scene ? orbitCamera(ram) : SavedCamera{};   // issue 115
     const bool fov = usesFov(cam);
     float angles[2];
     uint8_t *angleData = ram + kCameraAngles + (cam >= 0 && cam < kCameras ? uint32_t(cam) * 0x100u : 0u);
@@ -129,6 +205,7 @@ void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         g_yScale = std::sqrt(g_yScale);
     }
     if (fov) std::memcpy(angleData, angles, sizeof(angles));
+    if (orbitSaved.saved) std::memcpy(cameraBlock(ram) + 0x20, orbitSaved.bytes, sizeof(orbitSaved.bytes));   // issue 115
     if (g_scene && g_sceneAspect != dw5xl::widescreen::Aspect4x3 && cam >= 0 && cam < kCameras)
         widen(ram, cam, kFactors[g_sceneAspect]);
 }
@@ -184,6 +261,8 @@ void scene(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     afterStateLoad(runtime);
     g_scene = true;
+    ++g_scenes;   // issue 115
+    ps2_host_input::setGameplayActive(dw5xl::camera::settings().enabled);   // issue 115: the mouse may turn the camera
     const int aspect = g_aspect.load(std::memory_order_relaxed), fov = g_fov.load(std::memory_order_relaxed);
     if (aspect != g_sceneAspect || fov != g_sceneFov) {
         g_sceneAspect = aspect;
@@ -262,6 +341,7 @@ void fades(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 void pause(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     g_scene = g_hud = false;
+    ps2_host_input::setGameplayActive(false);   // issue 115: the pause menu frees the mouse
     if (g_trace) std::fprintf(stderr, "[widescreen] pause menu\n");   // DW5XL-DEBUG (issue 058's test)
     originalPause(ram, ctx, runtime);
 }
@@ -270,6 +350,7 @@ void battleEnd(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     if (getRegU32(ctx, 31) == kBattleEndReturn) {
         g_scene = g_hud = false;
+        ps2_host_input::setGameplayActive(false);   // issue 115
         if (g_searchCopies) findLoadedCopies(ram);
         if (g_copies) {                                    // the heap stays whole between battles
             std::memset(ram + g_copies, 0, sizeof(kCopiesMark));
@@ -339,6 +420,8 @@ void install(PS2Runtime &runtime)
         runtime.replaceFunction(kStageObjectCheck, &stageObjectCheck);
         runtime.replaceFunction(kDrawCharacter, &drawCharacter);
     }
+    dw5xl::camera::loadSettings();   // issue 115
+    ps2_host_input::enableMouseLook(true);
     g_aspect.store(dw5xl::widescreen::savedAspect());
     g_fov.store(dw5xl::widescreen::savedFov());
     g_runtime = &runtime;

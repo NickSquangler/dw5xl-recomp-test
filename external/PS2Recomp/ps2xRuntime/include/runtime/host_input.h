@@ -23,7 +23,13 @@ namespace ps2_host_input
     void enableVerditeControls();
     void poll(uint64_t vsyncTick = 0);
     void setGameplayActive(bool active);
+    // DW5XL issue 115: without Verdite's controls, a left click in gameplay captures the mouse for camera turns
+    // (takeMouseLook) and leaves the buttons and keys as they are; released outside gameplay and while input is blocked.
+    void enableMouseLook(bool enabled);
     MouseLook takeMouseLook();
+    // DW5XL issue 115: the right stick of the pad sample the game read last (-1..1, +x right, +y down; 0 centred)
+    // and its pressed buttons (PS2 pad bits, 1 = held).
+    void padSample(float &rightX, float &rightY, uint16_t &pressed);
     void discardMouseLook();
     // Querying the indicator does not consume camera motion or call device APIs.
     MouseCaptureIndicator mouseCaptureIndicator();
