@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <system_error>
 
 namespace ps2x::gs {
@@ -412,10 +413,12 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
     const bool replace = fs::is_directory(folder / "replacements", ec);
     const char *censusEnv = std::getenv("PS2X_SHINE_CENSUS");   // issue 108: a folder (relative: to the working folder)
     const bool census = censusEnv && *censusEnv && std::strcmp(censusEnv, "0") != 0;
-    if (!dump && !replace && !census)
+    const bool effects = fs::is_regular_file(folder / "effect_lights.txt", ec);   // issue 112
+    if (!dump && !replace && !census && !effects)
         return nullptr;
     std::unique_ptr<GSTextureReplacer> r(new GSTextureReplacer(folder / "replacements", folder / "dumps", dump));
     r->scan();
+    if (effects) r->loadEffectLights(folder / "effect_lights.txt");
     std::fprintf(stderr, "[gs:textures] %s: %zu replacement textures%s\n", folder.string().c_str(), r->m_files.size(),
                  dump ? ", dumping new textures" : "");
     if (census)
@@ -425,7 +428,7 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
         std::fprintf(stderr, "[native:shine] census of the characters' textures into %s\n",
                      fs::absolute(r->m_censusFolder, ec).string().c_str());
     }
-    if (!dump && r->m_files.empty() && !census)
+    if (!dump && r->m_files.empty() && !census && r->m_effectLights.empty())
         return nullptr;
     if (!r->m_files.empty())
     {
@@ -765,6 +768,67 @@ GSTextureReplacer::~GSTextureReplacer()
         std::fprintf(stderr, "[native:shine] census: %zu images, %llu character draws (%llu not named) -> %s\n",
                      m_census.size(), (unsigned long long)m_censusDraws, (unsigned long long)m_censusUnnamed,
                      (m_censusFolder / "census.tsv").string().c_str());
+}
+
+// Issue 112: one line of effect_lights.txt: <name> fire|spark|musou r g b strength (false: a comment, empty or bad)
+bool GSTextureReplacer::parseEffectLightLine(const std::string &line, TextureName &name, EffectLightEntry &entry)
+{
+    const std::string text = line.substr(0, line.find('#'));
+    char file[128] = {}, kind[16] = {};
+    float r = 1.0f, g = 1.0f, b = 1.0f, strength = 1.0f;
+    const int n = std::sscanf(text.c_str(), "%127s %15s %f %f %f %f", file, kind, &r, &g, &b, &strength);
+    if (n < 2 || !parseFileName(file, name)) return false;
+    const std::string k = lower(kind);
+    entry.kind = k == "fire" ? 1 : k == "spark" ? 2 : k == "musou" ? 3 : 0;
+    if (entry.kind == 0) return false;
+    if (n >= 5) { entry.color[0] = r; entry.color[1] = g; entry.color[2] = b; }
+    if (n >= 6) entry.strength = strength;
+    return true;
+}
+
+void GSTextureReplacer::loadEffectLights(const std::filesystem::path &file)
+{
+    std::ifstream in(file);
+    std::string line;
+    int lineNo = 0, bad = 0;
+    while (std::getline(in, line))
+    {
+        ++lineNo;
+        TextureName name;
+        EffectLightEntry entry;
+        if (parseEffectLightLine(line, name, entry))
+            m_effectLights.emplace_back(name, entry);
+        else if (line.find_first_not_of(" \t\r") != std::string::npos && line[line.find_first_not_of(" \t\r")] != '#')
+            ++bad;
+    }
+    std::fprintf(stderr, "[native:lights] %s: %zu effect textures%s\n", file.string().c_str(), m_effectLights.size(),
+                 bad ? " (some lines not understood)" : "");
+}
+
+const GSTextureReplacer::EffectLightEntry *GSTextureReplacer::effectLightNamed(const TextureName &n) const
+{
+    for (const auto &[listed, entry] : m_effectLights)
+        if (listed.tex0Hash == n.tex0Hash && listed.bits == n.bits && (listed.clutHash == 0 || listed.clutHash == n.clutHash) &&
+            listed.regionWidth == n.regionWidth && listed.regionHeight == n.regionHeight)
+            return &entry;
+    return nullptr;
+}
+
+const GSTextureReplacer::EffectLightEntry *GSTextureReplacer::effectLightFor(uint64_t tex0, uint64_t texa, uint64_t clamp)
+{
+    if (m_effectLights.empty()) return nullptr;
+    const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+    const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
+                             m_memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
+    if (m_effectNames.size() > 8192) m_effectNames.clear();
+    EffectName &en = m_effectNames[{tex0, texa, clamp}];
+    if (en.version != version)
+    {
+        en.version = version;
+        TextureName name;
+        en.entry = this->name(tex0, texa, name, nullptr, clamp) ? effectLightNamed(name) : nullptr;
+    }
+    return en.entry;
 }
 
 void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp)

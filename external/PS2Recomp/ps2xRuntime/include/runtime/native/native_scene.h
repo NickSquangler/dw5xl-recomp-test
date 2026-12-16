@@ -165,6 +165,10 @@ namespace ps2x::native
         std::atomic<uint64_t> taaPasses{0}, taaNoHistory{0}, taaMotion[3] = {}, taaDepthSaves{0}, gpuTaaNs{0};
         // issue 111: bloom: pictures copied at a frame's first additive 2D draw, glows added, GPU time of both
         std::atomic<uint64_t> bloomCaptures{0}, bloomPasses{0}, bloomDropped{0}, gpuBloomNs{0};
+        // issue 112: draws with a listed effect texture (fire, spark, musou), the lights they made (draws of one effect
+        // merged), lights left out over the cap, fire draws replaced by a volume, passes run and their GPU time
+        std::atomic<uint64_t> effectDraws[4] = {}, effectLights{0}, effectLightsCapped{0}, fireVolumes{0},
+            fireDrawsSkipped{0}, effectLightPasses{0}, gpuLightsNs{0};
         // Issue 103 step 3, the texture cache: lookups served by a decoded image (hits), textures decoded new (misses)
         // or again after their VRAM pages or palette changed (stale), decode dispatches, and the images kept (entries,
         // bytes); evicted: dropped to stay under the memory budget
@@ -247,6 +251,16 @@ namespace ps2x::native
         // Issue 111: BLOOM 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH (a glow from the frame's additive light effects)
         static int bloom();
         static void setBloom(int level);
+        // Issue 112: EFFECT LIGHTS (fire, hit sparks and musou effects light what is around them) and FIRE LOOK
+        // (0 GAME: the game's flame pictures, 1 NEW: a ray-marched flame volume in their place)
+        static bool effectLights();
+        static void setEffectLights(bool on);
+        static int fireLook();
+        static void setFireLook(int look);
+        static float effectLightStrength();   // PS2X_EFFECT_LIGHT_STRENGTH, default 1
+        // Issue 112 step 3: the effect lights' shadows (traced through the depth), ON by default with EFFECT LIGHTS
+        static bool effectShadows();
+        static void setEffectShadows(bool on);
         static int shadowAngle();
         static void setShadowAngle(int degrees);
         static void setShadowQuality(int quality);
@@ -259,10 +273,10 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 105 (A1): the effect passes' debug view, PS2X_EFFECT_VIEW=ao|gi|depth|normal (dw5xl_gsrender
         // --effect-view): at the frame's first character group the picture gets that pass's own result instead of the
         // passes being applied (0 off, as without the switch: the passes as set). See EffectView.
-        enum class EffectView : int { Off = 0, Occlusion = 1, Bounce = 2, Depth = 3, Normal = 4 };
+        enum class EffectView : int { Off = 0, Occlusion = 1, Bounce = 2, Depth = 3, Normal = 4, Rim = 5 };   // rim: issue 113
         static EffectView effectView();
         static void setEffectView(EffectView view);
-        static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal; anything else: Off
+        static EffectView parseEffectView(const char *name);   // ao|gi|depth|normal|rim; anything else: Off
         static const char *effectViewName(EffectView view);
         // Issue 105 (A3): the strengths of occlusion (how much darker an enclosed pixel gets, default 1.2) and bounce
         // light (how much gathered light is added, default 4); PS2X_AO_STRENGTH / PS2X_GI_STRENGTH, dw5xl_gsrender

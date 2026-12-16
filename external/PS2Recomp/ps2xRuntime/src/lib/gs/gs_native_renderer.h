@@ -171,7 +171,7 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
         // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
         // its own (no group around it: a picture read, a frame's end, a write-back)
-        Vulkan::QueryPoolHandle fx[4];
+        Vulkan::QueryPoolHandle fx[6];   // issue 112: fx[4], fx[5] around the effect lights
         bool effectsOnly = false;
     };
     std::deque<GpuMarks> m_gpuMarks;
@@ -221,8 +221,27 @@ private:
         float ofx = 0, ofy = 0;
         float camera[6] = {};
         int32_t frame[4] = {};       // the scene's rectangle (the character's scissor): the picture covers it
+        // Issue 112: EFFECT LIGHTS / FIRE LOOK NEW this frame, and the frame's effect draws (a listed texture:
+        // fire, spark, musou), those of one effect merged (their screen boxes overlap): the lights and flame volumes
+        bool lights = false, fire = false;
+        struct EffectDraw
+        {
+            int kind = 0;                        // 1 fire, 2 spark, 3 musou
+            float box[4] = {};                   // GS pixels (XYOFFSET taken off): x0, y0, x1, y1
+            double zSum = 0.0;                   // GS Z of the vertices (their average: the effect's depth)
+            uint32_t vertices = 0;
+            float color[3] = {};                 // the list's colour x the draws' vertex colour (sums, per vertex)
+            float alpha = 0.0f;                  // the brightest vertex alpha (0..1, 0x80 = 1)
+            float strength = 1.0f;
+        };
+        std::vector<EffectDraw> effects;
     };
     EffectsFrame m_fx;
+    // issue 112: a draw with a listed effect texture joins the frame's effects (false: not one, or no camera)
+    bool noteEffectDraw(const GSContext &c, const GSDrawState &s, const GSPrimitiveBatch *prims, size_t count,
+                        bool sprite, GSTextureReplacer *textures, int &kind);
+    // issue 112: the frame's effects as native_lights.comp reads them (20 floats each, nearest first); volumes: fires drawn as flames
+    static uint32_t buildEffectLights(const EffectsFrame &fx, std::vector<float> &out, uint32_t &volumes);
     // the passes over that picture (a ParallelGS::GSInterface::NativePass, an Impl::Surface); group: the group's
     // GPU marks when run inside one (else they are timed on their own)
     void runEffects(const void *nativePass, void *surface, GpuMarks *group);

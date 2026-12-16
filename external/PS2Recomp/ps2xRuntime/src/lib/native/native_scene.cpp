@@ -169,6 +169,23 @@ namespace ps2x::native
     namespace { std::atomic<int> g_bloom{0}; }   // issue 111: OFF until the owner has looked
     int Scene::bloom() { return g_bloom.load(std::memory_order_relaxed); }
     void Scene::setBloom(int level) { g_bloom.store(std::clamp(level, 0, 3), std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_effectLights{false}; std::atomic<int> g_fireLook{0}; }   // issue 112: off until judged
+    bool Scene::effectLights() { return g_effectLights.load(std::memory_order_relaxed); }
+    void Scene::setEffectLights(bool on) { g_effectLights.store(on, std::memory_order_relaxed); }
+    int Scene::fireLook() { return g_fireLook.load(std::memory_order_relaxed); }
+    void Scene::setFireLook(int look) { g_fireLook.store(std::clamp(look, 0, 1), std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_effectShadows{true}; }
+    bool Scene::effectShadows() { return g_effectShadows.load(std::memory_order_relaxed); }
+    void Scene::setEffectShadows(bool on) { g_effectShadows.store(on, std::memory_order_relaxed); }
+    float Scene::effectLightStrength()
+    {
+        static const float k = [] {
+            const char *v = std::getenv("PS2X_EFFECT_LIGHT_STRENGTH");
+            const float f = v ? float(std::atof(v)) : 1.0f;
+            return f > 0.0f && f <= 16.0f ? f : 1.0f;
+        }();
+        return k;
+    }
     namespace { std::atomic<int> g_shadowAngle{45}; }   // issue 110 step 2
     int Scene::shadowAngle() { return g_shadowAngle.load(std::memory_order_relaxed); }
     void Scene::setShadowAngle(int degrees) { g_shadowAngle.store(std::clamp(degrees, 0, 90), std::memory_order_relaxed); }
@@ -187,6 +204,7 @@ namespace ps2x::native
         if (v == "gi") return EffectView::Bounce;
         if (v == "depth") return EffectView::Depth;
         if (v == "normal") return EffectView::Normal;
+        if (v == "rim") return EffectView::Rim;   // issue 113: the occlusion only near depth jumps
         return EffectView::Off;
     }
     const char *Scene::effectViewName(EffectView view)
@@ -197,6 +215,7 @@ namespace ps2x::native
         case EffectView::Bounce: return "gi";
         case EffectView::Depth: return "depth";
         case EffectView::Normal: return "normal";
+        case EffectView::Rim: return "rim";
         default: return "off";
         }
     }

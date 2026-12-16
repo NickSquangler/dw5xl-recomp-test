@@ -353,6 +353,11 @@ void install(PS2Runtime &runtime)
         ps2x::native::Scene::setShadowQuality(text == "off" ? 0 : text == "low" ? 1 : text == "high" ? 3 : text == "ultra" ? 4 : 2);
     if (ps2x::settings::loadText("bloom", text))   // issue 111: off, low, medium, high
         ps2x::native::Scene::setBloom(text == "low" ? 1 : text == "medium" ? 2 : text == "high" ? 3 : 0);
+    if (ps2x::settings::loadText("effect_lights", text))   // issue 112: off, on, new_fire
+    {
+        ps2x::native::Scene::setEffectLights(text == "on" || text == "new_fire");
+        ps2x::native::Scene::setFireLook(text == "new_fire" ? 1 : 0);
+    }
     if (ps2x::settings::loadText("shadow_angle", text))   // issue 110 step 2: game, 45, 60
         ps2x::native::Scene::setShadowAngle(text == "game" ? 0 : text == "60" ? 60 : 45);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");

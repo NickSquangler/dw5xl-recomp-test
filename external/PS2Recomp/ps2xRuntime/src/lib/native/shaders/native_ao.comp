@@ -7,7 +7,68 @@
 // DW5XL-DEBUG issue 105 (A1): with a debug view on (registers.view), step 0 only counts (depth and Z range,
 // neighbours with the same Z, normals, occlusion), step 1 writes the view: the occlusion factor (white: none), the
 // view depth (near black to far white over the frame's range) or the normal (x, y, z as 0.5 + 0.5 * n).
+// Issue 113 (2026-12-16): two steps (registers.ao_step). Step 0 works out each pixel's occlusion factor into the second
+// half of the scratch buffer (the first is the bounce light's), with the sample pattern turned by a 4x4 tile of
+// offsets; step 1 averages each pixel's 4x4 neighbours at about its depth (all 16 turns of the pattern, edges kept)
+// and darkens the picture by that. Without it the 12 samples' pattern showed as grain on smooth surfaces (skin).
+// A surface found in front only counts when it lies within the radius of the pixel's depth (not several radii in
+// front): another character standing in front no longer leaves a dark rim.
 #include "native_apply_common.h"
+
+uint factor_index(ivec2 X) { return registers.size.x * registers.size.y + uint(X.y) * registers.size.x + uint(X.x); }
+const float kNoFactor = -1.0;   // no depth or no normal there: not occluded, not averaged in
+
+// step 1: the average of the 4x4 neighbours (-2..+1) at about this pixel's depth
+void smooth_and_apply(ivec2 X)
+{
+	const bool viewing = registers.view != 0u;
+	const float own = uintBitsToFloat(scratch.data[factor_index(X)]);
+	if (own == kNoFactor)
+	{
+		if (viewing && registers.view_step == 1u)
+			imageStore(uColor, X, view_marker(false));
+		return;
+	}
+	const float d = view_depth(gs_z(X));
+	const float tolerance = max(registers.ao_radius * 0.5, d * 0.02);
+	float sum = 0.0, weight = 0.0;
+	for (int y = -2; y <= 1; y++)
+		for (int x = -2; x <= 1; x++)
+		{
+			const ivec2 Y = clamp_pixel(X + ivec2(x, y));
+			const float f = uintBitsToFloat(scratch.data[factor_index(Y)]);
+			if (f == kNoFactor || abs(view_depth(gs_z(Y)) - d) > tolerance)
+				continue;
+			sum += f;
+			weight += 1.0;
+		}
+	const float ao = weight > 0.0 ? sum / weight : own;
+	if (viewing)
+	{
+		if (registers.view_step != 1u)
+			return;
+		if (registers.view == 1u)
+			imageStore(uColor, X, vec4(ao, ao, ao, 1.0));
+		else if (registers.view == 5u)
+		{
+			// DW5XL-DEBUG issue 113: the factor only where the depth jumps by more than the radius within 3 pixels,
+			// pure blue elsewhere (the test uses it as the mask of rims)
+			bool rim = false;
+			for (int y = -3; y <= 3 && !rim; y++)
+				for (int x = -3; x <= 3; x++)
+				{
+					const float e = view_depth(gs_z(clamp_pixel(X + ivec2(x, y))));
+					if (e > 0.0 && abs(e - d) > registers.ao_radius) { rim = true; break; }
+				}
+			imageStore(uColor, X, rim ? vec4(ao, ao, ao, 1.0) : vec4(0.0, 0.0, 1.0, 1.0));
+		}
+		return;
+	}
+	if (ao >= 0.999)
+		return;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(c.rgb * ao, c.a));
+}
 
 vec3 position_at(ivec2 X, out bool ok)
 {
@@ -21,6 +82,12 @@ void main()
 	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(uvec2(X), registers.size)))
 		return;
+	if (registers.ao_step == 1u)
+	{
+		smooth_and_apply(X);
+		return;
+	}
+	scratch.data[factor_index(X)] = floatBitsToUint(kNoFactor);
 	const bool viewing = registers.view != 0u;
 	const bool count = viewing && registers.view_step == 0u, show = viewing && registers.view_step == 1u;
 	if (count)
@@ -89,7 +156,9 @@ void main()
 	}
 	vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
 	vec3 b = cross(n, t);
-	float noise = fract(52.9829189 * fract(0.06711056 * float(X.x) + 0.00583715 * float(X.y)));
+	// the pattern's turn: a 4x4 tile of 16 offsets (step 1's 4x4 average sees each once)
+	const uint kTile[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+	float noise = (float(kTile[(X.y & 3) * 4 + (X.x & 3)]) + 0.5) / 16.0;
 	const int kCount = 12;
 	float occluded = 0.0;
 	uint samples = 0u, noDepth = 0u, hits = 0u;
@@ -109,8 +178,9 @@ void main()
 			noDepth++;
 			continue;
 		}
-		// behind what is drawn there, and that surface near (not a far-away object in front)
-		float range = smoothstep(0.0, 1.0, registers.ao_radius / max(abs(P.z - d), 1e-3));
+		// behind what is drawn there, and that surface near: within the radius of this pixel's depth, fading out to
+		// a radius beyond (issue 113: before, surfaces several radii in front still counted)
+		float range = 1.0 - smoothstep(registers.ao_radius, registers.ao_radius * 2.0, abs(P.z - d));
 		bool behind = d < q.z - registers.ao_radius * 0.05;
 		occluded += behind ? range : 0.0;
 		hits += behind ? 1u : 0u;
@@ -131,14 +201,5 @@ void main()
 				atomicAdd(stats.v[kAoChanged], 1u);
 		}
 	}
-	if (viewing)
-	{
-		if (show && registers.view == 1u)
-			imageStore(uColor, X, vec4(ao, ao, ao, 1.0));
-		return;
-	}
-	if (ao >= 0.999)
-		return;
-	vec4 c = imageLoad(uColor, X);
-	imageStore(uColor, X, vec4(c.rgb * ao, c.a));
+	scratch.data[factor_index(X)] = floatBitsToUint(ao);   // step 1 smooths and applies it
 }

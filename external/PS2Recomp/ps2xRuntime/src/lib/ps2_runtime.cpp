@@ -707,6 +707,14 @@ namespace ps2x_dev
                     std::ofstream o(path);
                     writeThreads(o, runtime);
                 }
+                else if (cmd == "capture")
+                {
+                    // DW5XL-DEBUG issue 112: as F11 (capture_key.h) from the control file, for scripted runs
+                    const uint64_t now = tick;
+                    if (ps2x::capture_key::start(now))
+                        std::fprintf(stderr, "[capture] ctrl: capturing fields %llu..%llu\n", static_cast<unsigned long long>(now + 1u),
+                                     static_cast<unsigned long long>(now + ps2x::capture_key::length()));
+                }
                 else if (cmd == "tick")
                 {
                     std::string path;

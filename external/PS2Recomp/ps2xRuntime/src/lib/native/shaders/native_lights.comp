@@ -1,0 +1,212 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 112 (2026-12-16): light from the game's fire, hit-spark and musou effects over the frame's finished
+// 3D scene, and its flames drawn as volumes (FIRE LOOK NEW). Runs with occlusion and bounce light (native_ao.comp),
+// before the HUD, on the picture and its depth.
+// The renderer found the effects among the frame's draws (their textures are listed in effect_lights.txt) and put
+// one record per effect after the scratch buffer's two picture-sized planes (light_count records of 20 floats):
+//   0..3   view position, radius          4..7   colour x intensity, kind (1 fire, 2 spark, 3 musou)
+//   8..11  half width, half height, seed, 1 = draw a flame volume
+//   12..15 the volume's screen box (GS pixels)    16..19 alpha, view y of screen-down, -, -
+// Light (light_flags 1): each pixel with depth gets, per light within its radius, colour x falloff x facing; the
+// picture's colour stands for the surface's own colour (it is lit by the light in proportion). Shadows (4): a short
+// march from the pixel to the light through the depth (what is drawn in front of that line blocks it).
+// Flames (2): a ray through the pixel crosses the flame's ellipsoid (its drawn size); the march adds glowing animated
+// noise, hottest low in the middle, and stops at the scene's depth (fading there: no hard line at the ground).
+#include "native_apply_common.h"
+
+const uint kFloats = 20u;
+float L(uint i, uint k) { return uintBitsToFloat(scratch.data[registers.size.x * registers.size.y * 2u + i * kFloats + k]); }
+
+vec3 position_at(ivec2 X, out bool ok)
+{
+	float d = view_depth(gs_z(X));
+	ok = d > 0.0;
+	return view_position(gs_position(clamp_pixel(X)), d);
+}
+
+// the surface direction from the neighbours' depth (as native_ao.comp), towards the camera; false: none
+bool normal_at(ivec2 X, vec3 P, out vec3 n)
+{
+	bool okx0, okx1, oky0, oky1;
+	vec3 X0 = position_at(X - ivec2(1, 0), okx0), X1 = position_at(X + ivec2(1, 0), okx1);
+	vec3 Y0 = position_at(X - ivec2(0, 1), oky0), Y1 = position_at(X + ivec2(0, 1), oky1);
+	vec3 dx = (okx1 && (!okx0 || abs(X1.z - P.z) < abs(P.z - X0.z))) ? X1 - P : P - X0;
+	vec3 dy = (oky1 && (!oky0 || abs(Y1.z - P.z) < abs(P.z - Y0.z))) ? Y1 - P : P - Y0;
+	n = cross(dy, dx);
+	if (dot(n, n) < 1e-12)
+		return false;
+	n = normalize(n);
+	if (dot(n, P) > 0.0)
+		n = -n;
+	return true;
+}
+
+vec2 project(vec3 q)
+{
+	return vec2(registers.fx * q.x / q.z + registers.cx - registers.ofx, registers.fy * q.y / q.z + registers.cy - registers.ofy);
+}
+
+// how much of the light at Q reaches P: something drawn in front of the line between them (in the depth) blocks it
+float light_shadow(vec3 P, vec3 Q, float noise)
+{
+	const int kSteps = 10;
+	vec3 d = Q - P;
+	float len = length(d);
+	float thickness = max(len * 0.15, 40.0);
+	float lit = 1.0;
+	for (int i = 1; i <= kSteps; i++)
+	{
+		float t = (float(i) - noise) / float(kSteps + 1) * 0.85;   // not the last part: the flame and its stand themselves
+		vec3 q = P + d * t;
+		if (q.z <= 1.0)
+			continue;
+		float s = view_depth(gs_z(picture_pixel(project(q))));
+		if (s <= 0.0)
+			continue;
+		float front = q.z - s;   // the drawn surface lies this much in front of the line
+		if (front > max(4.0, q.z * 0.004) && front < thickness)
+			lit = min(lit, 1.0 - smoothstep(0.0, 1.0, (thickness - front) / thickness * 3.0));
+	}
+	return lit;
+}
+
+// value noise and its sum over octaves
+float hash13(vec3 p)
+{
+	p = fract(p * 0.1031);
+	p += dot(p, p.zyx + 31.32);
+	return fract((p.x + p.y) * p.z);
+}
+float noise3(vec3 p)
+{
+	vec3 i = floor(p), f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(mix(hash13(i), hash13(i + vec3(1, 0, 0)), f.x), mix(hash13(i + vec3(0, 1, 0)), hash13(i + vec3(1, 1, 0)), f.x), f.y),
+	           mix(mix(hash13(i + vec3(0, 0, 1)), hash13(i + vec3(1, 0, 1)), f.x), mix(hash13(i + vec3(0, 1, 1)), hash13(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p)
+{
+	return 0.5 * noise3(p) + 0.25 * noise3(p * 2.03 + 17.1) + 0.125 * noise3(p * 4.01 + 41.7);
+}
+
+// the flame's colour by heat: dark red, orange, yellow, white
+vec3 heat(float h)
+{
+	h = clamp(h, 0.0, 1.0);
+	vec3 c = mix(vec3(0.35, 0.03, 0.0), vec3(1.0, 0.35, 0.03), smoothstep(0.0, 0.4, h));
+	c = mix(c, vec3(1.0, 0.75, 0.25), smoothstep(0.35, 0.75, h));
+	return mix(c, vec3(1.0, 0.97, 0.85), smoothstep(0.75, 1.0, h));
+}
+
+// one flame: what the ray (from the camera along dir) gathers before reaching the scene at distance tScene
+vec3 flame(uint i, vec3 dir, float tScene)
+{
+	vec3 C = vec3(L(i, 0u), L(i, 1u), L(i, 2u));
+	float hw = L(i, 8u), hh = L(i, 9u), seed = L(i, 10u), alpha = L(i, 16u), down = L(i, 17u);
+	C.y -= 0.25 * hh * down;            // the record holds the light's place (low in the flame): back to its centre
+	vec3 scale = vec3(hw, hh, hw);
+	// the ray in the ellipsoid's unit sphere
+	vec3 o = -C / scale, d = dir / scale;
+	float a = dot(d, d), b = dot(o, d), c = dot(o, o) - 1.0;
+	float disc = b * b - a * c;
+	if (disc <= 0.0)
+		return vec3(0.0);
+	float s = sqrt(disc);
+	float t0 = max((-b - s) / a, 0.0), t1 = (-b + s) / a;
+	float tEnd = min(t1, tScene);
+	if (tEnd <= t0)
+		return vec3(0.0);
+	const int kSteps = 20;
+	float dt = (tEnd - t0) / float(kSteps);
+	float fade = max(hw * 0.6, 1.0);     // soft where the flame meets what is drawn
+	vec3 sum = vec3(0.0);
+	float time = registers.time;
+	for (int k = 0; k < kSteps; k++)
+	{
+		float t = t0 + (float(k) + 0.5) * dt;
+		vec3 q = (dir * t - C) / scale;  // -1..1 in the flame
+		float up = -q.y * down;          // -1 bottom .. 1 top
+		float h01 = clamp(up * 0.5 + 0.5, 0.0, 1.0);
+		// rising, turning noise: the flame licks upwards
+		vec3 np = vec3(q.x * 2.2, up * 1.6 - time * 2.4, q.z * 2.2) + seed;
+		float n = fbm(np + vec3(0.0, 0.0, time * 0.3));
+		float r = length(q.xz) + (n - 0.5) * 0.9 * (0.3 + h01);
+		float width = mix(0.75, 0.08, pow(h01, 0.8)) * smoothstep(0.0, 0.18, h01 + 0.05);
+		float density = smoothstep(width, width * 0.25, r) * smoothstep(1.0, 0.65, h01 + (n - 0.5) * 0.4);
+		if (density <= 0.0)
+			continue;
+		float hot = density * (0.95 - h01 * 0.8) * (0.7 + 0.5 * n);
+		float soft = clamp((tScene - t) / fade, 0.0, 1.0);
+		sum += heat(hot) * density * soft;
+	}
+	return sum * (dt / max(hw, 1.0)) * 0.9 * clamp(alpha * 1.2, 0.4, 1.0);
+}
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
+		return;
+	const uint flags = registers.light_flags;
+	vec2 g = gs_position(X);
+	bool ok;
+	vec3 P = position_at(X, ok);
+	vec4 c = imageLoad(uColor, X);
+	vec3 add = vec3(0.0);
+	if ((flags & 1u) != 0u && ok)
+	{
+		vec3 n;
+		bool hasNormal = normal_at(X, P, n);
+		const uint kTile[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+		float noise = (float(kTile[(X.y & 3) * 4 + (X.x & 3)]) + 0.5) / 16.0;
+		vec3 light = vec3(0.0);
+		for (uint i = 0u; i < registers.light_count; i++)
+		{
+			vec3 Q = vec3(L(i, 0u), L(i, 1u), L(i, 2u));
+			float radius = L(i, 3u);
+			vec3 d = Q - P;
+			float dist2 = dot(d, d);
+			if (dist2 >= radius * radius)
+				continue;
+			vec3 col = vec3(L(i, 4u), L(i, 5u), L(i, 6u));
+			float dist = sqrt(dist2);
+			// a light that reaches walls and people a few metres away: inverse square from a soft core (k: the distance
+			// at which it has halved), cut off smoothly at the radius
+			float k2 = radius * radius * 0.2;
+			float window = 1.0 - dist2 / (radius * radius);
+			float falloff = k2 / (k2 + dist2) * window * window;
+			// near the light: softened (a flame is a body of light, not a point)
+			falloff *= dist2 / (dist2 + radius * radius * 0.002);
+			// the side facing the light only: backs stay dark (a little wrap so edges fade, not cut)
+			float facing = hasNormal ? clamp((dot(n, d / max(dist, 1e-3)) + 0.15) / 1.15, 0.0, 1.0) : 0.5;
+			// fire flickers: two unrelated wobbles and a quick one, each fire its own (seed); sparks and musou flash as drawn
+			if (L(i, 7u) == 1.0)
+			{
+				float t = registers.time, sd = L(i, 10u);
+				float w = 0.55 * sin(t * 7.3 + sd) + 0.3 * sin(t * 13.1 + sd * 1.7) + 0.15 * sin(t * 29.0 + sd * 2.3);
+				falloff *= 0.78 + 0.22 * w;
+			}
+			float lit = (flags & 4u) != 0u ? light_shadow(P, Q, noise) : 1.0;
+			light += col * falloff * facing * lit;
+		}
+		// the picture's colour stands for the surface's own (night scenes are dark: lit in proportion, plus a little
+		// of the light's own colour so near-black surfaces still show it)
+		add += c.rgb * light * 4.0 + light * 0.04;
+	}
+	if ((flags & 2u) != 0u)
+	{
+		vec3 dir = normalize(view_position(g, 1.0));
+		float tScene = ok ? length(P) : 1e30;
+		for (uint i = 0u; i < registers.light_count; i++)
+		{
+			if (L(i, 11u) == 0.0)
+				continue;
+			if (g.x < L(i, 12u) || g.y < L(i, 13u) || g.x > L(i, 14u) || g.y > L(i, 15u))
+				continue;
+			add += flame(i, dir, tScene);
+		}
+	}
+	if (any(greaterThan(add, vec3(0.0))))
+		imageStore(uColor, X, vec4(min(c.rgb + add, vec3(1.0)), c.a));
+}

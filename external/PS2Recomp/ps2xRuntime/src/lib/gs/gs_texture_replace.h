@@ -169,6 +169,22 @@ public:
     bool writeCensus() const;
     void setCensusFolderForTest(std::filesystem::path folder) { m_censusFolder = std::move(folder); }
 
+    // Issue 112: textures/<serial>/effect_lights.txt names the textures the game draws as fire, hit sparks or musou
+    // effects (one per line: <name> fire|spark|musou r g b strength; '#' starts a comment); a draw with one of them
+    // gives light (fire also a volume). Each draw's texture is named as the census does (kept until its memory changes).
+    struct EffectLightEntry
+    {
+        int kind = 0;                        // 1 fire, 2 spark, 3 musou
+        float color[3] = {1.0f, 1.0f, 1.0f};
+        float strength = 1.0f;
+    };
+    bool hasEffectLights() const { return !m_effectLights.empty(); }
+    const EffectLightEntry *effectLightFor(uint64_t tex0, uint64_t texa, uint64_t clamp);
+    static bool parseEffectLightLine(const std::string &line, TextureName &name, EffectLightEntry &entry);
+    void addEffectLightForTest(const TextureName &n, const EffectLightEntry &e) { m_effectLights.emplace_back(n, e); }
+    // the list's entry for a texture of this name (a listed name without a palette serves every palette), or null
+    const EffectLightEntry *effectLightNamed(const TextureName &n) const;
+
     // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
     // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
     bool name(uint64_t tex0, uint64_t texa, TextureName &out, std::vector<uint32_t> *rgba = nullptr, uint64_t clamp = 0) const;
@@ -273,6 +289,16 @@ private:
     std::unordered_map<std::array<uint64_t, 3>, CensusName, CensusKeyHash> m_censusNames;   // TEX0, TEXA, CLAMP
     uint64_t m_censusDraws = 0, m_censusUnnamed = 0;
     std::chrono::steady_clock::time_point m_censusWritten{};
+
+    // Issue 112: the effect-light list and the draws' names (as the census keeps them)
+    void loadEffectLights(const std::filesystem::path &file);
+    std::vector<std::pair<TextureName, EffectLightEntry>> m_effectLights;
+    struct EffectName
+    {
+        uint64_t version = ~0ull;
+        const EffectLightEntry *entry = nullptr;
+    };
+    std::unordered_map<std::array<uint64_t, 3>, EffectName, CensusKeyHash> m_effectNames;   // TEX0, TEXA, CLAMP
 };
 
 } // namespace ps2x::gs

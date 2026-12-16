@@ -131,8 +131,11 @@ struct ApplyPush
     float giRadius, giStrength;
     uint32_t giStep;
     uint32_t view, viewStep;   // DW5XL-DEBUG issue 105: the effect debug view (0 off), native_ao.comp's step
+    uint32_t aoStep;           // issue 113: 0 the occlusion factor into the scratch buffer, 1 smoothed and applied
+    uint32_t lightCount, lightFlags;   // issue 112: effect lights in the scratch buffer; 1 light, 2 flame volumes, 4 shadows
+    float time, lightStrength;         // issue 112: the flames' animation clock (s), unused
 };
-static_assert(sizeof(ApplyPush) == 76, "ApplyPush must match native_apply_common.h");
+static_assert(sizeof(ApplyPush) == 96, "ApplyPush must match native_apply_common.h");
 // DW5XL-DEBUG issue 105 (A1): the effect view's counters (native_apply_common.h kDepthMin ...), uints
 enum ViewStat : uint32_t
 {
@@ -330,7 +333,7 @@ struct NativeRenderer::Draw
 struct NativeRenderer::Impl
 {
     Device &device;
-    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr;
+    Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr;
     Program *texDecode = nullptr;   // issue 103 step 3
     Program *smaaEdge = nullptr, *smaaWeight = nullptr, *smaaBlend = nullptr;   // issue 101 M3
     ImageHandle smaaArea, smaaSearch, smaaEdges, smaaWeights;
@@ -684,6 +687,7 @@ struct NativeRenderer::Impl
         const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
         ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
         gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
+        lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &el));   // issue 112
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
@@ -1793,12 +1797,16 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             buildShadowFrame(c, *mesh, shadows, ao, gi);
         }
         // issue 105 (A2): armed with this frame's camera; the ground pass keeps the shadows only
-        if ((ao || gi) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
+        // issue 112: EFFECT LIGHTS and FIRE LOOK NEW use the same pass (the listed textures need the replacer)
+        const bool effectList = textures && textures->hasEffectLights();
+        const bool lights = effectList && native::Scene::effectLights(), fire = effectList && native::Scene::fireLook() == 1;
+        if ((ao || gi || lights || fire) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
         {
             m_fx = {};
             m_fx.armed = true;
             m_fx.fbp = c.frame.fbp; m_fx.fbw = c.frame.fbw; m_fx.fpsm = c.frame.psm;
             m_fx.ao = ao; m_fx.gi = gi;
+            m_fx.lights = lights; m_fx.fire = fire;
             m_fx.view = int(native::Scene::effectView());
             m_fx.ofx = c.xyoffset.ofx / 16.0f;
             m_fx.ofy = c.xyoffset.ofy / 16.0f;
@@ -2395,6 +2403,18 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             return Add::Flush;
         }
     }
+    // Issue 112: a draw with a listed effect texture (fire, hit spark, musou) into the armed frame's scene joins the
+    // frame's lights; with FIRE LOOK NEW a fire draw is left out (its flame volume is drawn by the effects' pass)
+    if (m_fx.armed && (m_fx.lights || m_fx.fire) && s.prim.tme && !mesh && c.frame.fbp == m_fx.fbp &&
+        c.frame.fbw == m_fx.fbw && fpsm == m_fx.fpsm)
+    {
+        int kind = 0;
+        if (noteEffectDraw(c, s, prims, count, sprite, textures, kind) && kind == 1 && m_fx.fire)
+        {
+            ++native::counters().fireDrawsSkipped;
+            return Add::Ok;
+        }
+    }
     if (m_draws.empty())
     {
         m_target = target;
@@ -2561,9 +2581,10 @@ void NativeRenderer::collectGpuTimes()
             const uint64_t ta = m.fx[a]->get_timestamp_ticks(), tb = m.fx[b]->get_timestamp_ticks();
             return tb > ta ? uint64_t(double(tb - ta) * double(m.period)) : 0;
         };
-        const uint64_t giNs = fxNs(0, 1), aoNs = fxNs(2, 3);
+        const uint64_t giNs = fxNs(0, 1), aoNs = fxNs(2, 3), lightsNs = fxNs(4, 5);   // issue 112: the effect lights
         n.gpuGiNs += giNs;
         n.gpuAoNs += aoNs;
+        n.gpuLightsNs += lightsNs;
         if (m.effectsOnly)
         {
             m_gpuMarks.pop_front();
@@ -2579,7 +2600,7 @@ void NativeRenderer::collectGpuTimes()
         const uint64_t aa = ns(m, 8, 9);   // issue 101 M3: SMAA (before the draws, so inside "before")
         n.gpuNs[0] += load;
         n.gpuNs[1] += shadow;
-        n.gpuNs[2] += before > shadow + giNs + aoNs + aa ? before - shadow - giNs - aoNs - aa : 0;   // shadows on the ground, copies (issue 105: occlusion and bounce light apart; SMAA apart)
+        n.gpuNs[2] += before > shadow + giNs + aoNs + lightsNs + aa ? before - shadow - giNs - aoNs - lightsNs - aa : 0;   // shadows on the ground, copies (issue 105: occlusion and bounce light apart; SMAA apart)
         n.gpuAaNs += aa;
         n.gpuNs[3] += draws;
         n.gpuShadowApplyNs += ns(m, 6, 7);   // issue 106: the shadows on the ground (part of the effects)
@@ -2766,6 +2787,131 @@ void NativeRenderer::collectViewStats(bool wait)
     }
 }
 
+// Issue 112: a draw whose texture effect_lights.txt lists joins the frame's effects; draws of one effect (their screen
+// boxes overlapping: a flame's two triangles, a burst of sparks) become one light
+bool NativeRenderer::noteEffectDraw(const GSContext &c, const GSDrawState &s, const GSPrimitiveBatch *prims, size_t count,
+                                    bool sprite, GSTextureReplacer *textures, int &kind)
+{
+    kind = 0;
+    if (!textures || count == 0) return false;
+    const GSTextureReplacer::EffectLightEntry *e = textures->effectLightFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
+    if (!e) return false;
+    kind = e->kind;
+    EffectsFrame::EffectDraw d;
+    d.kind = kind;
+    d.strength = e->strength;
+    d.box[0] = d.box[1] = 1e30f;
+    d.box[2] = d.box[3] = -1e30f;
+    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+    const uint32_t type = uint32_t(s.prim.type);
+    const size_t per = sprite ? 2u : type == 0u ? 1u : type <= 2u ? 2u : 3u;
+    for (size_t i = 0; i < count; ++i)
+        for (size_t k = 0; k < per; ++k)
+        {
+            const GSVertex &v = prims[i].vertices[k];
+            const float x = v.x - ofx, y = v.y - ofy;
+            d.box[0] = std::min(d.box[0], x); d.box[1] = std::min(d.box[1], y);
+            d.box[2] = std::max(d.box[2], x); d.box[3] = std::max(d.box[3], y);
+            d.zSum += v.z;
+            ++d.vertices;
+            for (int ch = 0; ch < 3; ++ch) d.color[ch] += e->color[ch] * float((&v.r)[ch]) / 128.0f;
+            d.alpha = std::max(d.alpha, std::min(float(v.a) / 128.0f, 1.0f));
+        }
+    ++native::counters().effectDraws[std::clamp(kind, 0, 3)];
+    // the same effect: overlapping boxes (with a quarter of the smaller size to spare)
+    for (EffectsFrame::EffectDraw &o : m_fx.effects)
+    {
+        if (o.kind != kind) continue;
+        const float mx = 0.25f * std::min(o.box[2] - o.box[0], d.box[2] - d.box[0]);
+        const float my = 0.25f * std::min(o.box[3] - o.box[1], d.box[3] - d.box[1]);
+        if (d.box[0] > o.box[2] + mx || o.box[0] > d.box[2] + mx || d.box[1] > o.box[3] + my || o.box[1] > d.box[3] + my)
+            continue;
+        o.box[0] = std::min(o.box[0], d.box[0]); o.box[1] = std::min(o.box[1], d.box[1]);
+        o.box[2] = std::max(o.box[2], d.box[2]); o.box[3] = std::max(o.box[3], d.box[3]);
+        o.zSum += d.zSum;
+        o.vertices += d.vertices;
+        for (int ch = 0; ch < 3; ++ch) o.color[ch] += d.color[ch];
+        o.alpha = std::max(o.alpha, d.alpha);
+        return true;
+    }
+    if (m_fx.effects.size() >= 512u)
+    {
+        ++native::counters().effectLightsCapped;
+        return true;
+    }
+    m_fx.effects.push_back(d);
+    return true;
+}
+
+// Issue 112: the frame's effects as the light pass reads them (native_lights.comp, 20 floats each), nearest first,
+// at most kMaxEffectLights
+namespace {
+constexpr uint32_t kMaxEffectLights = 64, kEffectLightFloats = 20;
+// each kind's light radius per half height of the drawn effect (view units; a soldier is about 180 high), and limits
+struct EffectKindLight { float perHalfHeight, minRadius, maxRadius; };
+constexpr EffectKindLight kEffectKinds[4] = {{0, 0, 0}, {30.0f, 400.0f, 2000.0f}, {5.0f, 200.0f, 1000.0f}, {6.0f, 300.0f, 1800.0f}};
+}
+
+uint32_t NativeRenderer::buildEffectLights(const EffectsFrame &fx, std::vector<float> &out, uint32_t &volumes)
+{
+    struct L { float depth; std::array<float, kEffectLightFloats> f; };
+    std::vector<L> lights;
+    volumes = 0;
+    const float fxc = fx.camera[0], fyc = fx.camera[1], cx = fx.camera[2], cy = fx.camera[3], za = fx.camera[4], zb = fx.camera[5];
+    for (const auto &e : fx.effects)
+    {
+        if (e.vertices == 0 || e.kind < 1 || e.kind > 3) continue;
+        const double z = e.zSum / e.vertices;
+        if (!(z > za + 0.5)) continue;
+        const float D = float(zb / (z - za));
+        if (!(D > 1.0f) || !std::isfinite(D)) continue;
+        const float px = 0.5f * (e.box[0] + e.box[2]), py = 0.5f * (e.box[1] + e.box[3]);
+        const float hw = std::max(0.5f * (e.box[2] - e.box[0]) * D / std::abs(fxc), 1.0f);
+        const float hh = std::max(0.5f * (e.box[3] - e.box[1]) * D / std::abs(fyc), 1.0f);
+        const float down = fyc > 0.0f ? 1.0f : -1.0f;   // view y of screen-down
+        const EffectKindLight &k = kEffectKinds[e.kind];
+        const float radius = std::clamp(k.perHalfHeight * (e.kind == 1 ? hh : std::max(hw, hh)), k.minRadius, k.maxRadius);
+        L l{D, {}};
+        float *f = l.f.data();
+        f[0] = (px + fx.ofx - cx) * D / fxc;
+        f[1] = (py + fx.ofy - cy) * D / fyc + (e.kind == 1 ? 0.25f * hh * down : 0.0f);   // a flame lights from its lower part
+        f[2] = D;
+        f[3] = radius;
+        const float intensity = e.strength * e.alpha * native::Scene::effectLightStrength();
+        for (int ch = 0; ch < 3; ++ch) f[4 + ch] = e.color[ch] / float(e.vertices) * intensity;
+        f[7] = float(e.kind);
+        f[8] = hw; f[9] = hh;
+        f[10] = std::fmod(std::abs(f[0] * 0.0137f + f[2] * 0.0071f), 1.0f) * 97.0f;   // the flame's own pattern
+        f[11] = (fx.fire && e.kind == 1) ? 1.0f : 0.0f;
+        const float mx = 0.35f * (e.box[2] - e.box[0]) + 1.0f, my = 0.35f * (e.box[3] - e.box[1]) + 1.0f;
+        f[12] = e.box[0] - mx; f[13] = e.box[1] - my; f[14] = e.box[2] + mx; f[15] = e.box[3] + my;
+        f[16] = e.alpha;
+        f[17] = down;
+        static const bool trace = std::getenv("PS2X_EFFECT_LIGHT_TRACE") != nullptr;   // DW5XL-DEBUG issue 112
+        if (trace)
+            std::fprintf(stderr, "[effect:light] kind=%d box=%.1f,%.1f-%.1f,%.1f gsz=%.1f za=%.1f zb=%.1f depth=%.1f "
+                         "view=%.1f,%.1f hw=%.1f hh=%.1f radius=%.1f colour=%.2f,%.2f,%.2f alpha=%.2f\n", e.kind,
+                         e.box[0], e.box[1], e.box[2], e.box[3], z, za, zb, D, f[0], f[1], hw, hh, radius,
+                         e.color[0] / e.vertices, e.color[1] / e.vertices, e.color[2] / e.vertices, e.alpha);
+        if (!fx.lights) { f[4] = f[5] = f[6] = 0.0f; }   // FIRE LOOK NEW without EFFECT LIGHTS: volumes only
+        if (!fx.lights && f[11] == 0.0f) continue;
+        lights.push_back(l);
+    }
+    std::sort(lights.begin(), lights.end(), [](const L &a, const L &b) { return a.depth < b.depth; });
+    if (lights.size() > kMaxEffectLights)
+    {
+        native::counters().effectLightsCapped += lights.size() - kMaxEffectLights;
+        lights.resize(kMaxEffectLights);
+    }
+    out.clear();
+    for (const L &l : lights)
+    {
+        out.insert(out.end(), l.f.begin(), l.f.end());
+        if (l.f[11] != 0.0f) ++volumes;
+    }
+    return uint32_t(lights.size());
+}
+
 // Issue 105 (A2): is this picture (an Impl::Surface) the armed frame's scene?
 bool NativeRenderer::effectsSurface(const void *surface) const
 {
@@ -2786,7 +2932,8 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     m_fx = {};
     ++native::counters().effectsAt[std::min<uint32_t>(fx.reason, native::Counters::EffectsAtCount - 1u)];
     if (!s.color || !s.depth) return;
-    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 4u);
+    // the bounce light, then the occlusion factor (issue 113), then the effect lights (issue 112)
+    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
     ApplyPush ap{};
     ap.size[0] = s.W; ap.size[1] = s.H;
     ap.kx = s.kx; ap.ky = s.ky;
@@ -2843,6 +2990,11 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             ap.giStep = 1;
             effect(impl.gi);
         }
+        else if (fx.view == int(native::Scene::EffectView::Occlusion) || fx.view == int(native::Scene::EffectView::Rim))
+        {
+            ap.aoStep = 1;   // the smoothed factor (issue 113)
+            effect(impl.ao);
+        }
         else
             effect(impl.ao);
         BufferCreateInfo rinfo{};
@@ -2860,6 +3012,30 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         m_viewReadbacks.push_back(std::move(rb));
         return;
     }
+    if (fx.lights || fx.fire)
+    {
+        // issue 112: the frame's fire, spark and musou lights over the scene, and the flames drawn as volumes; before
+        // the bounce light and occlusion, so walls the fire lights tint the people near them (owner 2026-12-16)
+        std::vector<float> data;
+        uint32_t volumes = 0;
+        const uint32_t n = buildEffectLights(fx, data, volumes);
+        native::counters().effectLights += n;
+        native::counters().fireVolumes += volumes;
+        if (n != 0)
+        {
+            const VkDeviceSize base = VkDeviceSize(s.W) * s.H * 8u, bytes = data.size() * sizeof(float);
+            std::memcpy(cmd.update_buffer(*impl.scratch, base, bytes), data.data(), size_t(bytes));
+            Impl::barrierAll(cmd);
+            ap.lightCount = n;
+            ap.lightFlags = (fx.lights ? 1u : 0u) | (volumes ? 2u : 0u) | (fx.lights && native::Scene::effectShadows() ? 4u : 0u);
+            ap.time = float(m_frameSeq) / 30.0f;
+            ap.lightStrength = 1.0f;
+            mark(4);
+            effect(impl.lights);
+            mark(5);
+            ++native::counters().effectLightPasses;
+        }
+    }
     if (fx.gi)
     {
         // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
@@ -2875,6 +3051,9 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     {
         // ambient occlusion, from the depth
         mark(2);
+        ap.aoStep = 0;
+        effect(impl.ao);
+        ap.aoStep = 1;   // issue 113: smoothed, then applied
         effect(impl.ao);
         mark(3);
         ++m_stats.aoFrames;

@@ -21,6 +21,9 @@ layout(push_constant) uniform Registers
 	uint gi_step;                       // 0: gather the bounce light into the scratch buffer, 1: add it
 	uint view;                          // DW5XL-DEBUG issue 105: the debug view (0 off; 1 ao, 2 gi, 3 depth, 4 normal)
 	uint view_step;                     // native_ao.comp in a view: 0 measure (counters only), 1 write the view
+	uint ao_step;                       // issue 113: native_ao.comp 0 the factor into the scratch buffer, 1 smooth + apply
+	uint light_count, light_flags;      // issue 112: native_lights.comp: lights in the scratch buffer; 1 light, 2 flames, 4 shadows
+	float time, light_strength;         // issue 112: the flames' clock (seconds), unused
 } registers;
 
 // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): counters of the debug view, filled while a view is on (never read or

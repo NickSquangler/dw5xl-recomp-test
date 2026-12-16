@@ -84,7 +84,7 @@ int main(int argc, char **argv)
     if (argc < 5)
     {
         std::fprintf(stderr, "usage: %s <rec> <cpu|vulkan> <outdir> <tick>[,<tick>...] [--fb fbp,fbw,w,h] "
-                             "[--native] [--filter 0|2|4|8|16] [--effect-view ao|gi|depth|normal] [--ao-strength x] [--gi-strength x] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
+                             "[--native] [--filter 0|2|4|8|16] [--effect-view ao|gi|depth|normal|rim] [--ao-strength x] [--gi-strength x] [--stop-at record] [--skip a-b[,a-b...]]\n", argv[0]);
         return 2;
     }
     try
@@ -155,6 +155,16 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "lights" || key == "effect_shadows" || key == "fire_look")   // issue 112
+                {
+                    const bool on = value == "on" || value == "new";
+                    if (!on && value != "off" && value != "game")
+                        throw std::runtime_error("--set lights=on|off, effect_shadows=on|off, fire_look=game|new");
+                    if (key == "lights") ps2x::native::Scene::setEffectLights(on);
+                    else if (key == "effect_shadows") ps2x::native::Scene::setEffectShadows(on);
+                    else ps2x::native::Scene::setFireLook(on ? 1 : 0);
+                    continue;
+                }
                 if (key == "bloom")   // issue 111: off|low|medium|high
                 {
                     const char *names[4] = {"off", "low", "medium", "high"};
@@ -197,7 +207,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|lights|effect_shadows|fire_look|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -212,7 +222,7 @@ int main(int argc, char **argv)
                 const std::string name = argv[++i];
                 const auto view = ps2x::native::Scene::parseEffectView(name.c_str());
                 if (view == ps2x::native::Scene::EffectView::Off && name != "off")
-                    throw std::runtime_error("--effect-view: ao|gi|depth|normal|off");
+                    throw std::runtime_error("--effect-view: ao|gi|depth|normal|rim|off");
                 ps2x::native::Scene::setEffectView(view);
             }
             else
@@ -481,6 +491,14 @@ int main(int argc, char **argv)
                                         n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
                                         (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
+                        if (n.effectDraws[1].load() || n.effectDraws[2].load() || n.effectDraws[3].load())   // issue 112
+                            std::printf("  effect lights: draws fire/spark/musou %llu/%llu/%llu, lights %llu, capped %llu, flame volumes %llu, "
+                                        "fire draws left out %llu, passes %llu, gpu %.3f ms\n",
+                                        (unsigned long long)n.effectDraws[1].load(), (unsigned long long)n.effectDraws[2].load(),
+                                        (unsigned long long)n.effectDraws[3].load(), (unsigned long long)n.effectLights.load(),
+                                        (unsigned long long)n.effectLightsCapped.load(), (unsigned long long)n.fireVolumes.load(),
+                                        (unsigned long long)n.fireDrawsSkipped.load(), (unsigned long long)n.effectLightPasses.load(),
+                                        n.gpuLightsNs.load() / 1e6);
                         if (n.bloomCaptures.load() || n.bloomPasses.load())   // issue 111
                             std::printf("  bloom: level %d, captures %llu, passes %llu, dropped %llu, gpu %.3f ms\n",
                                         ps2x::native::Scene::bloom(), (unsigned long long)n.bloomCaptures.load(),
