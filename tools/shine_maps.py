@@ -1191,9 +1191,20 @@ def cmd_pbr(args) -> int:
     if args.preview:
         os.makedirs(args.preview, exist_ok=True)
     files = os.listdir(folder)
+    # textures the review turned down (one hash per line, # comments): no .pbr map for them
+    skip = set()
+    skip_file = os.path.join(folder, 'pbr_skip.txt')
+    if os.path.exists(skip_file):
+        for line in open(skip_file, encoding='utf-8'):
+            line = line.split('#')[0].strip()
+            if line:
+                skip.add(line)
     for f in specs:
         name = f[:-len('.spec.png')]
         hashpart = name.split('-')[0]
+        if hashpart in skip:
+            print(f'{name}: in pbr_skip.txt: skipped')
+            continue
         textures = sorted(t for t in files if t.startswith(hashpart + '-') and t.count('-') == 2
                           and t.lower().endswith(('.dds', '.png')) and '.spec.' not in t and '.pbr.' not in t)
         if not textures:
