@@ -289,7 +289,7 @@ static_assert(sizeof(NativeRenderer::Vertex) == 68, "vertex layout");
 // A run of queued draws with the same pipeline state (their GS states differ per vertex).
 struct NativeRenderer::Draw
 {
-    std::vector<Vertex> vertices;
+    uint32_t first = 0, count = 0;   // issue 109 step 7: its vertices in m_vertices (before: a list of its own)
     Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM); bound in the group's array
     bool linear = false;
     uint8_t anisotropy = 0;       // M2: an HD replacement sampled with its mip levels and up to this many taps (0: level 0)
@@ -1027,7 +1027,6 @@ void NativeRenderer::updateShadowAnchor(bool moved, const float motion[3][4])
 
 void NativeRenderer::buildCascades(const native::Batch &mesh, int quality)
 {
-    auto &n = native::counters();
     shadows::Level level = shadows::level(quality);
     // the atlas holds 2 maps per row: never wider than the device allows
     const uint32_t most = m_impl->device.get_gpu_properties().limits.maxImageDimension2D;
@@ -1042,9 +1041,25 @@ void NativeRenderer::buildCascades(const native::Batch &mesh, int quality)
     in.view.x0 = float(m_shadow.frame[0]); in.view.y0 = float(m_shadow.frame[1]);
     in.view.x1 = float(m_shadow.frame[2] + 1); in.view.y1 = float(m_shadow.frame[3] + 1);
     in.anchorToView = m_anchorValid ? m_anchorToView : nullptr;
-    if (!shadows::build(in, level, m_cascades)) return;
-    m_shadow.cascades = m_cascades.count;
+    in.countMissed = gpuTimes();   // the left-out count only feeds [native:shadow] (PS2X_STATS)
+    // Issue 109 step 6: the build runs on a helper thread while this frame's draws are taken; the flush that draws the
+    // maps takes its result (finishCascades). The draws queued meanwhile are told now that there are maps: the same
+    // checks the build makes first. (When none of the casters falls in a map the build finds that later: before, the
+    // frame then had no shadows at all; now its maps are empty, so everything reads as lit -- the same picture.)
+    if (!shadows::canBuild(in, level)) return;
+    m_cascadeQuality = quality;
+    m_cascadeBuilder.start(std::move(m_shadowCasters), in, level);
+    m_shadow.cascades = std::min(level.cascades, shadows::kMaxCascades);
     m_shadow.valid = true;
+}
+
+void NativeRenderer::finishCascades()
+{
+    if (!m_cascadeBuilder.pending()) return;
+    ps2x::waittimes::PhaseScope wait(ps2x::waittimes::ShadowSetup);   // DW5XL-DEBUG issue 109: what the worker waits
+    m_cascadeBuilder.finish(m_cascades, m_shadowCasters);
+    auto &n = native::counters();
+    const int quality = m_cascadeQuality;
     n.shadowLevel = uint32_t(quality);
     n.shadowCascades = uint32_t(m_cascades.count);
     for (int i = 0; i < m_cascades.count; ++i)
@@ -1063,11 +1078,17 @@ void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
     Impl &impl = *m_impl;
     const uint32_t size = m_cascades.size;
     impl.ensureCascadeAtlas(uint32_t(m_cascades.count), size);
+    // issue 109 step 6: every caster once, and each cascade's triangles as numbers into them
     BufferCreateInfo binfo{};
-    binfo.size = m_cascades.vertices.size() * sizeof(float);
+    binfo.size = std::max<size_t>(m_shadowCasters.size(), 4u) * sizeof(float);
     binfo.domain = BufferDomain::Host;
     binfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    BufferHandle casters = impl.device.create_buffer(binfo, m_cascades.vertices.data());
+    BufferHandle casters = impl.device.create_buffer(binfo, m_shadowCasters.empty() ? nullptr : m_shadowCasters.data());
+    BufferCreateInfo iinfo{};
+    iinfo.size = std::max<size_t>(m_cascades.indices.size(), 1u) * sizeof(uint32_t);
+    iinfo.domain = BufferDomain::Host;
+    iinfo.usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    BufferHandle indices = impl.device.create_buffer(iinfo, m_cascades.indices.empty() ? nullptr : m_cascades.indices.data());
     RenderPassInfo rp;
     rp.num_color_attachments = 0;
     rp.depth_stencil = &impl.cascadeAtlas->get_view();
@@ -1088,6 +1109,7 @@ void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
     cmd.set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     cmd.set_vertex_binding(0, *casters, 0, 16);
     cmd.set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
+    cmd.set_index_buffer(*indices, 0, VK_INDEX_TYPE_UINT32);
     for (int i = 0; i < m_cascades.count; ++i)
     {
         const shadows::Cascade &c = m_cascades.cascade[i];
@@ -1096,13 +1118,13 @@ void NativeRenderer::drawCascadeMaps(CommandBuffer &cmd)
         cmd.set_viewport({x, y, float(size), float(size), 0.0f, 1.0f});
         cmd.set_scissor({{int32_t(x), int32_t(y)}, {size, size}});
         cmd.push_constants(c.rows, 0, sizeof(c.rows));
-        cmd.draw(c.triangles * 3u, 1u, c.first * 3u, 0u);
+        cmd.draw_indexed(c.triangles * 3u, 1u, c.first * 3u, 0, 0u);
     }
     cmd.end_render_pass();
     Impl::barrierAll(cmd);
     auto &n = native::counters();
     ++n.shadowMaps;
-    const uint64_t tris = m_cascades.vertices.size() / 12u;
+    const uint64_t tris = m_cascades.indices.size() / 3u;
     if (tris < n.shadowCastersMin.load()) n.shadowCastersMin = tris;
     if (tris > n.shadowCastersMax.load()) n.shadowCastersMax = tris;
 }
@@ -1613,6 +1635,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                                                                                    : n.framesWithMoreRecords)++;
         m_recordsThisFrame = 0;
         traceFrameEnd();   // DW5XL-DEBUG issue 103 step 4
+        finishCascades();   // issue 109 step 6: the casters back from the helper before they are swapped
         m_frameField = m_field;
         if (m_collected)
         {
@@ -1692,6 +1715,20 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
 
     probe.at(ps2x::waittimes::AddTexture);
     Draw d;
+    // issue 109 step 7: the draw's vertices are written straight to the end of the queue's store; every way out
+    // before the draw is queued takes them back
+    struct QueueVertices
+    {
+        std::vector<Vertex> &store;
+        const size_t start;
+        bool kept = false;
+        ~QueueVertices() { if (!kept) store.resize(start); }
+        void reserve(size_t n) { if (store.capacity() < start + n) store.reserve(std::max(start + n, store.capacity() * 2u)); }
+        void push_back(const Vertex &v) { store.push_back(v); }
+        size_t size() const { return store.size() - start; }
+        Vertex *begin() { return store.data() + start; }
+        Vertex *end() { return store.data() + store.size(); }
+    } dv{m_vertices, m_vertices.size()};
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
     if (!d.blend.ok) return refuse(R::RefuseBlend, __LINE__);
     d.alphaPass = s.prim.abe && fpsm == kCT32;
@@ -1979,7 +2016,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
     const bool ps2 = !mesh || usePs2Positions();
-    d.vertices.reserve(count * (quad ? 6u : 3u));
+    dv.reserve(count * (quad ? 6u : 3u));
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
     const auto bound = [&](double x, double y) {
         lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
@@ -2003,7 +2040,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 if (s.prim.fst) { v.stqf[0] = k[0] ? b.u : a.u; v.stqf[1] = k[1] ? b.v : a.v; v.stqf[2] = 1.0f; }
                 else { v.stqf[0] = k[0] ? b.s : a.s; v.stqf[1] = k[1] ? b.t : a.t; v.stqf[2] = b.q; }
                 v.stqf[3] = b.fog / 255.0f;
-                d.vertices.push_back(v);
+                dv.push_back(v);
             }
             {
                 // the pixels it covers (centres inside, top-left rule): exact, so that strips side by side stay apart
@@ -2054,7 +2091,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
                 v.stqf[3] = pv.fog / 255.0f;
                 bound(x, y);
-                d.vertices.push_back(v);
+                dv.push_back(v);
             }
             continue;
         }
@@ -2098,7 +2135,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             else { v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q; }
             v.stqf[3] = pv.fog / 255.0f;
             bound(x, y);
-            d.vertices.push_back(v);
+            dv.push_back(v);
         }
     }
     const int32_t rect[4] = {std::max(lo[0], d.scissor[0]), std::max(lo[1], d.scissor[1]),
@@ -2253,15 +2290,15 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_rect[0] = std::min(m_rect[0], rect[0]); m_rect[1] = std::min(m_rect[1], rect[1]);
         m_rect[2] = std::max(m_rect[2], rect[2]); m_rect[3] = std::max(m_rect[3], rect[3]);
     }
-    m_stats.triangles += d.vertices.size() / 3u;
+    m_stats.triangles += dv.size() / 3u;
     ++m_stats.draws;
     probe.at(ps2x::waittimes::AddCasters);
     if (shadowsOn)
     {
         if (mesh->kind != native::Kind::Terrain)
-            for (const Vertex &v : d.vertices) m_casters.insert(m_casters.end(), v.view, v.view + 4);
+            for (const Vertex &v : dv) m_casters.insert(m_casters.end(), v.view, v.view + 4);
         if (character)
-            for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
+            for (const Vertex &v : dv) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
     probe.at(ps2x::waittimes::AddQueue);
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
@@ -2308,8 +2345,12 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // the draw's state: consecutive equal ones share an entry
     if (m_states.empty() || std::memcmp(&m_states.back(), &st, sizeof(st)) != 0) m_states.push_back(st);
     const float stateIndex = float(m_states.size() - 1u);
-    for (Vertex &v : d.vertices) v.pos[3] = stateIndex;
-    if (!m_draws.empty() && m_draws.back().sameRun(d))
+    for (Vertex &v : dv) v.pos[3] = stateIndex;
+    dv.kept = true;
+    d.first = uint32_t(dv.start);
+    d.count = uint32_t(dv.size());
+    // (the vertices of the queue's draws lie one after the other in m_vertices: the last run ends where these start)
+    if (!m_draws.empty() && m_draws.back().sameRun(d) && m_draws.back().first + m_draws.back().count == d.first)
     {
         Draw &run = m_draws.back();
         if (!run.texture && d.texture)   // the run's sampler: the first HD replacement's
@@ -2318,7 +2359,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             run.linear = d.linear;
             run.anisotropy = d.anisotropy;
         }
-        run.vertices.insert(run.vertices.end(), d.vertices.begin(), d.vertices.end());
+        run.count += d.count;
     }
     else
         m_draws.push_back(std::move(d));
@@ -2804,6 +2845,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_subgroup_size_log2(false, 0, 0);
             cmd.set_specialization_constant_mask(0);
         };
+        finishCascades();   // issue 109 step 6: the helper's cascades (waits only if it has not finished)
         ShadowBlock block{};
         std::memcpy(block.rows, m_shadow.rows, sizeof(block.rows));
         block.params[0] = 0.6f;                         // the ground keeps 60 % of its light in a shadow
@@ -3022,8 +3064,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             const int32_t sx0 = std::max(d.scissor[0], m_rect[0]), sy0 = std::max(d.scissor[1], m_rect[1]);
             const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
             if (sx0 > sx1 || sy0 > sy1) continue;
-            const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
-            std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+            const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
+            std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), m_vertices.data() + d.first, bytes);
             bindShadow();
             if (d.texture && d.anisotropy)
                 cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
@@ -3065,7 +3107,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                     }
                     if (!mask && !(writeZ && !second)) continue;   // nothing to write
                     cmd.set_color_write_mask(mask);
-                    cmd.draw(uint32_t(d.vertices.size()));
+                    cmd.draw(d.count);
                     ++m_stats.drawCalls;
                 }
             };
@@ -3132,8 +3174,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
                 const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
                 if (sx0 > sx1 || sy0 > sy1 || X0 >= X1 || Y0 >= Y1) continue;
-                const VkDeviceSize bytes = d.vertices.size() * sizeof(Vertex);
-                std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), d.vertices.data(), bytes);
+                const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
+                std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), m_vertices.data() + d.first, bytes);
                 bindShadow();
                 if (d.texture && d.anisotropy)
                     cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
@@ -3168,7 +3210,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                         cmd.set_blend_op(lb.op, lb.op);
                     }
                     cmd.set_color_write_mask(colour ? 0xFu : 0u);
-                    cmd.draw(uint32_t(d.vertices.size()));
+                    cmd.draw(d.count);
                     UiLayer::countDrawCall();
                 };
                 if (d.passPart) part(false, true, d.depthWrite);
@@ -3193,6 +3235,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
+    m_vertices.clear();   // issue 109 step 7 (keeps its size)
     m_states.clear();
     m_texPages.reset();
     m_writtenPages.reset();

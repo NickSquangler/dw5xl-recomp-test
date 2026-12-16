@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace
@@ -164,8 +166,13 @@ void addChecks()
     const std::string line = wt::addReport();
     std::printf("nativeadd: %s\n", line.c_str());
     CHECK(line.find("calls=") == 0);
-    CHECK(line.find("setup=0") == std::string::npos);   // the sleeps were counted as setup
-    CHECK(line.find("vertices=0") != std::string::npos);   // nothing after the switch
+    const auto value = [&](const char *key) {
+        const size_t at = line.find(key);
+        return at == std::string::npos ? -1.0 : std::atof(line.c_str() + at + std::strlen(key));
+    };
+    const double setup = value(" setup="), vertices = value(" vertices=");
+    CHECK(setup > 100.0);   // the sleeps were counted as setup
+    CHECK(vertices >= 0.0 && vertices < setup * 0.05);   // next to nothing after the switch (a preemption can add a little)
 }
 } // namespace
 

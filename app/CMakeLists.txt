@@ -336,6 +336,13 @@ if(DW5XL_BUILD_TESTS)
         "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/wait_times.cpp")
     target_include_directories(dw5xl_thread_times_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/include")
     add_test(NAME thread_times COMMAND dw5xl_thread_times_test)
+    # issue 109 step 6: shadow cascades by triangle numbers and on a helper thread, against the issue 106 build
+    find_package(Threads REQUIRED)
+    add_executable(dw5xl_shadow_cascades_test tests/shadow_cascades_test.cpp
+        "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs/gs_native_shadows.cpp")
+    target_include_directories(dw5xl_shadow_cascades_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
+    target_link_libraries(dw5xl_shadow_cascades_test PRIVATE Threads::Threads)
+    add_test(NAME shadow_cascades COMMAND dw5xl_shadow_cascades_test)
     add_executable(dw5xl_menu_assets_test tests/menu_assets_test.cpp)
     add_test(NAME menu_assets COMMAND dw5xl_menu_assets_test)
     add_executable(dw5xl_spu2_render_test tests/spu2_render_test.cpp)

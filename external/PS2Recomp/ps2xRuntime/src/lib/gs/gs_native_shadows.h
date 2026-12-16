@@ -8,8 +8,11 @@
 // slice blended into the next, and a 6 x 6 filtered PCF. This part is the CPU side: the slices, their maps' transforms
 // and the caster triangles each map draws. LOW keeps the single map of issue 101 phase 3 (gs_native_renderer.cpp
 // buildShadowFrame); OFF draws none.
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ps2x::gs::shadows
@@ -45,6 +48,7 @@ struct Input
     // a space fixed in the world, as rows mapping it to view space (rigid, possibly scaled): the light space is built in
     // it and the maps' centres snap to whole texels there. null: view space (correct shadows, edges may crawl on turns)
     const float (*anchorToView)[4] = nullptr;
+    bool countMissed = true;          // count the casters no map took (Result::leftOut, beyond): for PS2X_STATS only
 };
 
 struct Cascade
@@ -53,7 +57,7 @@ struct Cascade
     float start = 0, end = 0;     // the view depths it serves (start: the end of the one before, 0 for the first)
     float texel = 0;              // view units per texel
     float range = 1;              // view units over its depth 0..1
-    uint32_t first = 0, triangles = 0;   // its casters in Result::vertices (triangles)
+    uint32_t first = 0, triangles = 0;   // its casters in Result::indices (triangles: 3 numbers each)
 };
 
 struct Result
@@ -61,13 +65,47 @@ struct Result
     int count = 0;
     uint32_t size = 0;
     Cascade cascade[kMaxCascades];
-    std::vector<float> vertices;      // every cascade's casters one after the other (x y z w)
+    // issue 109 step 6: every cascade's casters one after the other, as vertex numbers into Input::casters (3 per
+    // triangle; drawn from the casters with an index buffer). Before, the triangles were copied here (48 bytes each).
+    std::vector<uint32_t> indices;
     uint64_t casters = 0;             // caster triangles given
     uint64_t leftOut = 0;             // ... in the view up to the last cascade's end and drawn into no map (should be 0)
     uint64_t beyond = 0;              // ... beyond the last cascade's end and drawn into no map
     bool snapped = false;             // centres snapped in a world-fixed space
+    uint64_t buildNs = 0;             // issue 109: how long build() took on the helper thread (Builder only)
 };
 
 // false: nothing to draw (no light, no casters, no camera); out.count is 0 then.
 bool build(const Input &in, const Level &level, Result &out);
+// build()'s checks before its work: false when it would give no maps at all (it can still find no caster in them)
+bool canBuild(const Input &in, const Level &level);
+
+// Issue 109 step 6: build() on a helper thread, so the GS worker does not wait for it. start() takes the casters (they
+// stay with the builder until finish()) and copies everything else the input points to; finish() waits for the build
+// if it is still running, then gives the result and the casters back. One build at a time.
+class Builder
+{
+public:
+    Builder() = default;
+    ~Builder();
+    Builder(const Builder &) = delete;
+    Builder &operator=(const Builder &) = delete;
+    void start(std::vector<float> &&casters, const Input &in, const Level &level);
+    bool pending() const { return m_started; }
+    bool finish(Result &out, std::vector<float> &casters);
+
+private:
+    void run();
+    std::thread m_thread;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_started = false;           // start() called, finish() not yet (GS worker side only)
+    bool m_job = false, m_done = false, m_quit = false;
+    std::vector<float> m_casters;
+    Input m_in;
+    float m_anchor[3][4] = {};
+    Level m_level;
+    Result m_result;
+    bool m_ok = false;
+};
 } // namespace ps2x::gs::shadows

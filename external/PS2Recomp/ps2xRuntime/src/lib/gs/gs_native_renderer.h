@@ -125,6 +125,9 @@ private:
     void buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi);
     std::unique_ptr<Impl> m_impl;
     std::vector<Draw> m_draws;       // runs of draws that share their pipeline state
+    // issue 109 step 7: the queued draws' vertices, one after the other (a run is a range of it); kept between groups
+    // so that it does not grow again from nothing every time
+    std::vector<Vertex> m_vertices;
     std::vector<State> m_states;     // the GS state of each queued draw (consecutive equal ones share an entry)
     std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
@@ -268,6 +271,11 @@ private:
     // by the camera's motion (frames not collected: the frame queue off), else this frame's view (carried along by the
     // camera's motion from then on).
     shadows::Result m_cascades;
+    // issue 109 step 6: m_cascades built on a helper thread from the frame's first character; m_shadowCasters stays with
+    // it until finishCascades() (at the next flush, or the next frame's start)
+    shadows::Builder m_cascadeBuilder;
+    int m_cascadeQuality = 0;
+    void finishCascades();
     float m_anchorToView[3][4] = {};
     bool m_anchorValid = false;
     uint32_t m_anchorKind = 2;   // 0 from the record, 1 moved by the camera's motion, 2 this frame's view
