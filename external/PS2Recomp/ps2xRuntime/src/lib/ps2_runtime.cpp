@@ -18,6 +18,7 @@
 #include "runtime/ps2_profile_markers.h"
 #include "vif1_capture.h"
 #include "ThreadNaming.h"
+#include "runtime/thread_times.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
@@ -776,6 +777,12 @@ namespace ps2x_dev
                          static_cast<unsigned long long>(tick),
                          static_cast<double>(tick - statsTick) / secs,
                          static_cast<double>(statsFlips) / secs);
+            {
+                // DW5XL-DEBUG issue 109: CPU ms per second of each thread (busiest first); ~1000 = that thread limits
+                const std::string threads = ps2x::threadtimes::report();
+                if (!threads.empty())
+                    std::fprintf(stderr, "[threads] tick=%llu %s\n", static_cast<unsigned long long>(tick), threads.c_str());
+            }
             {
                 // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and
                 // since start; a long one is a hitch on the thread that drew (renderer/window), not on "other"

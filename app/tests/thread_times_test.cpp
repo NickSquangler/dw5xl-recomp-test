@@ -1,0 +1,99 @@
+// Issue 109: per-thread CPU time for the [threads] line (runtime/thread_times.h).
+#include "runtime/thread_times.h"
+#include "ThreadNaming.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+
+namespace
+{
+int g_failures = 0;
+#define CHECK(cond)                                                                      \
+    do                                                                                   \
+    {                                                                                    \
+        if (!(cond))                                                                     \
+        {                                                                                \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+            ++g_failures;                                                                \
+        }                                                                                \
+    } while (0)
+
+using namespace ps2x::threadtimes;
+
+const Busy *find(const std::vector<Busy> &list, const std::string &name)
+{
+    for (const Busy &b : list)
+        if (b.name == name) return &b;
+    return nullptr;
+}
+
+// The arithmetic on made-up snapshots: deltas, a new thread from zero, an ended thread left out, order, the line.
+void arithmeticChecks()
+{
+    const std::vector<Thread> before = {{1, "GameThread", 1000000000ull}, {2, "", 5000000ull}, {3, "gone", 7ull}};
+    const std::vector<Thread> after = {{1, "GameThread", 1900000000ull}, {2, "", 25000000ull}, {4, "gs-worker", 400000000ull}};
+    const std::vector<Busy> list = busy(before, after, 1000000000ull);   // one second
+    CHECK(list.size() == 3u);
+    CHECK(list.size() == 3u && list[0].name == "GameThread" && std::fabs(list[0].msPerSecond - 900.0) < 1e-6);
+    CHECK(list.size() == 3u && list[1].name == "gs-worker" && std::fabs(list[1].msPerSecond - 400.0) < 1e-6);
+    CHECK(list.size() == 3u && list[2].name == "tid2" && std::fabs(list[2].msPerSecond - 20.0) < 1e-6);
+    CHECK(find(list, "gone") == nullptr);
+    const std::vector<Busy> half = busy(before, after, 500000000ull);    // half a second: twice the rate
+    CHECK(!half.empty() && std::fabs(half[0].msPerSecond - 1800.0) < 1e-6);
+    const std::string line = format(list, 2);
+    std::printf("format: %s\n", line.c_str());
+    CHECK(line == "GameThread=900 gs-worker=400 | other 1 threads=20 | process=1320 ms CPU per s");
+    CHECK(busy(before, after, 0).empty());
+}
+
+// The operating system's numbers: a named thread that spins shows up busy, a named sleeping one idle.
+void liveChecks()
+{
+    std::atomic<bool> stop{false};
+    std::atomic<int> ready{0};
+    std::thread spinner([&] {
+        ThreadNaming::SetCurrentThreadName("tt-spin");
+        ++ready;
+        volatile uint64_t x = 0;
+        while (!stop.load(std::memory_order_relaxed)) x = x + 1;
+    });
+    std::thread sleeper([&] {
+        ThreadNaming::SetCurrentThreadName("tt-sleep");
+        ++ready;
+        while (!stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    while (ready.load() < 2) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // names set before the first snapshot
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<Thread> a = snapshot();
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    const std::vector<Thread> b = snapshot();
+    const auto wall = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    stop = true;
+    spinner.join();
+    sleeper.join();
+    const std::vector<Busy> list = busy(a, b, wall);
+    std::printf("live: %s\n", format(list, 4).c_str());
+    CHECK(b.size() >= 3u);   // main, spinner, sleeper
+    const Busy *spin = find(list, "tt-spin");
+    const Busy *idle = find(list, "tt-sleep");
+    CHECK(spin != nullptr && spin->msPerSecond > 300.0 && spin->msPerSecond < 1100.0);
+    CHECK(idle != nullptr && idle->msPerSecond < 100.0);
+    CHECK(report().empty());     // first call: nothing to compare with yet
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const std::string second = report();
+    std::printf("report: %s\n", second.c_str());
+    CHECK(second.find("main=") != std::string::npos);   // the calling thread is labelled main
+}
+} // namespace
+
+int main()
+{
+    arithmeticChecks();
+    liveChecks();
+    std::printf("%s\n", g_failures ? "FAIL" : "PASS");
+    return g_failures ? 1 : 0;
+}
