@@ -62,6 +62,7 @@ enum Phase : unsigned
     PgsDraw,          // paraLLEl-GS: draws it was handed
     PgsFlush,         // paraLLEl-GS: flushing its work to the GPU
     Present,          // field scanouts and pictures for the window
+    ShadowSetup,      // new renderer, once a frame at its first character: casters moved, shadow cascades fitted
     PhaseCount
 };
 
@@ -84,6 +85,44 @@ private:
 
 // "phase=ms ..." per second of wall time since the last call ("" on the first call).
 std::string phaseReport();
+
+// The new renderer's draw intake (NativeRenderer::addPrims, issue 109), step by step. It runs ~600,000 times a second
+// in battle, so only 1 call in kAddSample is timed (two clock reads per step would cost more than the steps); the
+// [nativeadd] line scales the sampled time up.
+enum AddStep : unsigned
+{
+    AddSetup,      // checks of the state, frame start, game frame records, shadow frame set-up
+    AddTexture,    // texture: register decoding, picture / HD replacement lookup, the pages it reads, texture cache
+    AddLight,      // flags, lighting, shine maps
+    AddVertices,   // converting the vertices
+    AddOrder,      // whether the queue must be drawn first (pages read/written, write-backs, effects, TAA, UI layer)
+    AddCasters,    // shadow casters: the draw's view positions kept for the next frame's shadow map
+    AddQueue,      // appending: pages written, state dedup, joining the last run
+    AddStepCount
+};
+constexpr unsigned kAddSample = 16;
+
+class AddProbe
+{
+public:
+    AddProbe();
+    ~AddProbe();
+    AddProbe(const AddProbe &) = delete;
+    AddProbe &operator=(const AddProbe &) = delete;
+    void at(AddStep next)   // the step before ends here
+    {
+        if (m_on) switchTo(next);
+    }
+
+private:
+    void switchTo(AddStep next);
+    bool m_on;
+    AddStep m_step = AddSetup;
+    std::chrono::steady_clock::time_point m_start;
+};
+
+// "calls=N/s setup=ms ... perCall=ns" per second since the last call ("" on the first call).
+std::string addReport();
 
 // For the stats loop: "site=ms ..." in ms per second of wall time since the last call, every site
 // ("" on the first call).

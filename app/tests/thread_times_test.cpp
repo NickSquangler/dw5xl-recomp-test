@@ -150,6 +150,23 @@ void phaseChecks()
     std::printf("gsphases: %s\n", line.c_str());
     CHECK(line.find("packet=0") != std::string::npos && line.find("sum=") != std::string::npos);
 }
+// The intake probe times 1 call in kAddSample and attributes each step's time to it.
+void addChecks()
+{
+    namespace wt = ps2x::waittimes;
+    wt::addReport();
+    for (unsigned i = 0; i < wt::kAddSample * 4; ++i)
+    {
+        wt::AddProbe probe;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        probe.at(wt::AddVertices);
+    }
+    const std::string line = wt::addReport();
+    std::printf("nativeadd: %s\n", line.c_str());
+    CHECK(line.find("calls=") == 0);
+    CHECK(line.find("setup=0") == std::string::npos);   // the sleeps were counted as setup
+    CHECK(line.find("vertices=0") != std::string::npos);   // nothing after the switch
+}
 } // namespace
 
 int main()
@@ -158,6 +175,7 @@ int main()
     liveChecks();
     waitChecks();
     phaseChecks();
+    addChecks();
     std::printf("%s\n", g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;
 }

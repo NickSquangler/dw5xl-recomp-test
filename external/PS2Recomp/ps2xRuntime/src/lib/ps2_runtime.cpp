@@ -789,6 +789,9 @@ namespace ps2x_dev
                 const std::string phases = ps2x::waittimes::phaseReport();
                 if (!phases.empty())
                     std::fprintf(stderr, "[gsphases] tick=%llu %s\n", static_cast<unsigned long long>(tick), phases.c_str());
+                const std::string adds = ps2x::waittimes::addReport();
+                if (!adds.empty())
+                    std::fprintf(stderr, "[nativeadd] tick=%llu %s\n", static_cast<unsigned long long>(tick), adds.c_str());
             }
             {
                 // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and

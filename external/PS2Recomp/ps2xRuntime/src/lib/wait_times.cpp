@@ -43,7 +43,7 @@ const char *name(Phase phase)
 {
     static const char *const names[PhaseCount] = {"packet",   "call",       "nativeAdd", "nativeFlush",
                                                   "nativeWriteBack", "texMemory", "pgsRegisters", "pgsUpload",
-                                                  "pgsDraw",  "pgsFlush",   "present"};
+                                                  "pgsDraw",  "pgsFlush",   "present", "shadowSetup"};
     return phase < PhaseCount ? names[phase] : "?";
 }
 
@@ -91,6 +91,68 @@ std::string phaseReport()
         if (!line.empty()) line += buf;
     }
     last = current;
+    lastAt = now;
+    return line;
+}
+
+namespace
+{
+std::array<std::atomic<uint64_t>, AddStepCount> g_addNs{};
+std::atomic<uint64_t> g_addCalls{0};
+thread_local unsigned t_addCounter = 0;
+} // namespace
+
+AddProbe::AddProbe() : m_on((t_addCounter++ % kAddSample) == 0)
+{
+    g_addCalls.fetch_add(1, std::memory_order_relaxed);
+    if (m_on) m_start = std::chrono::steady_clock::now();
+}
+
+AddProbe::~AddProbe()
+{
+    if (m_on) switchTo(AddSetup);
+}
+
+void AddProbe::switchTo(AddStep next)
+{
+    const auto now = std::chrono::steady_clock::now();
+    g_addNs[m_step].fetch_add(since(m_start, now), std::memory_order_relaxed);
+    m_start = now;
+    m_step = next;
+}
+
+std::string addReport()
+{
+    static const char *const names[AddStepCount] = {"setup", "texture", "light", "vertices", "order", "casters", "queue"};
+    static std::array<uint64_t, AddStepCount> last{};
+    static uint64_t lastCalls = 0;
+    static std::chrono::steady_clock::time_point lastAt{};
+    const auto now = std::chrono::steady_clock::now();
+    std::array<uint64_t, AddStepCount> current{};
+    for (unsigned i = 0; i < AddStepCount; ++i) current[i] = g_addNs[i].load(std::memory_order_relaxed);
+    const uint64_t calls = g_addCalls.load(std::memory_order_relaxed);
+    std::string line;
+    if (lastAt != std::chrono::steady_clock::time_point{})
+    {
+        const double wallNs = static_cast<double>(since(lastAt, now));
+        const double perSecond = wallNs > 0 ? 1e9 / wallNs : 0.0;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "calls=%.0f/s", double(calls - lastCalls) * perSecond);
+        line = buf;
+        double sumNs = 0;
+        for (unsigned i = 0; i < AddStepCount; ++i)
+        {
+            const double ns = double(current[i] - last[i]) * kAddSample;   // scaled up from the sampled calls
+            sumNs += ns;
+            std::snprintf(buf, sizeof(buf), " %s=%.0f", names[i], ns / 1e6 * perSecond);
+            line += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " | sum=%.0f ms per s, perCall=%.0f ns (1 call in %u timed)",
+                      sumNs / 1e6 * perSecond, calls > lastCalls ? sumNs / double(calls - lastCalls) : 0.0, kAddSample);
+        line += buf;
+    }
+    last = current;
+    lastCalls = calls;
     lastAt = now;
     return line;
 }

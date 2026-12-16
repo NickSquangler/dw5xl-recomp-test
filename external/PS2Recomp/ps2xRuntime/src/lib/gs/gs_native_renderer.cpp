@@ -2,6 +2,7 @@
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "gs_native_renderer.h"
 #include "gs_scene_phase.h"
+#include "runtime/wait_times.h"
 #include "gs_native_taa.h"
 #include "gs_texture_replace.h"
 #include "gs_ui_layer.h"
@@ -1483,6 +1484,7 @@ static bool spriteAligned(const GSPrimitiveBatch *prims, size_t count, bool line
 NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
                                              const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
 {
+    ps2x::waittimes::AddProbe probe;   // DW5XL-DEBUG issue 109: the intake's steps, sampled
     using R = native::Counters::Refusal;
     const auto refuse = [&](R reason, int line) {
         ++m_stats.refused;
@@ -1662,7 +1664,10 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_frameBuilt = true;
         if (m_sceneFbp != c.frame.fbp) m_sceneClears = false;   // another scene buffer: not yet seen cleared
         m_sceneFbp = c.frame.fbp;
-        buildShadowFrame(c, *mesh, shadows, ao, gi);
+        {
+            ps2x::waittimes::PhaseScope shadowScope(ps2x::waittimes::ShadowSetup);   // DW5XL-DEBUG issue 109
+            buildShadowFrame(c, *mesh, shadows, ao, gi);
+        }
         // issue 105 (A2): armed with this frame's camera; the ground pass keeps the shadows only
         if ((ao || gi) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
         {
@@ -1685,6 +1690,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         std::memcpy(m_light, mesh->light, sizeof(m_light));
     }
 
+    probe.at(ps2x::waittimes::AddTexture);
     Draw d;
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
     if (!d.blend.ok) return refuse(R::RefuseBlend, __LINE__);
@@ -1911,6 +1917,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             }
         }
     }
+    probe.at(ps2x::waittimes::AddLight);
     if (s.prim.fge) flags |= 1u << 4;
     if (ate) flags |= (1u << 6) | (atst << 7);
     if (c.fba & 1u) flags |= 1u << 10;
@@ -1963,6 +1970,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     st.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
     st.fogColor = uint32_t(s.fogR) | (uint32_t(s.fogG) << 8) | (uint32_t(s.fogB) << 16);
 
+    probe.at(ps2x::waittimes::AddVertices);
     // Vertices: positions from the 3D mesh (the projection the program uses) or the GS's own, everything else from
     // the GS vertices.
     // M1: above PS2 resolution the picture is shown whole each field (no interlacing), so the half-line shift between
@@ -2096,6 +2104,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const int32_t rect[4] = {std::max(lo[0], d.scissor[0]), std::max(lo[1], d.scissor[1]),
                              std::min(hi[0], d.scissor[2]), std::min(hi[1], d.scissor[3])};
     if (rect[0] > rect[2] || rect[1] > rect[3]) return Add::Ok;   // off screen: nothing to draw
+    probe.at(ps2x::waittimes::AddOrder);
 
     // Issue 105 (A2): the 3D scene of the armed frame is over: its occlusion and bounce light run now. At the HUD's
     // first draw into it (gs_scene_phase.h): at the start of that draw's group, so the HUD goes over them; at a draw
@@ -2246,6 +2255,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     }
     m_stats.triangles += d.vertices.size() / 3u;
     ++m_stats.draws;
+    probe.at(ps2x::waittimes::AddCasters);
     if (shadowsOn)
     {
         if (mesh->kind != native::Kind::Terrain)
@@ -2253,6 +2263,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (character)
             for (const Vertex &v : d.vertices) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
+    probe.at(ps2x::waittimes::AddQueue);
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
     // Issue 101 M3: 3D (a decoded mesh, or triangles with perspective texture coordinates) changing the colour
     if ((mesh || (!quad && !s.prim.fst)) && d.blend.writeColor &&
