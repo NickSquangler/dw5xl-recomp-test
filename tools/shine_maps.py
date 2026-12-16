@@ -35,7 +35,7 @@ import sys
 import zlib
 from dataclasses import dataclass, field
 
-TOOL_VERSION = 1
+TOOL_VERSION = 2   # 2: face block (issue 118)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Materials: (shine, sharpness) from 0 to 1. The map stores round(255 x value): red = shine (0 adds nothing; the
@@ -308,11 +308,10 @@ def _dist(p, q) -> float:
     return math.sqrt((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2)
 
 
-def atlas_cells(img: Image, mask: list, step: float = 12.0, share: float = 0.55, min_cell: int = 8,
-                min_seam: int = 16) -> list:
-    """Cuts the sheet as an atlas packer stacks it: a straight line across a rectangle where, on most of its
-    length, the colour steps (a jump larger by `step` than the texture's own pixel-to-pixel changes beside it)
-    or opaque meets cut-out, splits it; recursively. Returns a cell number per pixel and the shorter seams (barriers, below)."""
+def seam_sums(img: Image, mask: list, step: float = 12.0) -> tuple:
+    """Atlas seams as prefix sums: vpre[x][y] counts the colour jumps between columns x-1 and x in rows 0..y-1,
+    hpre[y][x] those between rows y-1 and y in columns 0..x-1 (a jump: larger by `step` than the texture's own
+    pixel-to-pixel changes beside it, or opaque meeting cut-out)."""
     w, h, px = img.w, img.h, img.px
 
     def d(i, j) -> float:
@@ -347,6 +346,16 @@ def atlas_cells(img: Image, mask: list, step: float = 12.0, share: float = 0.55,
             acc += jump((y - 2) * w + x if y >= 2 else None, (y - 1) * w + x, y * w + x,
                         (y + 1) * w + x if y + 1 < h else None)
             row[x + 1] = acc
+    return vpre, hpre
+
+
+def atlas_cells(img: Image, mask: list, step: float = 12.0, share: float = 0.55, min_cell: int = 8,
+                min_seam: int = 16, sums=None) -> list:
+    """Cuts the sheet as an atlas packer stacks it: a straight line across a rectangle where, on most of its
+    length, the colour steps (seam_sums) or opaque meets cut-out, splits it; recursively. Returns a cell number per
+    pixel and the shorter seams (barriers, below)."""
+    w, h = img.w, img.h
+    vpre, hpre = sums if sums is not None else seam_sums(img, mask, step)
 
     cells = [0] * (w * h)
     count = [0]
@@ -512,6 +521,51 @@ def segment(img: Image, k: float = 600.0, min_size: int = 0):
                     break
             roots[i] = best if best is not None else -1
     return renumber(roots), (cells, vbar, hbar)
+
+
+def skin_coloured(p) -> bool:
+    """Painted skin, lit or in shade: pink to yellow-brown or nearly grey (pale and grey-lit faces), not black."""
+    hue, sat, val = rgb_to_hsv(p[0], p[1], p[2])
+    return (hue <= 45.0 or hue >= 340.0 or sat < 0.12) and sat <= 0.8 and val >= 0.2
+
+
+def face_box(img: Image, mask: list, sums, min_score: float = 0.6, min_skin: float = 0.3, min_warm: float = 0.2):
+    """DW5's character atlases start with the face: a block in the top-left corner (with the hair around it),
+    the eye cell beside it. Returns (x, y, w, h) of that block, or None: the largest corner rectangle with strong
+    atlas seams as its right and bottom edges (each at least min_score of its length; the most of score x square
+    root of the area: a hair strip above the face is a cell of its own, the face block is bigger), between a sixth and
+    three-fifths of the width wide, holding at least min_skin skin-coloured pixels. Colour rules cannot tell
+    painted skin from bronze (the reviewed maps of issue 108 overlap), the layout can."""
+    w, h = img.w, img.h
+    vpre, hpre = sums
+    best = None
+    for x1 in range(max(8, w // 6), min(w - 4, w * 3 // 5) + 1):
+        for y1 in range(max(8, w // 6), min(h - 4, w * 3 // 5) + 1):
+            sv = (vpre[x1][y1] - vpre[x1][0]) / y1
+            sh = (hpre[y1][x1] - hpre[y1][0]) / x1
+            score = min(sv, sh)
+            if score >= min_score:
+                value = score * math.sqrt(x1 * y1)
+                if best is None or value > best[0] + 1e-9:
+                    best = (value, x1, y1)
+    if best is None:
+        return None
+    _, x1, y1 = best
+    opaque = skin = warm = 0
+    for y in range(y1):
+        row = y * w
+        for x in range(x1):
+            if mask[row + x]:
+                p = img.px[row + x]
+                opaque += 1
+                if skin_coloured(p):
+                    skin += 1
+                    hue, sat, _ = rgb_to_hsv(p[0], p[1], p[2])
+                    warm += (hue <= 45.0 or hue >= 340.0) and sat >= 0.08
+    # grey-lit faces count as skin, but a grey corner (a helmet, a steel plate) is no face: some warmth is needed
+    if opaque == 0 or skin < min_skin * x1 * y1 or warm < min_warm * x1 * y1:
+        return None
+    return 0, 0, x1, y1
 
 
 def renumber(roots: list) -> list:
@@ -757,7 +811,7 @@ def classify(it: Island) -> None:
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Review files.
-def write_review(path: str, image: str, source: str, img: Image, islands: list) -> None:
+def write_review(path: str, image: str, source: str, img: Image, islands: list, rects: list = ()) -> None:
     unsure = [it.id for it in islands if it.confidence < UNSURE]
     lines = [
         f'# shine_maps.py review file (issue 108), tool version {TOOL_VERSION}',
@@ -778,6 +832,9 @@ def write_review(path: str, image: str, source: str, img: Image, islands: list) 
                      f'{it.pixels:<7d} #{it.colour[0]:02x}{it.colour[1]:02x}{it.colour[2]:02x} {it.hue:4.0f} '
                      f'{it.sat:5.2f} {it.val:5.2f} {it.contrast:5.2f} {it.detail:6.3f} {it.glints:6.3f} {it.trim:5.3f} '
                      f'{it.second}')
+    for x, y, rw, rh, m in rects:
+        lines.append(f'rect {x} {y} {rw} {rh} {m}   # face block (DW5 atlas layout: the face is the top-left cell); '
+                     'delete the line if it is not a face')
     with open(path, 'w', encoding='utf-8', newline='\n') as f:
         f.write('\n'.join(lines) + '\n')
 
@@ -994,6 +1051,45 @@ def cmd_census(args) -> int:
     return 0
 
 
+METALS = ('steel', 'gold', 'bronze')
+
+
+def propose_face(img: Image, labels: list, islands: list) -> list:
+    """The face block (face_box) as a proposed "rect ... skin" line, and islands elsewhere guessed as metal whose
+    colour is close to the face's skin marked unsure with skin second (arms, chests: check them first). Returns
+    the review's rects."""
+    mask = opaque_mask(img)
+    look = perceptual(img)
+    box = face_box(img, mask, seam_sums(look, mask))
+    if box is None:
+        return []
+    bx, by, bw, bh = box
+    n, acc = 0, [0.0, 0.0, 0.0]
+    for y in range(by, by + bh):
+        for x in range(bx, bx + bw):
+            p = img.px[y * img.w + x]
+            if mask[y * img.w + x] and skin_coloured(p):
+                n += 1
+                for c in range(3):
+                    acc[c] += look.px[y * img.w + x][c]
+    face = tuple(a / max(1, n) for a in acc)
+    lut = [255.0 * math.sqrt(v / 255.0) for v in range(256)]
+    for it in islands:
+        if base_material(it.material) not in METALS:
+            continue
+        ox = max(0, min(it.x1 + 1, bx + bw) - max(it.x0, bx))
+        oy = max(0, min(it.y1 + 1, by + bh) - max(it.y0, by))
+        if ox * oy * 2 > (it.x1 - it.x0 + 1) * (it.y1 - it.y0 + 1):
+            continue   # mostly inside the block: the rect paints it
+        if _dist(tuple(lut[c] for c in it.colour), face) < SKIN_GAP:
+            it.confidence = min(it.confidence, 0.2)
+            it.second = 'skin'
+    return [(bx, by, bw, bh, 'skin')]
+
+
+SKIN_GAP = 25.0   # perceptual colour distance of an island to the face's skin that makes a metal guess unsure
+
+
 def propose_islands(img: Image, k: float = 600.0):
     """Islands with their proposed materials, and the label per pixel."""
     labels, cuts = segment(img, k=k)
@@ -1015,21 +1111,24 @@ def propose_one(path: str, out: str, max_size: int, k: float) -> Island:
     image = image_name(path)
     img = load_image(path, max_size)
     islands, labels = propose_islands(img, k)
+    rects = propose_face(img, labels, islands)
     os.makedirs(out, exist_ok=True)
-    write_review(os.path.join(out, image + '.review.txt'), image, path, img, islands)
+    write_review(os.path.join(out, image + '.review.txt'), image, path, img, islands, rects)
     gold = gold_pixels(img, labels, islands)
     write_labels(os.path.join(out, image + '.islands.png'), img.w, img.h, labels, gold)
-    per_pixel = paint(img.w, img.h, labels, {it.id: it.material for it in islands}, [], gold)
+    per_pixel = paint(img.w, img.h, labels, {it.id: it.material for it in islands}, rects, gold)
     unsure = {it.id for it in islands if it.confidence < UNSURE}
     preview(os.path.join(out, image + '.preview.png'), image, img, labels, islands, per_pixel, unsure)
     with open(os.path.join(out, image + '.source.txt'), 'w', encoding='utf-8') as f:
         f.write(os.path.abspath(path) + '\n')
     counts = {}
-    for it in islands:
-        counts[it.material] = counts.get(it.material, 0) + it.pixels
+    for m in per_pixel:
+        if m is not None:
+            counts[m] = counts.get(m, 0) + 1
     total = sum(counts.values()) or 1
     mix = ', '.join(f'{m} {100 * c // total}%' for m, c in sorted(counts.items(), key=lambda kv: -kv[1]))
-    print(f'{image}: {img.w}x{img.h}, {len(islands)} islands ({len(unsure)} unsure): {mix}')
+    face = f', face block {rects[0][2]}x{rects[0][3]}' if rects else ', no face block'
+    print(f'{image}: {img.w}x{img.h}, {len(islands)} islands ({len(unsure)} unsure){face}: {mix}')
     return islands
 
 

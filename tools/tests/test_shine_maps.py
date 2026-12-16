@@ -172,6 +172,49 @@ except ImportError:
 
 
 @unittest.skipUnless(PilImage, 'Pillow is not installed')
+def face_atlas(face=(200, 150, 120), seed=118):
+    """A DW5-style atlas: a 48 x 48 block in the top-left corner (the face) beside bronze-coloured plates of
+    nearly the same colour, which the colour rules alone call metal."""
+    rnd = random.Random(seed)
+    w, h = 128, 160
+    px = []
+    for y in range(h):
+        for x in range(w):
+            if x < 48 and y < 48:
+                base, noise = face, 3
+            else:
+                base, noise = (150, 105, 70), 22
+            d = rnd.randint(-noise, noise)
+            px.append(tuple(max(0, min(255, v + d)) for v in base) + (128,))
+    return sm.Image(w, h, px)
+
+
+class FaceBlockTest(unittest.TestCase):
+    """Issue 118: the face block of DW5's atlases is proposed as skin, not as the armour around it."""
+
+    def box(self, img):
+        mask = sm.opaque_mask(img)
+        return sm.face_box(img, mask, sm.seam_sums(sm.perceptual(img), mask))
+
+    def test_face_block_found(self):
+        self.assertEqual(self.box(face_atlas()), (0, 0, 48, 48))
+
+    def test_grey_corner_is_no_face(self):
+        self.assertIsNone(self.box(face_atlas(face=(130, 130, 135))))   # a steel plate in the corner
+        self.assertIsNone(self.box(synthetic_atlas()))                  # issue 108's atlas: steel top-left
+
+    def test_proposal_paints_the_block_skin(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'aa-bb-00002613.png')
+            save(face_atlas(), path)
+            sm.propose_one(path, d, 512, 600.0)
+            review = sm.read_review(os.path.join(d, 'aa-00002613.review.txt'))
+            self.assertEqual(review.rects, [(0, 0, 48, 48, 'skin')])
+            w, h, labels, gold = sm.read_labels(os.path.join(d, 'aa-00002613.islands.png'))
+            per_pixel = sm.paint(w, h, labels, review.materials, review.rects, gold)
+            self.assertTrue(all(per_pixel[y * w + x] == 'skin' for y in range(48) for x in range(48)))
+
+
 class PbrMapsTest(unittest.TestCase):
     """Issue 118: pbr_maps on synthetic textures (cloth: bump strength 1)."""
     N = 96
