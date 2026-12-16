@@ -23,6 +23,13 @@
 //     or back to the game's, and with PS2X_STATS prints once a second
 //       [drawdist] setting=ps2|far applied=ps2|far list peak=NN% last=NN% (of 460800 bytes) frames=N backoffs=N
 //   - camera set-up: a new battle for the guard.
+//   - characters (M4 step 3, owner 2026-12-16: "part of FAR"): FUN_001A64E0 (US) chooses the soldiers and horses a
+//     camera draws: within 6000 units, nearest rings first, until the bodies drawn pass its second argument, the
+//     budget (single player 44, or 34 on stages 5/0x38 and on a type-8 mount; two players 14 per screen). FAR doubles
+//     the single-player budget (88/68) for camera 0; the guard above covers it (the characters' packets are in the
+//     display list). The bodies drawn per frame are counted by the calls of the character draw FUN_001A7A20 between two
+//     camera-0 calls (all made by the chooser; the recompiled chooser returns after its first piece):
+//       [crowd] budget=N bodies avg=N max=N atBudget=N/N (calls)   (PS2X_STATS, once a second)
 #include "dw5xl_draw_distance.h"
 #include "dw5xl_region.h"
 #include "game_overrides.h"
@@ -41,6 +48,7 @@
 
 namespace dw5xl::drawdistance {
 FogRow farRow(FogRow ps2) { return {ps2.nearDistance * 2.0f, ps2.farDistance * 2.0f}; }
+uint32_t farBudget(uint32_t ps2) { return std::min(ps2 * 2u, kMaxBodies); }
 
 void Guard::frameEnd(uint32_t usedBytes, bool drawnFar)
 {
@@ -77,9 +85,17 @@ constexpr Addr kListBase0{0x0036B600u}, kListBase1{0x003DBE00u};   // US 0x369D0
 constexpr Addr kModeFlags{0x0035B2BCu};    // gp-0x76B4: 0x100 = two players
 constexpr Addr kDetail{0x0035AF78u};       // gp-0x79F8
 constexpr Addr kDetailFlagged{0x0035AF74u};   // gp-0x79FC
+constexpr Addr kChooser{0x001A6CC0u};      // US 0x1A64E0: (camera, budget)
+constexpr Addr kCharacterDraw{0x001A8210u};   // US 0x1A7A20
 constexpr uint32_t kCameraSize = 0x24u, kStages = 73u;
 
-PS2Runtime::RecompiledFunction originalFogStep, originalListReset, originalCameraInit;
+PS2Runtime::RecompiledFunction originalFogStep, originalListReset, originalCameraInit, originalChooser, originalCharacterDraw;
+// characters: game thread only
+// The recompiled chooser is split into pieces: the call returns after the first piece and the rest runs from the
+// dispatcher, so its draws are counted from one camera-0 call to the next (all of them are made by the chooser).
+bool g_counting = false;
+uint32_t g_bodies = 0, g_countBudget = 0;
+struct CrowdStats { uint64_t calls = 0, bodies = 0, atBudget = 0; uint32_t max = 0, budget = 0; } g_crowd;
 std::atomic<bool> g_far{false};
 Guard g_guard;                 // game thread only
 bool g_appliedFar = false;     // the last fog step used the far values
@@ -176,15 +192,50 @@ void listReset(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
                          g_far.load() ? "far" : "ps2", g_appliedFar ? "far" : "ps2", unsigned(uint64_t(g_peak) * 100u / kListCapacity),
                          unsigned(uint64_t(g_last) * 100u / kListCapacity), unsigned(kListCapacity), (unsigned long long)g_frames,
                          (unsigned long long)g_guard.backOffs(), g_guard.backedOff() ? " (backed off)" : "");
+            if (g_crowd.calls)
+                std::fprintf(stderr, "[crowd] budget=%u bodies avg=%.1f max=%u atBudget=%llu/%llu\n", g_crowd.budget,
+                             double(g_crowd.bodies) / double(g_crowd.calls), g_crowd.max, (unsigned long long)g_crowd.atBudget,
+                             (unsigned long long)g_crowd.calls);
+            g_crowd = {};
             g_peak = 0;
             g_frames = 0;
         }
     }
 }
 
+void characterDraw(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (g_counting) ++g_bodies;
+    originalCharacterDraw(ram, ctx, runtime);
+}
+
+void chooser(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+{
+    const uint32_t cam = getRegU32(ctx, 4);
+    uint32_t budget = getRegU32(ctx, 5);
+    if (cam == 0 && !twoPlayers(ram) && budget > 0u && budget <= 64u && wantFar()) {
+        budget = farBudget(budget);
+        SET_GPR_U32(ctx, 5, budget);
+    }
+    if (cam == 0) {
+        if (g_counting) {   // the previous camera-0 frame
+            ++g_crowd.calls;
+            g_crowd.bodies += g_bodies;
+            g_crowd.max = std::max(g_crowd.max, g_bodies);
+            g_crowd.budget = g_countBudget;
+            if (g_bodies >= g_countBudget) ++g_crowd.atBudget;
+        }
+        g_counting = !twoPlayers(ram);
+        g_bodies = 0;
+        g_countBudget = budget;
+    }
+    originalChooser(ram, ctx, runtime);
+}
+
 void cameraInit(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     g_guard.newBattle();
+    g_counting = false;
     g_appliedFar = g_frameFar = false;
     originalCameraInit(ram, ctx, runtime);
 }
@@ -195,13 +246,15 @@ void install(PS2Runtime &runtime)
     const struct { uint32_t pal, word; } expected[] = {
         {kFogStep.pal, 0x27BDFFA0u}, {kFogStep.pal + 4, 0x3C023F80u}, {kFogStep.pal + 8, 0xFFBF0040u},
         {kListReset.pal, 0x8C820004u}, {kListReset.pal + 4, 0xAC800008u}, {kListReset.pal + 8, 0x03E00008u},
-        {kCameraInit.pal, 0x3C03477Fu}, {kCameraInit.pal + 8, 0x3464BF00u}};
+        {kCameraInit.pal, 0x3C03477Fu}, {kCameraInit.pal + 8, 0x3464BF00u},
+        {kChooser.pal, 0x27BDF0F0u}, {kChooser.pal + 4, 0x240200FFu}, {kChooser.pal + 8, 0xFFBF00A0u}};
     for (const auto &e : expected)
         if (!dw5xl::region::expect(runtime, e.pal, e.word)) {
             std::fprintf(stderr, "[drawdist] declined: unexpected code at 0x%X\n", dw5xl::region::at(e.pal));
             return;
         }
-    if (!runtime.hasFunction(kFogStep) || !runtime.hasFunction(kListReset) || !runtime.hasFunction(kCameraInit)) {
+    if (!runtime.hasFunction(kFogStep) || !runtime.hasFunction(kListReset) || !runtime.hasFunction(kCameraInit) ||
+        !runtime.hasFunction(kChooser) || !runtime.hasFunction(kCharacterDraw)) {
         std::fprintf(stderr, "[drawdist] declined: functions not found\n");
         return;
     }
@@ -214,6 +267,10 @@ void install(PS2Runtime &runtime)
     runtime.replaceFunction(kFogStep, &fogStep);
     runtime.replaceFunction(kListReset, &listReset);
     runtime.replaceFunction(kCameraInit, &cameraInit);
+    originalChooser = runtime.lookupFunction(kChooser);
+    originalCharacterDraw = runtime.lookupFunction(kCharacterDraw);
+    runtime.replaceFunction(kChooser, &chooser);
+    runtime.replaceFunction(kCharacterDraw, &characterDraw);
     std::fprintf(stderr, "[drawdist] installed: %s\n", g_far.load() ? "far" : "ps2");
 }
 } // namespace

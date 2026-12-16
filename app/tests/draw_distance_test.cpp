@@ -23,6 +23,7 @@ namespace {
 using dw5xl::drawdistance::Guard;
 using dw5xl::drawdistance::kListCapacity;
 constexpr uint32_t kFogStep = 0x1CC880, kListReset = 0x1133B8, kCameraInit = 0x1A27B0;
+constexpr uint32_t kChooser = 0x1A6CC0, kCharacterDraw = 0x1A8210;
 constexpr uint32_t kFogTable = 0x31B7F0, kStage = 0x53A252, kCameras = 0x4B1EB0, kLists = 0x44C600;
 constexpr uint32_t kModeFlags = 0x35B2BC, kDetail = 0x35AF78, kDetailFlagged = 0x35AF74;
 constexpr uint32_t kBase0 = 0x36B600, kBase1 = 0x3DBE00, kUncached = 0x20000000;
@@ -60,6 +61,14 @@ void fakeListReset(uint8_t *ram, R5900Context *c, PS2Runtime *)
     put(ram, list, word(ram, list + 4));
     put(ram, list + 8, 0);
 }
+uint32_t g_budgetSeen = 0;
+void fakeCharacterDraw(uint8_t *, R5900Context *, PS2Runtime *) {}
+// the chooser: records the budget it got and draws that many bodies (the count the override's counter sees)
+void fakeChooser(uint8_t *ram, R5900Context *c, PS2Runtime *rt)
+{
+    g_budgetSeen = reg(*c, 5);
+    for (uint32_t i = 0; i < g_budgetSeen; ++i) rt->lookupFunction(kCharacterDraw)(ram, c, rt);
+}
 void fakeCameraInit(uint8_t *ram, R5900Context *, PS2Runtime *)
 {
     for (int cam = 0; cam < 6; ++cam) { putFloat(ram, camera(cam) + 8, 7000.0f); putFloat(ram, camera(cam) + 12, 8000.0f); }
@@ -77,9 +86,12 @@ struct Env
         table(kFogStep, fakeFogStep);
         table(kListReset, fakeListReset);
         table(kCameraInit, fakeCameraInit);
+        table(kChooser, fakeChooser);
+        table(kCharacterDraw, fakeCharacterDraw);
         for (auto [a, w] : {std::pair{kFogStep, 0x27BDFFA0u}, {kFogStep + 4, 0x3C023F80u}, {kFogStep + 8, 0xFFBF0040u},
                             {kListReset, 0x8C820004u}, {kListReset + 4, 0xAC800008u}, {kListReset + 8, 0x03E00008u},
-                            {kCameraInit, 0x3C03477Fu}, {kCameraInit + 8, 0x3464BF00u}})
+                            {kCameraInit, 0x3C03477Fu}, {kCameraInit + 8, 0x3464BF00u},
+                            {kChooser, 0x27BDF0F0u}, {kChooser + 4, 0x240200FFu}, {kChooser + 8, 0xFFBF00A0u}})
             put(ram, a, w);
         for (int s = 0; s < 73; ++s) {
             putFloat(ram, kFogTable + uint32_t(s) * 8u, s == 6 ? 5000.0f : 7000.0f);
@@ -112,6 +124,15 @@ struct Env
         list ^= 1;
         call(kListReset, kLists + uint32_t(list) * 0x20u);
     }
+    // the characters' chooser for a camera with the game's budget; returns the budget it ran with
+    uint32_t choose(uint32_t cam, uint32_t budget)
+    {
+        R5900Context c{};
+        set(c, 4, cam);
+        set(c, 5, budget);
+        runtime.lookupFunction(kChooser)(ram, &c, &runtime);
+        return g_budgetSeen;
+    }
     float fogNear() const { return real(ram, camera(0) + 8); }
     float fogFar() const { return real(ram, camera(0) + 12); }
     float row(int k) const { return real(ram, kFogTable + uint32_t(ram[kStage]) * 8u + uint32_t(k) * 4u); }
@@ -127,6 +148,9 @@ int main()
         check(f.nearDistance == 14000.0f && f.farDistance == 16000.0f, "FAR: 7000/8000 -> 14000/16000 (far plane 17000)");
         const auto g = dw5xl::drawdistance::farRow({5000.0f, 8000.0f});
         check(g.nearDistance == 10000.0f && g.farDistance == 16000.0f, "FAR: 5000/8000 -> 10000/16000");
+        check(dw5xl::drawdistance::farBudget(44) == 88u && dw5xl::drawdistance::farBudget(34) == 68u,
+              "FAR: character budget 44 -> 88, 34 -> 68");
+        check(dw5xl::drawdistance::farBudget(100) == dw5xl::drawdistance::kMaxBodies, "FAR: budget at most every slot");
 
         // the guard alone
         {
@@ -158,6 +182,7 @@ int main()
             check(e.fogNear() == 7000.0f && e.fogFar() == 8000.0f, "PS2: the camera keeps 7000/8000");
             check(e.row(0) == 7000.0f && e.row(1) == 8000.0f, "PS2: the stage table untouched");
             check(real(e.ram, kDetail) == 3000.0f && real(e.ram, kDetailFlagged) == 7000.0f, "PS2: detail distances untouched");
+            check(e.choose(0, 44) == 44u && e.choose(0, 34) == 34u, "PS2: the game's character budget");
             Env s(false, 6);
             for (int i = 0; i < 3; ++i) s.frame(kSmall);
             check(s.fogNear() == 6985.0f && s.fogFar() == 8000.0f, "PS2: a 5000 stage's fog comes in by 5 a frame, as the game does");
@@ -173,12 +198,15 @@ int main()
             check(e.fogNear() == 14000.0f && e.fogFar() == 16000.0f, "FAR: the camera moves to 14000/16000 at once");
             check(e.row(0) == 7000.0f && e.row(1) == 8000.0f, "FAR: the stage table is the game's again after the step");
             check(real(e.ram, kDetail) == 6000.0f && real(e.ram, kDetailFlagged) == 14000.0f, "FAR: detail distances doubled");
+            check(e.choose(0, 44) == 88u && e.choose(0, 34) == 68u, "FAR: character budget doubled for camera 0");
+            check(e.choose(1, 14) == 14u, "FAR: other cameras keep the game's budget");
             for (int i = 0; i < 3; ++i) e.frame(kMid);
             check(e.fogFar() == 16000.0f, "FAR: stays while the buffers have room");
             e.frame(kLarge);                     // a FAR frame used 80 %
             e.frame(kSmall);
             check(e.fogNear() == 7000.0f && e.fogFar() == 8000.0f, "guard: back to the game's fog at once");
             check(real(e.ram, kDetail) == 3000.0f && real(e.ram, kDetailFlagged) == 7000.0f, "guard: back to the game's detail distances");
+            check(e.choose(0, 44) == 44u, "guard: back to the game's character budget");
             for (int i = 0; i < 3; ++i) e.frame(kSmall);
             check(e.fogFar() == 8000.0f, "guard: stays backed off in this battle");
             e.call(kCameraInit, 0);              // the next battle

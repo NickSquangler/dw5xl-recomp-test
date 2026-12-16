@@ -18,6 +18,12 @@ FogRow farRow(FogRow ps2);
 constexpr float kPs2Detail = 3000.0f, kPs2DetailFlagged = 7000.0f;
 constexpr float kFarDetail = 6000.0f, kFarDetailFlagged = 14000.0f;
 
+// Characters (M4 step 3): the bodies (soldiers, officers, horses) the game draws for a camera, its chooser's budget
+// (single player 44, or 34 on two stages and a type-8 mount). FAR doubles it, at most every slot (128 characters
+// and 40 horses).
+constexpr uint32_t kMaxBodies = 168u;
+uint32_t farBudget(uint32_t ps2);
+
 // The guard: the game builds each frame's display list in one of two fixed buffers (0x70800 bytes each, no bounds
 // check; one past the other, the second ends at the lists' own control words). A frame's use is known when the game
 // switches lists. FAR starts only after a frame drawn with the game's values used at most kEngage of a buffer, and
