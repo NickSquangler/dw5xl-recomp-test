@@ -1,0 +1,239 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// DW5XL fork, issue 116 (2026-12-16): the ray-traced effect passes over the frame's finished 3D picture (before its
+// HUD), one shader, the pass in registers.rt_info.w. Each pass traces into the scratch buffer's two picture-sized
+// planes (plane 0: index = pixel, plane 1: index = pixels + pixel), then a second step averages each pixel's 4x4
+// neighbours at about its depth (the noise of few rays per pixel; turned each frame, so TAA averages more) and
+// changes the picture:
+// - sun shadows (kRtShadowTrace/Apply): rays towards the sun, spread over its disc (rt_light.w) for edges that are
+//   hard where an object touches the ground and softer further away; the sun's share of the pixel's light (from how
+//   it faces the sun) is darkened to light_strength (the ground keeps 60 % of its light in a shadow, as the shadow
+//   maps do). Pixels facing away from the sun are already in their own shade: unchanged.
+// - occlusion (kRtAoTrace/Apply): cosine-weighted rays over the hemisphere out to ao_radius; a near hit darkens more.
+// - bounce light (kRtBounceTrace/Apply): one cosine-weighted ray out to gi_radius; the surface it hits gives its
+//   colour: the picture's own where that point is seen on screen, else its texel lit by the game's light (with its own
+//   sun shadow) and ambient; added tinted by the pixel's own colour (as native_gi.comp).
+#include "native_rt.h"
+
+uint plane0(ivec2 X) { return uint(X.y) * registers.size.x + uint(X.x); }
+uint plane1(ivec2 X) { return registers.size.x * registers.size.y + plane0(X); }
+const float kNone = -1.0;   // no depth or no surface direction: left as it is, not averaged in
+
+// the 4x4 neighbours' average of a plane-1 value at about the pixel's depth; own: the pixel's value
+float smooth1(ivec2 X, float own, float d)
+{
+	const float tolerance = max(4.0, d * 0.02);
+	float sum = 0.0, weight = 0.0;
+	for (int y = -2; y <= 1; y++)
+		for (int x = -2; x <= 1; x++)
+		{
+			const ivec2 Y = clamp_pixel(X + ivec2(x, y));
+			const float f = uintBitsToFloat(scratch.data[plane1(Y)]);
+			if (f == kNone || abs(view_depth(gs_z(Y)) - d) > tolerance)
+				continue;
+			sum += f;
+			weight += 1.0;
+		}
+	return weight > 0.0 ? sum / weight : own;
+}
+
+void shadow_trace(ivec2 X)
+{
+	vec3 P, n;
+	scratch.data[plane1(X)] = floatBitsToUint(kNone);
+	scratch.data[plane0(X)] = floatBitsToUint(0.0);
+	if (!rt_surface(X, P, n))
+		return;
+	const vec3 L = registers.rt_light.xyz;
+	const float facing = dot(n, L);
+	// the sun's share of this pixel's light: none where it faces away (already in its own shade)
+	scratch.data[plane0(X)] = floatBitsToUint(smoothstep(0.0, 0.25, facing));
+	if (facing <= 0.0)
+	{
+		scratch.data[plane1(X)] = floatBitsToUint(1.0);
+		return;
+	}
+	const vec3 o = rt_origin(P, n);
+	const uint rays = max(registers.rt_info.z & 0xFFu, 1u);
+	float blocked = 0.0;
+	for (uint i = 0u; i < rays; i++)
+	{
+		vec3 d = rt_around(L, rt_noise(X, i), rt_hash(X, i), registers.rt_light.w);
+		blocked += rt_blocked(o, d, 0.0, 1e5) ? 1.0 : 0.0;
+	}
+	scratch.data[plane1(X)] = floatBitsToUint(1.0 - blocked / float(rays));
+}
+
+void shadow_apply(ivec2 X)
+{
+	const float own = uintBitsToFloat(scratch.data[plane1(X)]);
+	if (own == kNone)
+		return;
+	const float share = uintBitsToFloat(scratch.data[plane0(X)]);
+	if ((registers.rt_info.z & 0x100u) != 0u)
+	{
+		// DW5XL-DEBUG issue 116 (PS2X_RT_VIEW=shadows): red blocked, green lit, blue facing away from the sun
+		imageStore(uColor, X, share <= 0.0 ? vec4(0.0, 0.0, 0.6, 1.0) : vec4(1.0 - own, own, 0.0, 1.0));
+		return;
+	}
+	if (share <= 0.0)
+		return;
+	const float lit = smooth1(X, own, view_depth(gs_z(X)));
+	const float f = mix(1.0, registers.light_strength, (1.0 - lit) * share);
+	if (f >= 0.999)
+		return;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(c.rgb * f, c.a));
+}
+
+void ao_trace(ivec2 X)
+{
+	vec3 P, n;
+	scratch.data[plane1(X)] = floatBitsToUint(kNone);
+	if (!rt_surface(X, P, n))
+		return;
+	const vec3 o = rt_origin(P, n);
+	const uint rays = max(registers.rt_info.z & 0xFFu, 1u);
+	const float R = registers.ao_radius;
+	float occluded = 0.0;
+	for (uint i = 0u; i < rays; i++)
+	{
+		vec3 d = rt_around(n, rt_noise(X, i + 3u), rt_hash(X, i + 3u), 1.0);
+		float t; uint prim; vec2 bary;
+		if (rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary))
+			occluded += 1.0 - t / R;   // a near surface encloses more
+	}
+	const float ao = max(1.0 - registers.ao_strength * occluded / float(rays), 0.0);
+	scratch.data[plane1(X)] = floatBitsToUint(ao);
+}
+
+void ao_apply(ivec2 X)
+{
+	const float own = uintBitsToFloat(scratch.data[plane1(X)]);
+	if (own == kNone)
+		return;
+	const float ao = smooth1(X, own, view_depth(gs_z(X)));
+	if (ao >= 0.999)
+		return;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(c.rgb * ao, c.a));
+}
+
+// the game's light colour and ambient (0..1), after the planes in the scratch buffer (written by the renderer)
+vec3 game_light() { const uint b = registers.size.x * registers.size.y * 2u; return vec3(uintBitsToFloat(scratch.data[b]), uintBitsToFloat(scratch.data[b + 1u]), uintBitsToFloat(scratch.data[b + 2u])); }
+vec3 game_ambient() { const uint b = registers.size.x * registers.size.y * 2u; return vec3(uintBitsToFloat(scratch.data[b + 3u]), uintBitsToFloat(scratch.data[b + 4u]), uintBitsToFloat(scratch.data[b + 5u])); }
+
+// a hit surface's own colour: its texel (untextured: grey)
+vec3 rt_albedo(uint prim, vec2 bary)
+{
+	const uint i0 = prim * 3u;
+	const uint state = uint(rt_verts.v[i0].w);
+	if (state == 0u)
+		return vec3(0.5);
+	CasterState st = rt_states.s[state - 1u];
+	vec2 t = rt_texels.t[i0] * (1.0 - bary.x - bary.y) + rt_texels.t[i0 + 1u] * bary.x + rt_texels.t[i0 + 2u] * bary.y;
+	ivec2 size = ivec2(1) << ivec2(int((st.tex0 >> 26u) & 15u), int(st.tex1 & 15u));
+	ivec2 p = ivec2(floor(t));
+	uint x = uint(rt_wrap(p.x, st.rule & 3u, size.x, st.region_u)), y = uint(rt_wrap(p.y, (st.rule >> 2u) & 3u, size.y, st.region_v));
+	uint c = tx_decode(x, y, st.tex0 & 0x3fffu, (st.tex0 >> 14u) & 63u, (st.tex0 >> 20u) & 63u, (st.tex1 >> 4u) & 0x3fffu,
+	                   (st.tex1 >> 18u) & 15u, st.texa & 255u, (st.texa >> 8u) & 255u, ((st.tex1 >> 22u) & 1u) != 0u,
+	                   registers.rt_info.x * 4u - 1u);
+	return unpackUnorm4x8(c).rgb;
+}
+
+// the light leaving a hit point towards the ray's start
+vec3 hit_light(vec3 o, vec3 d, float t, uint prim, vec2 bary)
+{
+	const vec3 H = o + d * t;
+	// seen on screen at about that depth: the picture's own colour (the game's look, its fog)
+	if (H.z > 1.0)
+	{
+		const vec2 g = vec2(registers.fx * H.x / H.z + registers.cx - registers.ofx, registers.fy * H.y / H.z + registers.cy - registers.ofy);
+		const ivec2 Y = picture_pixel(g);
+		if (all(greaterThanEqual(Y, ivec2(0))) && all(lessThan(Y, ivec2(registers.size))))
+		{
+			const float s = view_depth(gs_z(Y));
+			if (s > 0.0 && abs(s - H.z) < max(6.0, H.z * 0.01))
+				return imageLoad(uColor, Y).rgb;
+		}
+	}
+	// else its texel, lit as the game lights (a texel of 0x80 at full light is the texel's colour)
+	const vec3 nh = rt_normal(prim, d);
+	const vec3 L = registers.rt_light.xyz;
+	float sun = max(dot(nh, L), 0.0);
+	if (sun > 0.0 && rt_blocked(H + nh * max(1.0, H.z * 0.002), L, 0.0, 1e5))
+		sun = 0.0;
+	return rt_albedo(prim, bary) * (game_light() * sun + game_ambient()) * 2.0;
+}
+
+void bounce_trace(ivec2 X)
+{
+	vec3 P, n;
+	scratch.data[plane0(X)] = 0u;
+	if (!rt_surface(X, P, n))
+		return;
+	const vec3 o = rt_origin(P, n);
+	const uint rays = max(registers.rt_info.z & 0xFFu, 1u);
+	const float R = registers.gi_radius;
+	vec3 gathered = vec3(0.0);
+	for (uint i = 0u; i < rays; i++)
+	{
+		vec3 d = rt_around(n, rt_noise(X, i + 7u), rt_hash(X, i + 7u), 1.0);
+		float t; uint prim; vec2 bary;
+		// the ground only past a short distance (its decoded shape lies a little off the drawn ground)
+		float tg; uint pg; vec2 bg;
+		const bool object = rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary);
+		if (rt_trace(o, d, R * 0.15, object ? t : R, false, kRtGround, tg, pg, bg))
+		{
+			t = tg; prim = pg; bary = bg;
+		}
+		else if (!object)
+			continue;
+		gathered += hit_light(o, d, t, prim, bary) * (1.0 - smoothstep(R * 0.5, R, t));
+	}
+	const vec3 bounce = clamp(gathered / float(rays) * registers.gi_strength, 0.0, 1.0);
+	scratch.data[plane0(X)] = packUnorm4x8(vec4(bounce, 1.0));
+}
+
+void bounce_apply(ivec2 X)
+{
+	const uint own = scratch.data[plane0(X)];
+	if (own == 0u)
+		return;
+	const float d = view_depth(gs_z(X));
+	const float tolerance = max(4.0, d * 0.02);
+	vec3 sum = vec3(0.0);
+	float weight = 0.0;
+	for (int y = -2; y <= 1; y++)
+		for (int x = -2; x <= 1; x++)
+		{
+			const ivec2 Y = clamp_pixel(X + ivec2(x, y));
+			const uint v = scratch.data[plane0(Y)];
+			if (v == 0u || abs(view_depth(gs_z(Y)) - d) > tolerance)
+				continue;
+			sum += unpackUnorm4x8(v).rgb;
+			weight += 1.0;
+		}
+	const vec3 bounce = weight > 0.0 ? sum / weight : unpackUnorm4x8(own).rgb;
+	if (all(lessThan(bounce, vec3(1.0 / 255.0))))
+		return;
+	vec4 c = imageLoad(uColor, X);
+	imageStore(uColor, X, vec4(min(c.rgb + bounce * c.rgb * 2.0, vec3(1.0)), c.a));   // tinted by its own colour
+}
+
+void main()
+{
+	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
+		return;
+	switch (registers.rt_info.w)
+	{
+	case kRtShadowTrace: shadow_trace(X); break;
+	case kRtShadowApply: shadow_apply(X); break;
+	case kRtAoTrace: ao_trace(X); break;
+	case kRtAoApply: ao_apply(X); break;
+	case kRtBounceTrace: bounce_trace(X); break;
+	case kRtBounceApply: bounce_apply(X); break;
+	default: break;
+	}
+}

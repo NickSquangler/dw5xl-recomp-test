@@ -437,6 +437,17 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("bloom", text))   // issue 111: off, low, medium, high
         ps2x::native::Scene::setBloom(text == "low" ? 1 : text == "medium" ? 2 : text == "high" ? 3 : 0);
     if (ps2x::settings::loadText("sky", text)) ps2x::native::Scene::setSkyMode(text == "new" ? 1 : 0);   // issue 114: game, new
+    if (ps2x::settings::loadText("ray_tracing", text)) ps2x::native::Scene::setRayTracing(text == "on");   // issue 116: on, off
+    {
+        // issue 116: each traced effect's own switch (A/B; default on)
+        using S = ps2x::native::Scene;
+        const std::pair<const char *, uint32_t> keys[] = {{"rt_shadows", S::RtShadows}, {"rt_occlusion", S::RtOcclusion},
+                                                          {"rt_lights", S::RtLights}, {"rt_bounce", S::RtBounce},
+                                                          {"rt_reflections", S::RtReflections}};
+        for (const auto &[key, bit] : keys)
+            if (ps2x::settings::loadText(key, text))
+                S::setRayTracingMask(text == "off" ? (S::rayTracingMask() & ~bit) : (S::rayTracingMask() | bit));
+    }
     if (ps2x::settings::loadText("effect_lights", text))   // issue 112: off, on, new_fire
     {
         ps2x::native::Scene::setEffectLights(text == "on" || text == "new_fire");

@@ -24,6 +24,9 @@ layout(push_constant) uniform Registers
 	uint ao_step;                       // issue 113: native_ao.comp 0 the factor into the scratch buffer, 1 smooth + apply
 	uint light_count, light_flags;      // issue 112: native_lights.comp: lights in the scratch buffer; 1 light, 2 flames, 4 shadows
 	float time, light_strength;         // issue 112: the flames' clock (seconds), unused
+#ifdef EXTRA_REGISTERS
+	EXTRA_REGISTERS                     // issue 116: the ray-traced passes' own (native_rt.h)
+#endif
 } registers;
 
 // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): counters of the debug view, filled while a view is on (never read or

@@ -19,20 +19,21 @@ namespace dw5xl::pcsettings {
 // needs NEW RENDERER), DEFAULT (its page only). Values are indices into those lists.
 enum Row { RowVsync, RowScale, RowAntiAliasing, RowDisplay, RowShowFps, RowAspect, RowFov, RowUpscaler, RowC1Speed, RowRunSpeed,
            RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowWorld, RowFilter, RowSpecular, RowDrawDistance, RowSmaa,
-           RowShadowAngle, RowBloom, RowEffectLights, RowSky, RowDefault };   // EFFECT LIGHTS (issue 112): OFF, LIGHTS, NEW FIRE
+           RowShadowAngle, RowBloom, RowEffectLights, RowSky, RowRayTracing, RowDefault };   // EFFECT LIGHTS (issue 112): OFF, LIGHTS, NEW FIRE
+   // RAY TRACING (issue 116): ON, OFF (shadows, occlusion, bounce light and the effect lights' shadows traced; needs a GPU with ray tracing)
    // SKY (issue 114): GAME, NEW (a moving sky with clouds, sun or moon, light shafts and a lens flare)
    // SHADOW ANGLE (issue 110 step 2): GAME, 45, 60 (degrees); BLOOM (issue 111): OFF, LOW, MEDIUM, HIGH
 constexpr int kRows = RowDefault + 1, kLabelRows = RowDefault, kFovValues = 11, kFovDefault = 4;
 constexpr int kC1Values = 21, kC1Default = 5, kRunValues = 11, kRunDefault = 4;   // 125 %, 120 %
 inline int speedPercent(int index) { return 100 + index * 5; }
 enum Page { PageMenu, PageGraphics, PageDisplay, PageGameplay, PageRenderer };
-constexpr int kPageRows = 10, kMenuChoices = 4;
+constexpr int kPageRows = 11, kMenuChoices = 4;
 // A page lists its rows up to DEFAULT; the rest repeats DEFAULT and is not shown.
 // RENDERER: the fork's native renderer (issue 101)
-constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowSmaa, RowBloom, RowSky, RowFilter, RowUpscaler, RowFov, RowDrawDistance, RowDefault},
-                                                 {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
-                                                 {RowC1Speed, RowRunSpeed, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
-                                                 {RowNewRenderer, RowLighting, RowSpecular, RowShadows, RowShadowAngle, RowOcclusion, RowBounce, RowWorld, RowEffectLights, RowDefault}};
+constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowSmaa, RowBloom, RowSky, RowFilter, RowUpscaler, RowFov, RowDrawDistance, RowDefault, RowDefault},
+                                                 {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
+                                                 {RowC1Speed, RowRunSpeed, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
+                                                 {RowNewRenderer, RowLighting, RowSpecular, RowShadows, RowShadowAngle, RowOcclusion, RowBounce, RowWorld, RowEffectLights, RowRayTracing, RowDefault}};
 constexpr int pageRows(int page)
 {
     int n = 0;
@@ -40,12 +41,13 @@ constexpr int pageRows(int page)
     return n + 1;
 }
 static_assert(pageRows(PageGraphics) == 10 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 3 &&
-              pageRows(PageRenderer) == 10);
+              pageRows(PageRenderer) == 11);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
                 c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 2, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0, drawDistance = 0,
-                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0; };   // SKY GAME until the owner has looked (issue 114)
+                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0, rayTracing = 1; };   // SKY GAME until the owner has looked (issue 114)
+   // RAY TRACING OFF (index 1) until the owner has looked (issue 116)
    // EFFECT LIGHTS OFF until the owner has looked (issue 112)
    // BLOOM OFF until the owner has looked (issue 111)   // SHADOW ANGLE index: 0 GAME, 1 45 (default), 2 60   // SMOOTHING (index = Scene::antiAliasing: OFF, SMAA, TAA) OFF until the owner chooses
    // the new renderer OFF until it is verified

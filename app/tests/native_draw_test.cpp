@@ -554,7 +554,8 @@ std::vector<uint32_t> shadowFrame(bool on, bool building = false, int texture = 
 // (also bounce light: gi with a red box)
 // Issue 105 (A1): view: the effect debug view (PS2X_EFFECT_VIEW) for this frame only
 using EffectView = ps2x::native::Scene::EffectView;
-std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view = EffectView::Off)
+// Issue 116: nativeBox: the box is a decoded mesh (the native quad) instead of GS triangles, so rays can hit it
+std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view = EffectView::Off, bool nativeBox = false)
 {
     struct ViewOff { ~ViewOff() { ps2x::native::Scene::setEffectView(EffectView::Off); } } viewOff;
     ps2x::native::Scene::setEffectView(view);
@@ -585,15 +586,22 @@ std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view =
         }
     };
     rect(0, 0, 256, 192, floorZ, gi ? 90 : 120);
-    if (gi) rect(120, 40, 200, 150, boxZ, 230, 30);   // a bright red box
+    if (nativeBox) {}
+    else if (gi) rect(120, 40, 200, 150, boxZ, 230, 30);   // a bright red box
     else rect(120, 40, 200, 150, boxZ, 160);
     // the camera of the test meshes is fx 1000, zb 8e6; a small native quad in a corner arms the effects (issue 105
     // A2: they run after it is drawn, so it lies between the box and the floor, view depth 988: the box stays the
     // nearest, as effectViewChecks expects)
-    const std::vector<StripVertex> quad = {{230.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {230.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {250.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
-                                           {250.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    std::vector<StripVertex> quad = {{230.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                     {230.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                     {250.f, 5.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false},
+                                     {250.f, 15.f, 8100u, 200, 60, 60, 128, 0, 0, 1, 255, false}};
+    if (nativeBox)
+    {
+        const uint8_t r = gi ? 230 : 160, g = gi ? 30 : 160;
+        quad = {{120.f, 40.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false}, {120.f, 150.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false},
+                {200.f, 40.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false}, {200.f, 150.f, boxZ, r, g, g, 128, 0, 0, 1, 255, false}};
+    }
     auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(quad));
     mesh->field = 1;
     GSNativeDraw draw;
@@ -618,24 +626,32 @@ std::vector<uint32_t> occlusionFrame(bool on, bool gi = false, EffectView view =
     return out;
 }
 
-void bounceChecks()
+void bounceChecks(bool nativeBox = false)
 {
-    const std::vector<uint32_t> off = occlusionFrame(false, true), on = occlusionFrame(true, true);
+    const std::vector<uint32_t> off = occlusionFrame(false, true, EffectView::Off, nativeBox),
+                                on = occlusionFrame(true, true, EffectView::Off, nativeBox);
     if (off.empty() || on.empty()) return;
-    uint32_t reddened = 0, count = 0, openChanged = 0, topChanged = 0;
+    uint32_t reddened = 0, count = 0, openChanged = 0, topChanged = 0, openCount = 0;
+    int nearRed = 0, openRed = 0;
     for (uint32_t y = 0; y < 192; ++y)
         for (uint32_t x = 0; x < 256; ++x)
         {
             const uint32_t a = off[y * 256u + x], c = on[y * 256u + x];
             const int dr = int(c & 0xFFu) - int(a & 0xFFu), dg = int((c >> 8) & 0xFFu) - int((a >> 8) & 0xFFu);
-            if (x >= 100 && x <= 117 && y >= 70 && y <= 120) { ++count; reddened += dr >= 4 && dr > dg; }
-            if (x <= 40 && y >= 40 && y <= 150) openChanged += c != a;
+            if (x >= 100 && x <= 117 && y >= 70 && y <= 120) { ++count; reddened += dr >= 4 && dr > dg; nearRed += dr; }
+            if (x <= 40 && y >= 40 && y <= 150) { openChanged += c != a; ++openCount; openRed += dr; }
             if (x >= 150 && x <= 170 && y >= 80 && y <= 110) topChanged += c != a;
         }
-    std::printf("bounce light: %u/%u floor pixels beside the red box turned redder, %u changed on open floor, %u on the box top\n",
-                reddened, count, openChanged, topChanged);
+    std::printf("bounce light%s: %u/%u floor pixels beside the red box turned redder, %u changed on open floor, %u on the box top"
+                " (mean red +%.2f beside, +%.2f open)\n", nativeBox ? " (box decoded)" : "", reddened, count, openChanged, topChanged,
+                double(nearRed) / count, double(openRed) / std::max(openCount, 1u));
     CHECK(reddened * 10u >= count * 9u);
-    CHECK(openChanged == 0u && topChanged == 0u);
+    CHECK(topChanged == 0u);
+    // the screen-space pass reaches 60 px; the traced one 240 units, the whole floor here: it fades with distance
+    if (nativeBox && ps2x::native::Scene::rayTraced(ps2x::native::Scene::RtBounce))
+        CHECK(openRed * 4 * int(count) < nearRed * int(openCount));   // open floor's mean under a quarter of beside
+    else
+        CHECK(openChanged == 0u);
 }
 
 // Issue 105 (A1): the effect debug view on the floor-and-box scene above (floor at view depth 1000, the box's front
@@ -829,9 +845,10 @@ void effectViewChecks()
           ps2x::native::Scene::parseEffectView("x") == EffectView::Off);
 }
 
-void occlusionChecks()
+void occlusionChecks(bool nativeBox = false)
 {
-    const std::vector<uint32_t> off = occlusionFrame(false), on = occlusionFrame(true);
+    const std::vector<uint32_t> off = occlusionFrame(false, false, EffectView::Off, nativeBox),
+                                on = occlusionFrame(true, false, EffectView::Off, nativeBox);
     if (off.empty() || on.empty()) return;
     uint32_t nearBox = 0, nearCount = 0, openChanged = 0, topChanged = 0;
     for (uint32_t y = 0; y < 192; ++y)
@@ -2929,6 +2946,31 @@ void spriteAlignChecks(float k, bool hd = false)
 
 // The Vulkan part needs a device: since issue 103 step 2 GSVulkanBackend makes it when constructed (not in
 // Initialize), so without Vulkan (CI's Windows runner has no GPU) the construction itself throws.
+// Issue 116: the shadow, occlusion and bounce scenes again with RAY TRACING ON. A GPU with ray query traces them (each
+// pass counted, the same pictures' checks hold); one without (lavapipe) reports no support and traces nothing: the
+// shadow maps and screen-space passes run as before.
+void rtChecks()
+{
+    using ps2x::native::Scene;
+    auto &n = ps2x::native::counters();
+    Scene::setRayTracing(true);
+    const uint64_t shadows0 = n.rtPasses[0].load(), occlusion0 = n.rtPasses[1].load(), bounce0 = n.rtPasses[3].load(),
+                   scenes0 = n.rtScenes.load();
+    shadowChecks();
+    occlusionChecks(true);   // the box a decoded mesh: only those are in the ray-tracing scene
+    bounceChecks(true);
+    const uint64_t shadows = n.rtPasses[0].load() - shadows0, occlusion = n.rtPasses[1].load() - occlusion0,
+                   bounce = n.rtPasses[3].load() - bounce0, scenes = n.rtScenes.load() - scenes0;
+    std::printf("ray tracing: %s, scenes %llu, passes shadows/occlusion/bounce %llu/%llu/%llu\n",
+                Scene::rayTracingSupported() ? "supported" : "not supported", (unsigned long long)scenes,
+                (unsigned long long)shadows, (unsigned long long)occlusion, (unsigned long long)bounce);
+    if (Scene::rayTracingSupported())
+        CHECK(scenes > 0u && shadows > 0u && occlusion > 0u && bounce > 0u);
+    else
+        CHECK(scenes == 0u && shadows == 0u && occlusion == 0u && bounce == 0u && !Scene::rayTraced(Scene::RtAll));
+    Scene::setRayTracing(false);
+}
+
 bool vulkanAvailable()
 {
     try { GSVulkanBackend probe; return true; }
@@ -2995,6 +3037,7 @@ int main()
         bounceChecks();
         effectViewChecks();   // issue 105 (A1)
         effectsAfterSceneChecks();   // issue 105 (A2)
+        rtChecks();                  // issue 116
         for (int aa : {1, 2})   // issue 101 M3: the same checks with SMAA and with TAA on (one HUD start for all of them)
         {
             ps2x::native::Scene::setAntiAliasing(aa);

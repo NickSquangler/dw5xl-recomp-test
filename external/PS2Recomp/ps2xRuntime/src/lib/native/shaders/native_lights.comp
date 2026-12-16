@@ -1,4 +1,4 @@
-#version 450
+#version 460
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 112 (2026-12-16): light from the game's fire, hit-spark and musou effects over the frame's finished
 // 3D scene, and its flames drawn as volumes (FIRE LOOK NEW). Runs with occlusion and bounce light (native_ao.comp),
@@ -13,7 +13,13 @@
 // march from the pixel to the light through the depth (what is drawn in front of that line blocks it).
 // Flames (2): a ray through the pixel crosses the flame's ellipsoid (its drawn size); the march adds glowing animated
 // noise, hottest low in the middle, and stops at the scene's depth (fading there: no hard line at the ground).
+// Issue 116: built a second time with RT defined (RAY TRACING on): the shadows are rays through the frame's scene
+// towards a point in the light's core (native_rt.h) instead of the march through the depth.
+#ifdef RT
+#include "native_rt.h"
+#else
 #include "native_apply_common.h"
+#endif
 
 const uint kFloats = 20u;
 float L(uint i, uint k) { return uintBitsToFloat(scratch.data[registers.size.x * registers.size.y * 2u + i * kFloats + k]); }
@@ -187,7 +193,19 @@ void main()
 				float w = 0.55 * sin(t * 7.3 + sd) + 0.3 * sin(t * 13.1 + sd * 1.7) + 0.15 * sin(t * 29.0 + sd * 2.3);
 				falloff *= 0.78 + 0.22 * w;
 			}
+#ifdef RT
+			// a ray to a point in the flame's core (turned per pixel: soft edges), stopping short of the flame itself
+			float lit = 1.0;
+			if ((flags & 4u) != 0u && hasNormal && dot(n, d) > 0.0)
+			{
+				vec3 aim = Q + rt_around(normalize(-d), noise, rt_hash(X, i), 1.0) * (radius * 0.03);
+				vec3 o = rt_origin(P, n), dir = aim - o;
+				float len = length(dir);
+				lit = rt_blocked(o, dir / max(len, 1e-3), 0.0, len * 0.92) ? 0.0 : 1.0;
+			}
+#else
 			float lit = (flags & 4u) != 0u ? light_shadow(P, Q, noise) : 1.0;
+#endif
 			light += col * falloff * facing * lit;
 		}
 		// the picture's colour stands for the surface's own (night scenes are dark: lit in proportion, plus a little

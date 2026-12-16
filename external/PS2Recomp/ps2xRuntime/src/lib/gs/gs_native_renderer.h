@@ -171,7 +171,8 @@ private:
         bool writeBack = false;         // a picture written back (t[4], t[5] only)
         // issue 105 (A2): around bounce light (fx[0], fx[1]) and occlusion (fx[2], fx[3]); effectsOnly: a run of
         // its own (no group around it: a picture read, a frame's end, a write-back)
-        Vulkan::QueryPoolHandle fx[6];   // issue 112: fx[4], fx[5] around the effect lights
+        Vulkan::QueryPoolHandle fx[10];  // issue 112: fx[4], fx[5] around the effect lights; issue 116: fx[6], fx[7]
+                                         // around the ray-tracing scene's build, fx[8], fx[9] around the traced shadows
         bool effectsOnly = false;
     };
     std::deque<GpuMarks> m_gpuMarks;
@@ -226,6 +227,10 @@ private:
         bool lights = false, fire = false;
         bool sun = false;   // issue 114: SKY NEW's light shafts and lens flare
         float light[3] = {}, lightColor[3] = {};
+        // Issue 116: the effects traced this frame (native::Scene::RtEffect bits), the shadows' light (SHADOW ANGLE
+        // applied, view space) and the game's ambient (0..1)
+        uint32_t rt = 0;
+        float shadowLight[3] = {}, ambient[3] = {};
         struct EffectDraw
         {
             int kind = 0;                        // 1 fire, 2 spark, 3 musou
@@ -281,6 +286,19 @@ private:
     // w holds its rule's index + 1 into the states (0: solid). States of this frame's casters and of last frame's.
     std::vector<float> m_casterTexels, m_shadowCasterTexels, m_shadowDrawTexels, m_frameCasterTexels;
     std::vector<CasterState> m_casterStates, m_shadowCasterStates;
+    // Issue 116 (RAY TRACING): this frame's decoded triangles as drawn (all kinds, the ground included; xyzw per vertex,
+    // w: its state's index + 1, 0 untextured), their texel coordinates and states (every textured draw: a solid one has
+    // bit 31 of its rule set), and the last frame's (for passes run at the next frame's start); batches: draws taken
+    std::vector<float> m_rtVerts, m_rtTexels, m_rtPrevVerts, m_rtPrevTexels;
+    // the ground's apart (its own shape, mask 2: bounce light only; the decoded ground does not lie exactly where the
+    // drawn far ground is, so shadow and occlusion rays would find it over the ground itself)
+    std::vector<float> m_rtGround, m_rtGroundTexels, m_rtPrevGround, m_rtPrevGroundTexels;
+    std::vector<float> m_rtScratch, m_rtScratchTexels;   // both parts together, for the upload
+    std::vector<CasterState> m_rtStates, m_rtPrevStates;
+    uint32_t m_rtBatches = 0, m_rtPrevBatches = 0;
+    // builds the frame's ray-tracing scene into the command buffer (a Vulkan::CommandBuffer), binds it and its data
+    // at bindings 7..11 for the next dispatches; false: nothing to trace
+    bool buildRtScene(void *command, const void *nativePass);
     // A2 step 2: pieces of ground seen this frame and in the last one (their model-to-view transforms): the last
     // frame's casters are moved by the camera's motion between the two before they make this frame's shadow map
     std::vector<native::WorldPiece> m_pieces, m_piecesBefore;

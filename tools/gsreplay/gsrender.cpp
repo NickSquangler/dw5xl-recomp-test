@@ -155,6 +155,21 @@ int main(int argc, char **argv)
                 const std::string kv = argv[++i];
                 const auto eq = kv.find('=');
                 const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+                if (key == "rt")   // issue 116: ray tracing on|off
+                {
+                    if (value != "on" && value != "off") throw std::runtime_error("--set rt=on|off");
+                    ps2x::native::Scene::setRayTracing(value == "on");
+                    continue;
+                }
+                if (key == "rt_shadows" || key == "rt_occlusion" || key == "rt_lights" || key == "rt_bounce" || key == "rt_reflections")
+                {
+                    using S = ps2x::native::Scene;
+                    const uint32_t bit = key == "rt_shadows" ? S::RtShadows : key == "rt_occlusion" ? S::RtOcclusion
+                                       : key == "rt_lights" ? S::RtLights : key == "rt_bounce" ? S::RtBounce : S::RtReflections;
+                    if (value != "on" && value != "off") throw std::runtime_error("--set " + key + "=on|off");
+                    S::setRayTracingMask(value == "on" ? (S::rayTracingMask() | bit) : (S::rayTracingMask() & ~bit));
+                    continue;
+                }
                 if (key == "sky")   // issue 114: game|new
                 {
                     if (value != "game" && value != "new") throw std::runtime_error("--set sky=game|new");
@@ -497,6 +512,15 @@ int main(int argc, char **argv)
                                         n.gpuAoNs.load() / 1e6, n.gpuGiNs.load() / 1e6,
                                         (unsigned long long)n.effectsAt[0].load(), (unsigned long long)n.effectsAt[1].load(),
                                         (unsigned long long)n.effectsAt[2].load(), (unsigned long long)n.effectsAt[3].load());
+                        if (ps2x::native::Scene::rayTracing())   // issue 116
+                            std::printf("  rt: %s, scenes %llu (triangles %llu, draws %llu), empty %llu, passes shadows/occlusion/lights/bounce %llu/%llu/%llu/%llu, "
+                                        "build %.3f ms, shadows %.3f ms\n",
+                                        ps2x::native::Scene::rayTracingSupported() ? "available" : "not available",
+                                        (unsigned long long)n.rtScenes.load(), (unsigned long long)n.rtTriangles.load(),
+                                        (unsigned long long)n.rtBatches.load(), (unsigned long long)n.rtEmpty.load(),
+                                        (unsigned long long)n.rtPasses[0].load(), (unsigned long long)n.rtPasses[1].load(),
+                                        (unsigned long long)n.rtPasses[2].load(), (unsigned long long)n.rtPasses[3].load(),
+                                        n.gpuRtBuildNs.load() / 1e6, n.gpuRtNs.load() / 1e6);
                         if (n.skyDraws.load() || n.skyPasses.load())   // issue 114
                             std::printf("  sky: game sky draws left out %llu, sky passes %llu (with the world's rotation %llu), sun passes %llu\n",
                                         (unsigned long long)n.skyDraws.load(), (unsigned long long)n.skyPasses.load(),

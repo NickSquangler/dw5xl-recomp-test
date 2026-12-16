@@ -891,6 +891,29 @@ namespace ps2x_dev
                                          static_cast<unsigned long long>(fxAt[0]), static_cast<unsigned long long>(fxAt[1]),
                                          static_cast<unsigned long long>(fxAt[2]), static_cast<unsigned long long>(fxAt[3]),
                                          static_cast<unsigned long long>(aaPasses));
+                        // issue 116 (RAY TRACING): scenes built, triangles and draws per scene, traced passes by effect,
+                        // GPU ms per game frame of the scene's build and of the traced sun shadows
+                        if (ps2x::native::Scene::rayTracing())
+                        {
+                            static uint64_t s_rt[9] = {};
+                            const uint64_t cur[9] = {n.rtScenes.load(), n.rtTriangles.load(), n.rtBatches.load(), n.rtEmpty.load(),
+                                                     n.rtPasses[0].load(), n.rtPasses[1].load(), n.rtPasses[2].load(), n.rtPasses[3].load(),
+                                                     n.gpuRtBuildNs.load()};
+                            uint64_t d[9];
+                            for (int i = 0; i < 9; ++i) { d[i] = cur[i] - s_rt[i]; s_rt[i] = cur[i]; }
+                            static uint64_t s_rtShadowNs = 0;
+                            const uint64_t shadowNs = n.gpuRtNs.load() - s_rtShadowNs;
+                            s_rtShadowNs += shadowNs;
+                            const double scenes = double(std::max<uint64_t>(d[0], 1));
+                            std::fprintf(stderr, "[native:rt] tick=%llu %s scenes=%llu triangles/scene=%.0f draws/scene=%.0f empty=%llu "
+                                         "passes shadows/occlusion/lights/bounce=%llu/%llu/%llu/%llu ms/frame build=%.3f shadows=%.3f\n",
+                                         static_cast<unsigned long long>(tick),
+                                         ps2x::native::Scene::rayTracingSupported() ? "available" : "not-available",
+                                         static_cast<unsigned long long>(d[0]), double(d[1]) / scenes, double(d[2]) / scenes,
+                                         static_cast<unsigned long long>(d[3]), static_cast<unsigned long long>(d[4]),
+                                         static_cast<unsigned long long>(d[5]), static_cast<unsigned long long>(d[6]),
+                                         static_cast<unsigned long long>(d[7]), d[8] / 1e6 / double(perFrame), shadowNs / 1e6 / double(perFrame));
+                        }
                         // issue 106: SHADOW QUALITY, the last frame's maps (view units per texel, caster triangles), casters
                         // no map drew (in the view / beyond the last cascade, totals), how the cascades snapped (totals),
                         // and the shadows' GPU time per game frame: the maps, and the ground's pass (part of effects)

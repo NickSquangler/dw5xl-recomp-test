@@ -27,6 +27,7 @@
 namespace
 {
 #include "../native/native_shaders.inc"
+#include "../native/native_rt_shaders.inc"   // issue 116: the ray-traced passes (Vulkan 1.2)
 // Issue 101 M3: SMAA's precomputed tables (Jimenez et al., MIT; Granite/tools/smaa)
 #include "smaa/AreaTex.h"
 #include "smaa/SearchTex.h"
@@ -168,6 +169,24 @@ ResourceLayout effectsLayout()
     l.sets[0].fp_mask = 1u | 2u | 8u | 64u;
     for (int i = 0; i < 7; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(ApplyPush);
+    return l;
+}
+// Issue 116: the ray-traced passes (native_rt.h): the effect passes' bindings, the scene (7), its triangles (8), their
+// texel coordinates (9) and states (10), VRAM (11); push constants: ApplyPush, the sun (vec4) and rt_info (uvec4)
+struct RtPush
+{
+    ApplyPush base;
+    float light[4];      // towards the sun (view space), the sun's angular radius (tan)
+    uint32_t info[4];    // VRAM words, frame number, rays per pixel, the pass
+};
+static_assert(sizeof(RtPush) == 128, "RtPush must match native_rt.h");
+ResourceLayout rtLayout()
+{
+    ResourceLayout l = effectsLayout();
+    l.sets[0].rtas_mask = 1u << 7;
+    l.sets[0].storage_buffer_mask |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+    for (int i = 7; i < 12; ++i) l.sets[0].meta[i].array_size = 1;
+    l.push_constant_size = sizeof(RtPush);
     return l;
 }
 // Issue 101 M3: the SMAA passes (native_smaa_*.vert/.frag): the picture's metrics as push constants, a full-picture
@@ -335,6 +354,8 @@ struct NativeRenderer::Impl
     Device &device;
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr, *sky = nullptr, *sunFx = nullptr;
     Program *texDecode = nullptr;   // issue 103 step 3
+    Program *rt = nullptr, *lightsRt = nullptr;   // issue 116: the ray-traced passes, the effect lights with traced shadows
+    bool rtCapable = false;
     Program *smaaEdge = nullptr, *smaaWeight = nullptr, *smaaBlend = nullptr;   // issue 101 M3
     ImageHandle smaaArea, smaaSearch, smaaEdges, smaaWeights;
     ImageHandle shadowMap;
@@ -691,6 +712,22 @@ struct NativeRenderer::Impl
         sky = device.request_program(device.request_shader(k_native_sky_comp, sizeof(k_native_sky_comp), &el));   // issue 114
         sunFx = device.request_program(device.request_shader(k_native_sunfx_comp, sizeof(k_native_sunfx_comp), &el));
         shadowApply = device.request_program(device.request_shader(k_native_shadow_apply_comp, sizeof(k_native_shadow_apply_comp), &el));
+        {
+            // issue 116: ray tracing where the GPU has ray queries and acceleration structures (PS2X_RT=0: never)
+            const auto &f = device.get_device_features();
+            const char *env = std::getenv("PS2X_RT");
+            rtCapable = !(env && env[0] == '0') && f.rtas_features.accelerationStructure && f.ray_query_features.rayQuery &&
+                        f.vk12_features.bufferDeviceAddress;
+            if (rtCapable)
+            {
+                const ResourceLayout rl = rtLayout();
+                rt = device.request_program(device.request_shader(k_native_rt_comp, sizeof(k_native_rt_comp), &rl));
+                lightsRt = device.request_program(device.request_shader(k_native_lights_rt_comp, sizeof(k_native_lights_rt_comp), &rl));
+                rtCapable = rt && lightsRt;
+            }
+            native::Scene::setRayTracingSupported(rtCapable);
+            std::fprintf(stderr, "[native:rt] ray tracing %s\n", rtCapable ? "available (ray query)" : "not available on this GPU or driver");
+        }
         shadowDraw = device.request_program(device.request_shader(k_native_shadow_vert, sizeof(k_native_shadow_vert), &svl),
                                             device.request_shader(k_native_shadow_frag, sizeof(k_native_shadow_frag), &sfl));
         {
@@ -1760,6 +1797,13 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_casters.clear();
         m_casterTexels.clear();
         m_casterStates.clear();
+        // issue 116: the frame's ray-tracing triangles become the last frame's (passes run at the next frame's start)
+        m_rtPrevVerts.swap(m_rtVerts); m_rtVerts.clear();
+        m_rtPrevTexels.swap(m_rtTexels); m_rtTexels.clear();
+        m_rtPrevStates.swap(m_rtStates); m_rtStates.clear();
+        m_rtPrevGround.swap(m_rtGround); m_rtGround.clear();
+        m_rtPrevGroundTexels.swap(m_rtGroundTexels); m_rtGroundTexels.clear();
+        m_rtPrevBatches = m_rtBatches; m_rtBatches = 0;
         m_piecesBefore.swap(m_pieces);
         m_pieces.clear();
         m_charactersFar = 0;
@@ -1780,7 +1824,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // character: that part of the scene is drawn first, then they run, then the rest of the scene follows.
     if (character && !m_frameBuilt)
     {
-        const bool shadows = native::Scene::shadows() && !m_shadowCasters.empty();
+        // issue 116: traced sun shadows run with the other effects, before the HUD (no ground pass, no maps)
+        const bool rtShadows = native::Scene::shadows() && native::Scene::rayTraced(native::Scene::RtShadows);
+        const bool shadows = native::Scene::shadows() && !rtShadows && !m_shadowCasters.empty();
         // DW5XL-DEBUG issue 105: an effect view runs the passes whatever their settings
         const bool view = native::Scene::effectView() != native::Scene::EffectView::Off;
         const bool ao = native::Scene::ambientOcclusion() || view, gi = native::Scene::globalIllumination() || view;
@@ -1803,10 +1849,18 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         const bool effectList = textures && textures->hasEffectLights();
         const bool lights = effectList && native::Scene::effectLights(), fire = effectList && native::Scene::fireLook() == 1;
         const bool sun = native::Scene::skyMode() == 1;   // issue 114: shafts and flare
-        if ((ao || gi || lights || fire || sun) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
+        if ((ao || gi || lights || fire || sun || rtShadows) && mesh->camera.fx != 0.0f && mesh->camera.zb != 0.0f)
         {
             m_fx = {};
             m_fx.armed = true;
+            // issue 116: which of the frame's effects are traced (the debug views keep the screen-space passes)
+            using S = native::Scene;
+            m_fx.rt = (rtShadows ? uint32_t(S::RtShadows) : 0u) |
+                      (!view && ao && S::rayTraced(S::RtOcclusion) ? uint32_t(S::RtOcclusion) : 0u) |
+                      (!view && gi && S::rayTraced(S::RtBounce) ? uint32_t(S::RtBounce) : 0u) |
+                      (lights && S::effectShadows() && S::rayTraced(S::RtLights) ? uint32_t(S::RtLights) : 0u);
+            shadowLight(*mesh, m_fx.shadowLight);
+            for (int k = 0; k < 3; ++k) m_fx.ambient[k] = mesh->ambient[k] / 255.0f;
             m_fx.fbp = c.frame.fbp; m_fx.fbw = c.frame.fbw; m_fx.fpsm = c.frame.psm;
             m_fx.ao = ao; m_fx.gi = gi;
             m_fx.lights = lights; m_fx.fire = fire;
@@ -2141,7 +2195,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Shadows: characters, their weapons, buildings, trees and fences cast them (the terrain only receives: the ground pass).
     // Characters receive them while drawn; the world drawn before the first character gets them from the ground
     // pass, the world drawn after it (flag 19) as the ground does.
-    const bool shadowsOn = mesh && native::Scene::shadows();
+    // issue 116: traced sun shadows replace the maps (no casters for them, nothing receives them)
+    const bool shadowsOn = mesh && native::Scene::shadows() && !native::Scene::rayTraced(native::Scene::RtShadows);
     if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (characterLike ? 0u : 1u << 19);
     if ((flags & 1u) && !(flags & (1u << 24)) && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
     st.flags = flags;
@@ -2530,6 +2585,42 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (character)
             for (const Vertex &v : dv) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
+    // DW5XL-DEBUG issue 116: PS2X_RT_SKIP=<kind mask> leaves kinds out of the scene (1 character, 2 terrain, 4 building, 8 prop, 16 weapon)
+    static const uint32_t s_rtSkip = [] { const char *e = std::getenv("PS2X_RT_SKIP"); return e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u; }();
+    if (mesh && native::Scene::rayTraced(native::Scene::RtAll) && !(s_rtSkip & (1u << uint32_t(mesh->kind))))
+    {
+        // issue 116: every decoded triangle as drawn goes into the frame's ray-tracing scene (the ground too); a
+        // textured draw keeps its texels: cut-outs for hits, colours for the bounce light
+        float state = 0.0f;
+        if (s.prim.tme)
+        {
+            const bool texAlpha = c.tex0.tcc;
+            const bool cutout = texAlpha && ((ate && atst != 0u) || s.prim.abe);
+            CasterState cs{};
+            cs.tex0 = st.tex0; cs.tex1 = st.tex1; cs.texa = st.texa; cs.regionU = st.regionU & 0xFFFFFu; cs.regionV = st.regionV;
+            cs.rule = (c.clamp & 3u) | (((c.clamp >> 2) & 3u) << 2) | (ate ? 16u | (atst << 5) | (aref << 8) : 0u) |
+                      (cutout ? 0u : 0x80000000u);
+            if (m_rtStates.empty() || std::memcmp(&m_rtStates.back(), &cs, sizeof(cs)) != 0) m_rtStates.push_back(cs);
+            state = float(m_rtStates.size());
+        }
+        const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
+        const bool ground = mesh->kind == native::Kind::Terrain;
+        std::vector<float> &vs = ground ? m_rtGround : m_rtVerts, &ts = ground ? m_rtGroundTexels : m_rtTexels;
+        vs.reserve(vs.size() + dv.size() * 4u);
+        ts.reserve(ts.size() + dv.size() * 2u);
+        for (const Vertex &v : dv)
+        {
+            vs.insert(vs.end(), {v.view[0], v.view[1], v.view[2], state});
+            float u = 0.0f, w = 0.0f;
+            if (state != 0.0f)
+            {
+                if (s.prim.fst) { u = v.stqf[0] / 16.0f; w = v.stqf[1] / 16.0f; }
+                else if (v.stqf[2] != 0.0f) { u = v.stqf[0] / v.stqf[2] * tw; w = v.stqf[1] / v.stqf[2] * th; }
+            }
+            ts.insert(ts.end(), {u, w});
+        }
+        ++m_rtBatches;
+    }
     probe.at(ps2x::waittimes::AddQueue);
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
     // Issue 101 M3: 3D (a decoded mesh, or triangles with perspective texture coordinates) changing the colour
@@ -2653,6 +2744,8 @@ void NativeRenderer::collectGpuTimes()
         n.gpuGiNs += giNs;
         n.gpuAoNs += aoNs;
         n.gpuLightsNs += lightsNs;
+        n.gpuRtBuildNs += fxNs(6, 7);   // issue 116
+        n.gpuRtNs += fxNs(8, 9);
         if (m.effectsOnly)
         {
             m_gpuMarks.pop_front();
@@ -3003,6 +3096,114 @@ static bool skySunOverride(float out[3])
     return o.on;
 }
 
+// Issue 116: the frame's ray-tracing scene: one bottom-level shape of all its decoded triangles as drawn (rebuilt each
+// frame, built for speed: the characters move every frame), one top-level scene holding it; bound with the
+// triangles, their texel coordinates and states and VRAM for the traced passes (native_rt.h bindings 7..11).
+bool NativeRenderer::buildRtScene(void *command, const void *nativePass)
+{
+    Impl &impl = *m_impl;
+    CommandBuffer &cmd = *static_cast<CommandBuffer *>(command);
+    const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
+    // this frame's (the HUD is starting), else the last frame's (the passes run at the next frame's start); the
+    // objects first, then the ground (a shape of its own)
+    const bool own = !m_rtVerts.empty() || !m_rtGround.empty();
+    const std::vector<float> &objects = own ? m_rtVerts : m_rtPrevVerts, &ground = own ? m_rtGround : m_rtPrevGround;
+    const std::vector<float> &objectTexels = own ? m_rtTexels : m_rtPrevTexels, &groundTexels = own ? m_rtGroundTexels : m_rtPrevGroundTexels;
+    const std::vector<CasterState> &states = own ? m_rtStates : m_rtPrevStates;
+    const uint32_t objectTriangles = uint32_t(objects.size() / 12u), groundTriangles = uint32_t(ground.size() / 12u);
+    const uint32_t triangles = objectTriangles + groundTriangles;
+    auto &n = native::counters();
+    if (!impl.rtCapable || triangles == 0u)
+    {
+        ++n.rtEmpty;
+        return false;
+    }
+    std::vector<float> &verts = m_rtScratch, &texels = m_rtScratchTexels;
+    verts.assign(objects.begin(), objects.end());
+    verts.insert(verts.end(), ground.begin(), ground.end());
+    texels.assign(objectTexels.begin(), objectTexels.end());
+    texels.insert(texels.end(), groundTexels.begin(), groundTexels.end());
+    Device &device = impl.device;
+    BufferCreateInfo info{};
+    info.domain = BufferDomain::Host;
+    info.size = verts.size() * sizeof(float);
+    info.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    BufferHandle vb = device.create_buffer(info, verts.data());
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.size = std::max<size_t>(texels.size(), 2u) * sizeof(float);
+    BufferHandle tb = device.create_buffer(info, texels.empty() ? nullptr : texels.data());
+    info.size = std::max<size_t>(states.size(), 1u) * sizeof(CasterState);
+    BufferHandle sb = device.create_buffer(info, states.empty() ? nullptr : states.data());
+    if (!vb || !tb || !sb)
+    {
+        ++n.rtEmpty;
+        return false;
+    }
+    // one shape per part (objects: mask 1; the ground: mask 2), built for speed (rebuilt every frame); an instance's
+    // custom index is its first triangle in the buffers (native_rt.h adds it to the hit's primitive)
+    const uint32_t partTriangles[2] = {objectTriangles, groundTriangles};
+    RTASHandle blas[2];
+    VkAccelerationStructureInstanceKHR instances[2] = {};
+    RTASInstance ri[2] = {};
+    uint32_t count = 0;
+    cmd.begin_rtas_batch();
+    for (uint32_t part = 0, first = 0; part < 2; first += partTriangles[part], ++part)
+    {
+        if (!partTriangles[part]) continue;
+        BottomRTASGeometry geometry{};
+        geometry.format = VK_FORMAT_R32G32B32_SFLOAT;
+        geometry.vbo = vb->get_device_address() + VkDeviceAddress(first) * 48u;
+        geometry.num_vertices = partTriangles[part] * 3u;
+        geometry.stride = 16;
+        geometry.index_type = VK_INDEX_TYPE_NONE_KHR;
+        geometry.num_primitives = partTriangles[part];
+        BottomRTASCreateInfo binfo{};
+        binfo.mode = BLASMode::Skinned;
+        binfo.geometries = &geometry;
+        binfo.count = 1;
+        blas[part] = device.create_rtas(binfo, &cmd, nullptr);
+        if (!blas[part]) continue;
+        VkAccelerationStructureInstanceKHR &instance = instances[count];
+        instance.transform.matrix[0][0] = instance.transform.matrix[1][1] = instance.transform.matrix[2][2] = 1.0f;
+        instance.instanceCustomIndex = first;
+        instance.mask = part == 0 ? 1u : 2u;
+        instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        instance.accelerationStructureReference = blas[part]->get_device_address();
+        ri[count].instance = &instance;
+        ++count;
+    }
+    cmd.end_rtas_batch();
+    if (!count)
+    {
+        ++n.rtEmpty;
+        return false;
+    }
+    cmd.barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+    TopRTASCreateInfo tinfo{};
+    tinfo.instances = ri;
+    tinfo.count = count;
+    cmd.begin_rtas_batch();
+    RTASHandle tlas = device.create_rtas(tinfo, &cmd);
+    cmd.end_rtas_batch();
+    if (!tlas)
+    {
+        ++n.rtEmpty;
+        return false;
+    }
+    cmd.barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT);
+    cmd.set_rtas(0, 7, *tlas);
+    cmd.set_storage_buffer(0, 8, *vb);
+    cmd.set_storage_buffer(0, 9, *tb);
+    cmd.set_storage_buffer(0, 10, *sb);
+    cmd.set_storage_buffer(0, 11, *pass.vram);
+    ++n.rtScenes;
+    n.rtTriangles += triangles;
+    n.rtBatches += own ? m_rtBatches : m_rtPrevBatches;
+    return true;
+}
+
 void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks *group)
 {
     const auto &pass = *static_cast<const ParallelGS::GSInterface::NativePass *>(nativePass);
@@ -3051,6 +3252,64 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     const auto mark = [&](int i) {
         if (marks) marks->fx[i] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     };
+    // Issue 116 (RAY TRACING): the frame's scene, built once, then the traced passes in place of the screen-space ones
+    uint32_t rt = 0;
+    if (fx.rt != 0u && fx.view == 0 && impl.rtCapable)
+    {
+        mark(6);
+        const bool built = buildRtScene(&cmd, nativePass);
+        mark(7);
+        if (built) rt = fx.rt;
+    }
+    const auto rtPass = [&](Program *program, uint32_t step, uint32_t rays, const ApplyPush &base) {
+        RtPush rp{};
+        rp.base = base;
+        const float *L = fx.shadowLight;
+        const float len = std::sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+        for (int k = 0; k < 3; ++k) rp.light[k] = len > 1e-6f ? L[k] / len : 0.0f;
+        static const float s_sun = [] {   // DW5XL-DEBUG issue 116: the sun's angular radius (tan) for the shadows' softness
+            const char *e = std::getenv("PS2X_RT_SUN_SIZE");
+            const float v = e ? float(std::atof(e)) : 0.02f;
+            return v > 0.0f && v < 0.5f ? v : 0.02f;
+        }();
+        rp.light[3] = s_sun;
+        rp.info[0] = uint32_t(pass.vram_size / 4u);
+        rp.info[1] = uint32_t(m_frameSeq);
+        rp.info[2] = rays;
+        rp.info[3] = step;
+        cmd.set_program(program);
+        cmd.enable_subgroup_size_control(false);
+        cmd.set_subgroup_size_log2(false, 0, 0);
+        cmd.set_specialization_constant_mask(0);
+        cmd.set_storage_texture(0, 0, s.color->get_view());
+        cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
+        std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
+        cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+        cmd.set_storage_buffer(0, 4, *impl.scratch);
+        cmd.set_storage_buffer(0, 5, *impl.viewStats);
+        cmd.push_constants(&rp, 0, sizeof(rp));
+        cmd.dispatch(gx, gy, 1u);
+        Impl::barrierAll(cmd);
+    };
+    if (rt & native::Scene::RtShadows)
+    {
+        // the sun's shadows: rays per pixel by SHADOW QUALITY (LOW 1 .. ULTRA 4); the ground keeps 60 % of its light
+        mark(8);
+        ApplyPush sp = ap;
+        sp.lightStrength = 0.6f;
+        // DW5XL-DEBUG issue 116: PS2X_RT_VIEW=shadows writes what the rays found instead (native_rt.comp)
+        static const bool s_view = [] { const char *e = std::getenv("PS2X_RT_VIEW"); return e && std::strcmp(e, "shadows") == 0; }();
+        static const bool s_trace = std::getenv("PS2X_RT_TRACE") != nullptr;
+        if (s_trace)
+            std::fprintf(stderr, "[rt] shadow light=%.3f,%.3f,%.3f game=%.3f,%.3f,%.3f triangles=%zu prev=%zu states=%zu\n",
+                         fx.shadowLight[0], fx.shadowLight[1], fx.shadowLight[2], fx.light[0], fx.light[1], fx.light[2],
+                         m_rtVerts.size() / 12u, m_rtPrevVerts.size() / 12u, m_rtStates.size());
+        const uint32_t rays = uint32_t(std::clamp(native::Scene::shadowQuality(), 1, 4)) | (s_view ? 0x100u : 0u);
+        rtPass(impl.rt, 0u, rays, sp);
+        rtPass(impl.rt, 1u, rays, sp);
+        mark(9);
+        ++native::counters().rtPasses[0];
+    }
     if (fx.view != 0)
     {
         // DW5XL-DEBUG issue 105 (A1, PS2X_EFFECT_VIEW): the picture gets one pass's own result instead of the
@@ -3112,7 +3371,13 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             ap.time = float(m_frameSeq) / 30.0f;
             ap.lightStrength = 1.0f;
             mark(4);
-            effect(impl.lights);
+            if (rt & native::Scene::RtLights)
+            {
+                rtPass(impl.lightsRt, 0u, 1u, ap);   // issue 116: their shadows traced through the scene
+                ++native::counters().rtPasses[2];
+            }
+            else
+                effect(impl.lights);
             mark(5);
             ++native::counters().effectLightPasses;
         }
@@ -3121,10 +3386,27 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     {
         // bounce light: gathered into the scratch buffer first (colours stay as they are meanwhile), then added
         mark(0);
-        ap.giStep = 0;
-        effect(impl.gi);
-        ap.giStep = 1;
-        effect(impl.gi);
+        if (rt & native::Scene::RtBounce)
+        {
+            // issue 116: one ray per pixel out to about one and a half soldiers' height; the hit's light needs the
+            // game's light colour and ambient (after the two planes)
+            float la[6] = {fx.lightColor[0], fx.lightColor[1], fx.lightColor[2], fx.ambient[0], fx.ambient[1], fx.ambient[2]};
+            std::memcpy(cmd.update_buffer(*impl.scratch, VkDeviceSize(s.W) * s.H * 8u, sizeof(la)), la, sizeof(la));
+            Impl::barrierAll(cmd);
+            ApplyPush bp = ap;
+            bp.giRadius = 240.0f;
+            bp.giStrength = ap.giStrength * 0.15f;
+            rtPass(impl.rt, 4u, 1u, bp);
+            rtPass(impl.rt, 5u, 1u, bp);
+            ++native::counters().rtPasses[3];
+        }
+        else
+        {
+            ap.giStep = 0;
+            effect(impl.gi);
+            ap.giStep = 1;
+            effect(impl.gi);
+        }
         mark(1);
         ++m_stats.giFrames;
     }
@@ -3132,10 +3414,22 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     {
         // ambient occlusion, from the depth
         mark(2);
-        ap.aoStep = 0;
-        effect(impl.ao);
-        ap.aoStep = 1;   // issue 113: smoothed, then applied
-        effect(impl.ao);
+        if (rt & native::Scene::RtOcclusion)
+        {
+            // issue 116: two rays per pixel over the hemisphere, out to about a third of a soldier's height
+            ApplyPush op = ap;
+            op.aoRadius = 60.0f;
+            rtPass(impl.rt, 2u, 2u, op);
+            rtPass(impl.rt, 3u, 2u, op);
+            ++native::counters().rtPasses[1];
+        }
+        else
+        {
+            ap.aoStep = 0;
+            effect(impl.ao);
+            ap.aoStep = 1;   // issue 113: smoothed, then applied
+            effect(impl.ao);
+        }
         mark(3);
         ++m_stats.aoFrames;
     }
