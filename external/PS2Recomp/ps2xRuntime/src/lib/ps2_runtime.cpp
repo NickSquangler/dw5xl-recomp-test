@@ -19,6 +19,7 @@
 #include "vif1_capture.h"
 #include "ThreadNaming.h"
 #include "runtime/thread_times.h"
+#include "runtime/wait_times.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
@@ -782,6 +783,9 @@ namespace ps2x_dev
                 const std::string threads = ps2x::threadtimes::report();
                 if (!threads.empty())
                     std::fprintf(stderr, "[threads] tick=%llu %s\n", static_cast<unsigned long long>(tick), threads.c_str());
+                const std::string waits = ps2x::waittimes::report();
+                if (!waits.empty())
+                    std::fprintf(stderr, "[waits] tick=%llu %s\n", static_cast<unsigned long long>(tick), waits.c_str());
             }
             {
                 // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and
@@ -4285,7 +4289,10 @@ void PS2Runtime::run()
                 lastShownField = ps2x::presentation::kNoField;
             }
             const auto waitStart = std::chrono::steady_clock::now();
-            paced = m_eeScheduler->waitForPresentationField(lastShownField);
+            {
+                ps2x::waittimes::Scope waitScope(ps2x::waittimes::MainField);   // DW5XL-DEBUG issue 109
+                paced = m_eeScheduler->waitForPresentationField(lastShownField);
+            }
             if (paced.fresh)
                 lastShownField = paced.field;
             // DW5XL-DEBUG issue 009 v4.7: the first window frames after a host pause ends (owner: "the picture takes a

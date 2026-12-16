@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 
 
 namespace
@@ -427,7 +428,10 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
         {
             if (s_sync)
             {
-                nextSlot.fence->wait();
+                {
+                    ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsFence);   // DW5XL-DEBUG issue 109
+                    nextSlot.fence->wait();
+                }
                 consumeSlot(device, state, nextSlot);
             }
             else if (nextSlot.fence->wait_timeout(0))
@@ -517,7 +521,10 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     if (s_sync || (!state.hasPresentedFrame && !state.lastFrame && state.staged.empty()))
     {
         if (curSlot.fence)
+        {
+            ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsFence);   // DW5XL-DEBUG issue 109
             curSlot.fence->wait();
+        }
         consumeSlot(device, state, curSlot);
     }
 

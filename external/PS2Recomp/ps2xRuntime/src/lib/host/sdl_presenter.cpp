@@ -1,4 +1,5 @@
 // Issue 101 A3.2: see sdl_presenter.h.
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 #include "sdl_presenter.h"
 #include "wsi.hpp"
 #include "device.hpp"
@@ -472,7 +473,10 @@ bool SdlPresenter::receive(GpuSharedPicture &shared)
     Vulkan::Fence fence;
     device.submit(cmd, &fence);
     // The renderer may write this picture again once the window has its copy.
-    fence->wait();
+    {
+        ps2x::waittimes::Scope waitScope(ps2x::waittimes::MainFence);   // DW5XL-DEBUG issue 109
+        fence->wait();
+    }
     return true;
 }
 

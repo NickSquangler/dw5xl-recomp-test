@@ -16,6 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 
 namespace ps2x::device
 {
@@ -375,6 +376,7 @@ namespace ps2x::device
                         const auto waitStart = Clock::now();
                         {
                             std::unique_lock<std::mutex> lock(mutex);
+                            ps2x::waittimes::Scope waitScope(ps2x::waittimes::EeDeviceDrain);   // DW5XL-DEBUG issue 109
                             doneCv.wait(lock, [&]
                                         { return completed.load(std::memory_order_acquire) >= target; });
                         }
@@ -725,8 +727,11 @@ namespace ps2x::device
                 std::unique_lock<std::mutex> lock(mutex);
                 while (true)
                 {
-                    workCv.wait(lock, [&]
-                                { return stop || nextExec <= submitted.load(std::memory_order_relaxed); });
+                    {
+                        ps2x::waittimes::Scope waitScope(ps2x::waittimes::DeviceNoWork);   // DW5XL-DEBUG issue 109
+                        workCv.wait(lock, [&]
+                                    { return stop || nextExec <= submitted.load(std::memory_order_relaxed); });
+                    }
                     if (nextExec > submitted.load(std::memory_order_relaxed))
                     {
                         if (stop)

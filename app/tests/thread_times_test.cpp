@@ -1,6 +1,8 @@
 // Issue 109: per-thread CPU time for the [threads] line (runtime/thread_times.h).
 #include "runtime/thread_times.h"
 #include "ThreadNaming.h"
+#include "runtime/wait_times.h"
+#include <cstdlib>
 
 #include <atomic>
 #include <chrono>
@@ -88,12 +90,39 @@ void liveChecks()
     std::printf("report: %s\n", second.c_str());
     CHECK(second.find("main=") != std::string::npos);   // the calling thread is labelled main
 }
+// Wait timers: a scope adds its wall time to its site; the report gives ms per second of wall time.
+void waitChecks()
+{
+    namespace wt = ps2x::waittimes;
+    CHECK(std::string(wt::name(wt::EeIdle)) == "eeIdle");
+    const uint64_t before = wt::total(wt::GsFence);
+    {
+        wt::Scope scope(wt::GsFence);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    const uint64_t waited = wt::total(wt::GsFence) - before;
+    CHECK(waited >= 39000000ull && waited < 400000000ull);
+    CHECK(wt::report().empty());   // first call
+    wt::add(wt::MainField, 30000000ull);   // 30 ms in about 100 ms of wall time
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const std::string line = wt::report();
+    std::printf("waits: %s\n", line.c_str());
+    const size_t at = line.find("mainField=");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos)
+    {
+        const double perSecond = std::atof(line.c_str() + at + 10);
+        CHECK(perSecond > 100.0 && perSecond < 310.0);   // 30 ms over >= 100 ms of wall time
+    }
+    CHECK(line.find("gsFence=0") != std::string::npos);   // nothing since the first report
+}
 } // namespace
 
 int main()
 {
     arithmeticChecks();
     liveChecks();
+    waitChecks();
     std::printf("%s\n", g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;
 }

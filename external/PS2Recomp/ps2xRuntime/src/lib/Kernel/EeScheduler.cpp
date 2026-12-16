@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 
 namespace
 {
@@ -2302,9 +2303,12 @@ void EeScheduler::processDueDeadlines()
                 const bool iopBusy = m_runtime.iopBusy();
                 const auto waitUntil = iopBusy ? std::min(pacingDeadline, now + eeCyclesToHostDuration(kIopRpcSliceEeCycles))
                                                : pacingDeadline;
-                m_eventCv.wait_until(lock, waitUntil, [this]()
-                                     { return !m_events.empty() ||
-                                              m_stopRequested.load(std::memory_order_acquire); });
+                {
+                    ps2x::waittimes::Scope waitScope(ps2x::waittimes::EePacing);   // DW5XL-DEBUG issue 109
+                    m_eventCv.wait_until(lock, waitUntil, [this]()
+                                         { return !m_events.empty() ||
+                                                  m_stopRequested.load(std::memory_order_acquire); });
+                }
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2724,9 +2728,13 @@ void EeScheduler::waitForEvent()
             hostDeadline = sliceDeadline;
         }
     }
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
+    bool signaled = false;
+    {
+        ps2x::waittimes::Scope waitScope(ps2x::waittimes::EeIdle);   // DW5XL-DEBUG issue 109
+        signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                        { return !m_events.empty() ||
+                                                 m_stopRequested.load(std::memory_order_acquire); });
+    }
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

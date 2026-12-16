@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 
 namespace
 {
@@ -89,7 +90,10 @@ void GifArbiter::workerLoop()
             m_workerBusy = false;
             if (m_pending.empty())
                 m_idleCv.notify_all();
-            m_workCv.wait(lock, [this] { return m_stopWorker || !m_pending.empty(); });
+            {
+                ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsNoWork);   // DW5XL-DEBUG issue 109
+                m_workCv.wait(lock, [this] { return m_stopWorker || !m_pending.empty(); });
+            }
             if (m_pending.empty())
                 return;
             pkt = std::move(m_pending.front());
@@ -201,6 +205,7 @@ void GifArbiter::waitIdle()
     if (std::this_thread::get_id() == m_batchThread)
         flushOutbox();
     std::unique_lock<std::mutex> lock(m_workerMutex);
+    ps2x::waittimes::Scope waitScope(ps2x::waittimes::EeGsIdle);   // DW5XL-DEBUG issue 109
     m_idleCv.wait(lock, [this] { return m_pending.empty() && !m_workerBusy; });
 }
 

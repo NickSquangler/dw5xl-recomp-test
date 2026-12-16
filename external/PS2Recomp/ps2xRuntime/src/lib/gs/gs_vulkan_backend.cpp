@@ -28,6 +28,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
 
 namespace
 {
@@ -212,7 +213,11 @@ struct GSVulkanBackend::Impl
         gs.flush();
         dirty = false;
         for (auto &slot : scanoutState.slots)
-            if (slot.pending && slot.fence) slot.fence->wait();
+            if (slot.pending && slot.fence)
+            {
+                ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsFence);   // DW5XL-DEBUG issue 109
+                slot.fence->wait();
+            }
         scanoutState.reset();
         fieldWeaver.reset();
         gs.set_super_sampling_rate(static_cast<ParallelGS::SuperSampling>(samples), true, true);
@@ -298,7 +303,11 @@ struct GSVulkanBackend::Impl
     {
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
-        std::unique_lock lock(mutex);
+        std::unique_lock lock(mutex, std::defer_lock);
+        {
+            ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsLock);   // DW5XL-DEBUG issue 109
+            lock.lock();
+        }
         Util::register_thread_index(0);
         ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
         if (flush) syncNative(keepShown, reason);   // issue 101: queued native draws and their pictures come before anything else
@@ -789,8 +798,14 @@ bool GSVulkanBackend::CollectFieldScanouts(PresentationFrame &out, uint64_t wait
         if (fence)
         {
             lock.unlock();
-            fence->wait_timeout(20'000'000ull);
-            lock.lock();
+            {
+                ps2x::waittimes::Scope waitScope(ps2x::waittimes::MainFence);   // DW5XL-DEBUG issue 109
+                fence->wait_timeout(20'000'000ull);
+            }
+            {
+                ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsLock);   // DW5XL-DEBUG issue 109
+                lock.lock();
+            }
             fence.reset();
         }
     }
