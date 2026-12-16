@@ -47,6 +47,44 @@ private:
 // Totals since start, ns per site (for tests).
 uint64_t total(Site site);
 
+// GS worker phases (issue 109): exclusive time, a phase nested in another pauses it, so the phases of one thread add
+// up to the time spent inside them. Printed as one [gsphases] line a second (ms per second of wall time).
+enum Phase : unsigned
+{
+    GsPacket,         // GIF packet decoding in the GS front end (what is left after the phases below)
+    GsCall,           // calls queued with the packets (native batches, frame records, presents): what is left
+    NativeAdd,        // new renderer: taking a draw (triangles, state, texture lookup)
+    NativeFlush,      // new renderer: drawing its queue (groups, command recording, effects, submit)
+    NativeWriteBack,  // new renderer: pictures written back to VRAM, uploads into its pictures
+    TexMemory,        // texture replacement: watching uploads and draws (hashing)
+    PgsRegisters,     // paraLLEl-GS: register writes outside its draws (palette loads, transfers)
+    PgsUpload,        // paraLLEl-GS: image data into its VRAM, reads from it
+    PgsDraw,          // paraLLEl-GS: draws it was handed
+    PgsFlush,         // paraLLEl-GS: flushing its work to the GPU
+    Present,          // field scanouts and pictures for the window
+    PhaseCount
+};
+
+const char *name(Phase phase);
+uint64_t total(Phase phase);
+
+class PhaseScope
+{
+public:
+    explicit PhaseScope(Phase phase);
+    ~PhaseScope();
+    PhaseScope(const PhaseScope &) = delete;
+    PhaseScope &operator=(const PhaseScope &) = delete;
+
+private:
+    Phase m_phase;
+    PhaseScope *m_parent;
+    std::chrono::steady_clock::time_point m_start;
+};
+
+// "phase=ms ..." per second of wall time since the last call ("" on the first call).
+std::string phaseReport();
+
 // For the stats loop: "site=ms ..." in ms per second of wall time since the last call, every site
 // ("" on the first call).
 std::string report();

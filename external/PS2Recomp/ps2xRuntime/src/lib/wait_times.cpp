@@ -28,6 +28,73 @@ uint64_t total(Site site)
     return site < SiteCount ? g_ns[site].load(std::memory_order_relaxed) : 0u;
 }
 
+namespace
+{
+std::array<std::atomic<uint64_t>, PhaseCount> g_phaseNs{};
+thread_local PhaseScope *t_current = nullptr;
+
+uint64_t since(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to)
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
+}
+} // namespace
+
+const char *name(Phase phase)
+{
+    static const char *const names[PhaseCount] = {"packet",   "call",       "nativeAdd", "nativeFlush",
+                                                  "nativeWriteBack", "texMemory", "pgsRegisters", "pgsUpload",
+                                                  "pgsDraw",  "pgsFlush",   "present"};
+    return phase < PhaseCount ? names[phase] : "?";
+}
+
+uint64_t total(Phase phase)
+{
+    return phase < PhaseCount ? g_phaseNs[phase].load(std::memory_order_relaxed) : 0u;
+}
+
+PhaseScope::PhaseScope(Phase phase) : m_phase(phase), m_parent(t_current), m_start(std::chrono::steady_clock::now())
+{
+    if (m_parent)   // the outer phase stops counting while this one runs
+        g_phaseNs[m_parent->m_phase].fetch_add(since(m_parent->m_start, m_start), std::memory_order_relaxed);
+    t_current = this;
+}
+
+PhaseScope::~PhaseScope()
+{
+    const auto now = std::chrono::steady_clock::now();
+    g_phaseNs[m_phase].fetch_add(since(m_start, now), std::memory_order_relaxed);
+    t_current = m_parent;
+    if (m_parent) m_parent->m_start = now;   // and counts again from here
+}
+
+std::string phaseReport()
+{
+    static std::array<uint64_t, PhaseCount> last{};
+    static std::chrono::steady_clock::time_point lastAt{};
+    const auto now = std::chrono::steady_clock::now();
+    std::array<uint64_t, PhaseCount> current{};
+    for (unsigned i = 0; i < PhaseCount; ++i) current[i] = g_phaseNs[i].load(std::memory_order_relaxed);
+    std::string line;
+    if (lastAt != std::chrono::steady_clock::time_point{})
+    {
+        const double wallNs = static_cast<double>(since(lastAt, now));
+        char buf[64];
+        double sum = 0;
+        for (unsigned i = 0; i < PhaseCount && wallNs > 0; ++i)
+        {
+            const double ms = static_cast<double>(current[i] - last[i]) / 1e6 * 1e9 / wallNs;
+            sum += ms;
+            std::snprintf(buf, sizeof(buf), "%s%s=%.0f", line.empty() ? "" : " ", name(static_cast<Phase>(i)), ms);
+            line += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " | sum=%.0f ms per s", sum);
+        if (!line.empty()) line += buf;
+    }
+    last = current;
+    lastAt = now;
+    return line;
+}
+
 std::string report()
 {
     static std::array<uint64_t, SiteCount> last{};

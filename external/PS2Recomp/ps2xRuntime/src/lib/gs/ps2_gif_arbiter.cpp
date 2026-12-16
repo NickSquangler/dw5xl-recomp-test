@@ -102,12 +102,18 @@ void GifArbiter::workerLoop()
         }
         if (pkt.call)
         {
-            pkt.call();
+            {
+                ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::GsCall);   // DW5XL-DEBUG issue 109
+                pkt.call();
+            }
             pkt.call = nullptr;
             continue;
         }
         g_gifArbiterCurrentPath = static_cast<int>(pkt.pathId);
-        m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+        {
+            ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::GsPacket);   // DW5XL-DEBUG issue 109
+            m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
+        }
         g_gifArbiterCurrentPath = 0;
     }
 }

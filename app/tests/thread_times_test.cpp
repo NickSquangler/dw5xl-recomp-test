@@ -116,6 +116,40 @@ void waitChecks()
     }
     CHECK(line.find("gsFence=0") != std::string::npos);   // nothing since the first report
 }
+// Phase timers are exclusive: a nested phase pauses the outer one, so the outer gets only its own time.
+void phaseChecks()
+{
+    namespace wt = ps2x::waittimes;
+    CHECK(std::string(wt::name(wt::NativeFlush)) == "nativeFlush");
+    const uint64_t outer0 = wt::total(wt::GsPacket), inner0 = wt::total(wt::PgsUpload);
+    // the sleeps' real lengths (Windows sleeps overshoot by up to a timer tick)
+    const auto sleepMs = [](int ms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    double ownMs = 0, nestedMs = 0;
+    {
+        wt::PhaseScope outer(wt::GsPacket);
+        ownMs += sleepMs(20);
+        {
+            wt::PhaseScope inner(wt::PgsUpload);
+            nestedMs = sleepMs(60);
+        }
+        ownMs += sleepMs(20);
+    }
+    const double outerMs = double(wt::total(wt::GsPacket) - outer0) / 1e6;
+    const double innerMs = double(wt::total(wt::PgsUpload) - inner0) / 1e6;
+    std::printf("phases: outer %.1f ms (own sleeps %.1f), inner %.1f ms (its sleep %.1f)\n", outerMs, ownMs, innerMs, nestedMs);
+    CHECK(std::fabs(innerMs - nestedMs) < 2.0);
+    CHECK(std::fabs(outerMs - ownMs) < 2.0);   // its own sleeps, not the nested one
+    CHECK(outerMs < ownMs + nestedMs * 0.5);
+    CHECK(wt::phaseReport().empty());   // first call
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const std::string line = wt::phaseReport();
+    std::printf("gsphases: %s\n", line.c_str());
+    CHECK(line.find("packet=0") != std::string::npos && line.find("sum=") != std::string::npos);
+}
 } // namespace
 
 int main()
@@ -123,6 +157,7 @@ int main()
     arithmeticChecks();
     liveChecks();
     waitChecks();
+    phaseChecks();
     std::printf("%s\n", g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;
 }

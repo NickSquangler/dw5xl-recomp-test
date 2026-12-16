@@ -198,6 +198,7 @@ struct GSVulkanBackend::Impl
     {
         if (dirty)
         {
+            ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsFlush);   // DW5XL-DEBUG issue 109
             gs.flush();
             dirty = false;
         }
@@ -332,6 +333,7 @@ struct GSVulkanBackend::Impl
     {
         if (native && native->pending())
         {
+            ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeFlush);   // DW5XL-DEBUG issue 109
             native->flush(gs);
             dirty = true;
         }
@@ -347,6 +349,7 @@ struct GSVulkanBackend::Impl
         if (keepShown) return;
         if (native && native->hasNewerPictures())
         {
+            ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeWriteBack);   // DW5XL-DEBUG issue 109
             native->writeBack(gs, keepShown, reason);
             dirty = true;
         }
@@ -372,6 +375,7 @@ struct GSVulkanBackend::Impl
     bool submitNative(const GSNativeDraw &draw)
     {
         using Add = ps2x::gs::NativeRenderer::Add;
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
         if (!nativeReady()) return false;
         Add r = native->add(draw, textures.get());
         for (int retry = 0; r == Add::Flush && retry < 4; ++retry)   // (a draw can need the queue drawn, then a
@@ -381,7 +385,7 @@ struct GSVulkanBackend::Impl
         }
         if (r != Add::Ok) return false;
         ++ps2x::native::counters().accepted;   // DW5XL-DEBUG issue 101
-        if (textures) textures->memory().noteDraw(draw.triangles.front().state);
+        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(draw.triangles.front().state); }
         nativeStats();
         return true;
     }
@@ -389,6 +393,7 @@ struct GSVulkanBackend::Impl
     bool submitPlainNative(const GSPrimitiveBatch &batch)
     {
         using Add = ps2x::gs::NativeRenderer::Add;
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
         if (!nativeReady()) return false;
         Add r = native->add(batch, textures.get());
         for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
@@ -402,7 +407,7 @@ struct GSVulkanBackend::Impl
             return false;
         }
         ++ps2x::native::counters().plain;
-        if (textures) textures->memory().noteDraw(batch.state);
+        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(batch.state); }
         nativeStats();
         return true;
     }
@@ -427,9 +432,10 @@ struct GSVulkanBackend::Impl
     }
     void submit(const GSPrimitiveBatch &b)
     {
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsDraw);   // DW5XL-DEBUG issue 109
         const auto &s = b.state; const auto &c = s.context;
         ensureTextures();
-        if (textures) textures->memory().noteDraw(s);
+        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(s); }
         unsigned type = s.prim.type;
         if (type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN) type = GS_PRIM_TRIANGLE;
         if (type == GS_PRIM_LINESTRIP) type = GS_PRIM_LINE;
@@ -479,6 +485,7 @@ struct GSVulkanBackend::Impl
 
     void imagePacket(const uint8_t *data, size_t count)
     {
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsUpload);   // DW5XL-DEBUG issue 109
         while (count)
         {
             const size_t bytes = std::min<size_t>(count, 0x7fff * 16u);
@@ -556,12 +563,14 @@ void GSVulkanBackend::EndCollectedFrame()
 void GSVulkanBackend::LoadClut(const GSTex0Reg &t, const GSTexClutReg &c)
 {
     auto lock = m_impl->access(false);   // registers only: queued native draws read their palettes from VRAM
+    ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsRegisters);   // DW5XL-DEBUG issue 109
     ++ps2x::native::counters().clutLoads;   // issue 102 step 0
     m_impl->reg(Reg::TEXCLUT, texclutBits(c)); m_impl->reg(Reg::TEX0_1, tex0Bits(t, true), true);
 }
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
 {
     auto lock = m_impl->access(false);
+    ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsRegisters);   // DW5XL-DEBUG issue 109
     auto &p = *m_impl;
     {
         // issue 102 step 0: transfers by direction and pixel format
@@ -578,12 +587,12 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
     if (p.native && c.direction != 0)
     {
         p.syncNative(false, c.direction == 1 ? ps2x::native::Counters::WbTransferRead : ps2x::native::Counters::WbLocalCopy);
-        if (c.direction == 2) p.native->uploadInto(p.gs, c);   // a local copy changes its destination like an upload
+        if (c.direction == 2) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeWriteBack); p.native->uploadInto(p.gs, c); }   // a local copy changes its destination like an upload
     }
-    else if (p.native) { p.native->uploadInto(p.gs, c); p.dirty = true; }
+    else if (p.native) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeWriteBack); p.native->uploadInto(p.gs, c); p.dirty = true; }
     p.transfer = c; p.transferState = {}; p.transferState.direction = c.direction;
     p.ensureTextures();
-    if (p.textures) p.textures->memory().beginTransfer(c);
+    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); p.textures->memory().beginTransfer(c); }
     p.transferState.totalPixels = uint32_t(c.trxreg.rrw) * c.trxreg.rrh;
     p.transferState.x = c.trxpos.dsax; p.transferState.y = c.trxpos.dsay;
     p.uploadedBytes = 0; p.uploadTail.clear(); p.fifo.clear(); p.fifoRead = 0;
@@ -598,7 +607,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &c)
     {
         const size_t bytes = (size_t(p.transferState.totalPixels) * transferBits(b.spsm) + 7u) / 8u;
         p.fifo.resize((bytes + 15u) & ~size_t(15u));
-        if (!p.fifo.empty()) p.gs.read_transfer_fifo(p.fifo.data(), uint32_t(p.fifo.size() / 16));
+        if (!p.fifo.empty()) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsUpload); p.gs.read_transfer_fifo(p.fifo.data(), uint32_t(p.fifo.size() / 16)); }
         p.fifo.resize(bytes); p.transferState.localToHostPendingBytes = bytes;
         p.transferState.copiedPixels = p.transferState.totalPixels;
         p.transferState.direction = 3;
@@ -613,7 +622,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
     if (p.transferState.direction != 0 || !p.transferState.totalPixels) return;
     const uint32_t bits = transferBits(p.transfer.bitbltbuf.dpsm);
     if (!bits || !p.transfer.trxreg.rrw) return;
-    if (p.textures) p.textures->memory().upload(data, bytes);
+    if (p.textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); p.textures->memory().upload(data, bytes); }
     p.uploadTail.insert(p.uploadTail.end(), data, data + bytes); p.uploadedBytes += bytes;
     p.transferState.copiedPixels = uint32_t(std::min<uint64_t>(p.transferState.totalPixels, p.uploadedBytes * 8u / bits));
     const bool complete = p.transferState.copiedPixels == p.transferState.totalPixels;
@@ -625,7 +634,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t bytes)
     if (complete) { p.transferState.direction = 3; p.transferState.totalPixels = 0; }
 }
 void GSVulkanBackend::Flush() { auto lock = m_impl->access(true, true); m_impl->flushIfDirty(); }
-void GSVulkanBackend::TextureFlush() { auto lock = m_impl->access(false); m_impl->reg(Reg::TEXFLUSH, 0, true); }
+void GSVulkanBackend::TextureFlush() { auto lock = m_impl->access(false); ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::PgsRegisters); m_impl->reg(Reg::TEXFLUSH, 0, true); }
 void GSVulkanBackend::Sync(GSSyncReason reason)
 {
     // (a finish or present sync reads no VRAM: the shown picture stays on the GPU; readbacks write it back)
@@ -678,6 +687,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &c, uint32_t rgba)
 }
 bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, PresentationFrame &out)
 {
+    ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::Present);   // DW5XL-DEBUG issue 109
     auto lock = m_impl->access(true, true); auto &p = *m_impl;
     p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
     p.saveCacheEarly();
@@ -758,6 +768,7 @@ std::shared_ptr<GSVulkanShare> GSVulkanBackend::VulkanShare()
 }
 bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {
+    ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::Present);   // DW5XL-DEBUG issue 109
     // GS side, in order with the game's GS work (issue 023): reads the field the PS2 has just finished showing.
     auto lock = m_impl->access(true, true); auto &p = *m_impl;
     p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
@@ -821,6 +832,7 @@ bool GSVulkanBackend::CollectFieldScanouts(PresentationFrame &out, uint64_t wait
 }
 PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
 {
+    ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::Present);   // DW5XL-DEBUG issue 109
     auto &p = *m_impl;
     PresentInto(request, p.scanoutState.lastFrame);
     std::lock_guard<std::mutex> lock(p.scanoutState.frameMutex);
