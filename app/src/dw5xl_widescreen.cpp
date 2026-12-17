@@ -234,6 +234,21 @@ void cameraAngles(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         std::memcpy(ram + dest, g_pictureAngles, sizeof(g_pictureAngles));
 }
 
+// Issue 123 step 1: the camera just rebuilt (as the picture will be drawn: FOV, aspect and the orbit included) goes to
+// the native renderer in stream order, ahead of the frame's 3D draws; the frame record comes only at the frame's end.
+void sendFrameCamera(const uint8_t *ram, PS2Runtime *runtime, int cam)
+{
+    if (!g_scene || cam < 0 || cam >= kCameras || !ps2x::native::Scene::drawNative()) return;
+    static uint64_t s_seq = 0;
+    GSGameFrame c;   // through the GS backend: recorded in GS recordings (v5), held by the frame queue
+    c.id = ++s_seq;
+    c.camera = cam;
+    std::memcpy(c.screen, ram + kScreen + uint32_t(cam) * 0x40u, sizeof(c.screen));
+    auto queue = [runtime, c] { runtime->gifArbiter().submitCall([runtime, c] { runtime->gs().frameCamera(c); }); };
+    if (!ps2x::device::submitGsCall(runtime->memory(), queue))
+        queue();
+}
+
 void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     const int cam = int(getRegU32(ctx, 4));
@@ -269,6 +284,7 @@ void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     }
     if (g_scene && g_sceneAspect != dw5xl::widescreen::Aspect4x3 && cam >= 0 && cam < kCameras)
         widen(ram, cam, kFactors[g_sceneAspect]);
+    sendFrameCamera(ram, runtime, cam);   // issue 123 step 1
 }
 
 void viewAngle(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
@@ -539,6 +555,7 @@ void install(PS2Runtime &runtime)
         ps2x::native::Scene::setShadowAngle(text == "game" ? 0 : text == "60" ? 60 : 45);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
     if (ps2x::settings::loadText("parallax", text)) ps2x::native::Scene::setParallax(text == "on");   // issue 126: GROUND DEPTH
+    if (ps2x::settings::loadText("stage_ground", text)) ps2x::native::Scene::setStageGroundFull(text == "full");   // issue 133
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
     if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");

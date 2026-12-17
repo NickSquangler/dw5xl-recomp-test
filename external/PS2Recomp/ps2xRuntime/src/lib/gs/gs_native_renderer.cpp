@@ -207,7 +207,10 @@ ResourceLayout lightsLayout()
 {
     ResourceLayout l = effectsLayout();
     l.sets[0].storage_buffer_mask |= 1u << 12;
-    for (int i = 7; i < 13; ++i) l.sets[0].meta[i].array_size = 1;
+    // issue 122: the pack's flame textures (13..15) and their colour gradient (16)
+    l.sets[0].sampled_image_mask |= 0xFu << 13;
+    l.sets[0].fp_mask |= 0xFu << 13;
+    for (int i = 7; i < 17; ++i) l.sets[0].meta[i].array_size = 1;
     return l;
 }
 ResourceLayout rtLayout()
@@ -217,6 +220,15 @@ ResourceLayout rtLayout()
     l.sets[0].storage_buffer_mask |= (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
     for (int i = 7; i < 13; ++i) l.sets[0].meta[i].array_size = 1;
     l.push_constant_size = sizeof(RtPush);
+    return l;
+}
+// issue 122: the traced effect lights also read the pack's flames (13..16, as lightsLayout)
+ResourceLayout lightsRtLayout()
+{
+    ResourceLayout l = rtLayout();
+    l.sets[0].sampled_image_mask |= 0xFu << 13;
+    l.sets[0].fp_mask |= 0xFu << 13;
+    for (int i = 13; i < 17; ++i) l.sets[0].meta[i].array_size = 1;
     return l;
 }
 // Issue 101 M3: the SMAA passes (native_smaa_*.vert/.frag): the picture's metrics as push constants, a full-picture
@@ -264,9 +276,9 @@ ResourceLayout fragmentLayout()
     l.sets[0].sampler_mask = 0x21u;      // the HD replacements' sampler; 5: the shine maps' (trilinear)
     l.sets[0].sampled_image_mask = 2u | 0x40u;   // the shadow map; 6: the shadow cascades' atlas (issue 106)
     l.sets[0].uniform_buffer_mask = 4u;  // the shadow block
-    l.sets[0].storage_buffer_mask = 0x18u | 0x80u;   // VRAM (texels, CLUTs), the draw states; 7: reflection records (116)
+    l.sets[0].storage_buffer_mask = 0x18u | 0x80u | 0x100u;   // VRAM (texels, CLUTs), the draw states; 7: reflection records (116); 8: floor materials (131)
     l.sets[0].fp_mask = 3u | 0x40u;
-    for (int i = 0; i < 8; ++i) l.sets[0].meta[i].array_size = 1;
+    for (int i = 0; i < 9; ++i) l.sets[0].meta[i].array_size = 1;
     // set 1: every HD replacement a group uses, one array (bindless): a texture change does not split the draws
     l.sets[1].separate_image_mask = 1u;
     l.sets[1].fp_mask = 1u;
@@ -430,11 +442,47 @@ struct NativeRenderer::State
     float maxColor[4];
 };
 static_assert(sizeof(NativeRenderer::Vertex) == 68, "vertex layout");
+// Issue 131: a floor draw's material for the fragment shader (native_draw.frag GroundInfo)
+struct NativeRenderer::GroundInfo
+{
+    float world[3][4];    // view -> the stage's space
+    float mean[4];        // the material's average colour (0..1) and height
+    uint32_t albedo, normal;
+    float invSize, depth;
+    uint32_t flags;       // bit 0: an overlay layer
+    float pad[3];
+};
+// (96 bytes, as the shader reads it: 3 + 1 vec4, 2 uints, 2 floats, 1 uint, 3 floats)
+namespace
+{
+// the inverse of a model-to-view transform [A | t] (rows): view -> model (false: A does not invert)
+bool invertRows(const float m[3][4], float out[3][4])
+{
+    const double det = double(m[0][0]) * (double(m[1][1]) * m[2][2] - double(m[1][2]) * m[2][1]) -
+                       double(m[0][1]) * (double(m[1][0]) * m[2][2] - double(m[1][2]) * m[2][0]) +
+                       double(m[0][2]) * (double(m[1][0]) * m[2][1] - double(m[1][1]) * m[2][0]);
+    if (!(std::fabs(det) > 1e-12)) return false;
+    double inv[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+        {
+            const int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+            inv[i][j] = (double(m[i1][j1]) * m[i2][j2] - double(m[i1][j2]) * m[i2][j1]) / det;
+        }
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j) out[i][j] = float(inv[i][j]);
+        out[i][3] = float(-(inv[i][0] * m[0][3] + inv[i][1] * m[1][3] + inv[i][2] * m[2][3]));
+    }
+    return true;
+}
+}
 
 // A run of queued draws with the same pipeline state (their GS states differ per vertex).
 struct NativeRenderer::Draw
 {
     uint32_t first = 0, count = 0;   // issue 109 step 7: its vertices in m_vertices (before: a list of its own)
+    uint32_t ifirst = 0, icount = 0; // issue 135: an indexed draw's indices in m_indices (icount 0: a triangle list)
     Vulkan::ImageHandle texture;  // an HD replacement, or null (texels read from VRAM); bound in the group's array
     bool linear = false;
     uint8_t anisotropy = 0;       // M2: an HD replacement sampled with its mip levels and up to this many taps (0: level 0)
@@ -465,7 +513,7 @@ struct NativeRenderer::Draw
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
-               failMode == o.failMode && std::memcmp(scissor, o.scissor, sizeof(scissor)) == 0;
+               failMode == o.failMode && (icount != 0u) == (o.icount != 0u) && std::memcmp(scissor, o.scissor, sizeof(scissor)) == 0;
     }
 };
 
@@ -490,6 +538,7 @@ struct NativeRenderer::Impl
     Program *texDecode = nullptr;   // issue 103 step 3
     Program *rt = nullptr, *lightsRt = nullptr;   // issue 116: the ray-traced passes, the effect lights with traced shadows
     bool rtCapable = false;
+    std::vector<RTASHandle> worldBlas;   // issue 123 steps 2-3: one per WorldCache model (index = model)
     Program *smaaEdge = nullptr, *smaaWeight = nullptr, *smaaBlend = nullptr;   // issue 101 M3
     ImageHandle smaaArea, smaaSearch, smaaEdges, smaaWeights;
     ImageHandle shadowMap;
@@ -512,6 +561,78 @@ struct NativeRenderer::Impl
         info.layout = ImageLayout::General;
         cascadeAtlas = device.create_image(info);
         cascadeSize = size; cascadeCols = cols; cascadeRows = rows;
+    }
+    // Issue 135 step 9: long-lived buffers for the queue's vertices and indices. A flush takes the next free place
+    // in the current chunk; a chunk is used again from its start only after the GPU has finished every frame context
+    // that read it: the device's contexts are used in turn and one is begun only when its earlier work is done, so
+    // that is once as many context changes were seen as the device has contexts (changes we do not see only make
+    // us wait longer).
+    struct FlushChunk
+    {
+        BufferHandle buffer;
+        uint8_t *mapped = nullptr;
+        VkDeviceSize size = 0, used = 0;
+        uint64_t lastEpoch = 0;
+    };
+    std::vector<FlushChunk> flushChunks;
+    int flushCurrent = -1;
+    uint64_t flushEpoch = 0;
+    unsigned flushContext = ~0u;
+    bool flushChunksBroken = false;   // the memory could not be mapped: copies per run as before
+    struct FlushPlace { const Buffer *buffer = nullptr; VkDeviceSize offset = 0; };
+    static VkDeviceSize flushChunkBytes();
+    FlushPlace flushPlace(const void *data, VkDeviceSize bytes)
+    {
+        const VkDeviceSize kChunk = flushChunkBytes();
+        const unsigned context = device.get_current_frame_context();
+        if (context != flushContext) { flushContext = context; ++flushEpoch; }
+        const uint64_t contexts = device.get_num_frame_contexts();
+        FlushChunk *c = flushCurrent >= 0 ? &flushChunks[size_t(flushCurrent)] : nullptr;
+        if (c) c->used = (c->used + 15u) & ~VkDeviceSize(15u);
+        if (!c || c->used + bytes > c->size)
+        {
+            c = nullptr;
+            for (size_t i = 0; i < flushChunks.size() && !c; ++i)
+                if (int(i) != flushCurrent && flushChunks[i].size >= bytes && flushChunks[i].lastEpoch + contexts <= flushEpoch)
+                {
+                    c = &flushChunks[i];
+                    flushCurrent = int(i);
+                    native::counters().flushChunks[2].fetch_add(1, std::memory_order_relaxed);
+                }
+            if (!c)
+            {
+                if (flushChunks.size() >= 64u)   // (a bound: let go of the ones the GPU is done with)
+                {
+                    const BufferHandle keep = flushCurrent >= 0 ? flushChunks[size_t(flushCurrent)].buffer : BufferHandle{};
+                    flushChunks.erase(std::remove_if(flushChunks.begin(), flushChunks.end(), [&](const FlushChunk &f) {
+                        return f.buffer.get() != keep.get() && f.lastEpoch + contexts <= flushEpoch; }), flushChunks.end());
+                }
+                FlushChunk made;
+                BufferCreateInfo info{};
+                info.size = std::max(kChunk, bytes);
+                info.domain = BufferDomain::LinkedDeviceHost;   // (as Granite's vertex pools)
+                info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                made.buffer = device.create_buffer(info, nullptr);
+                made.mapped = made.buffer ? static_cast<uint8_t *>(device.map_host_buffer(*made.buffer, MEMORY_ACCESS_WRITE_BIT)) : nullptr;
+                if (!made.mapped)
+                {
+                    flushChunksBroken = true;
+                    return {};
+                }
+                made.size = info.size;
+                flushChunks.push_back(std::move(made));
+                flushCurrent = int(flushChunks.size()) - 1;
+                c = &flushChunks.back();
+                native::counters().flushChunks[0].fetch_add(1, std::memory_order_relaxed);
+            }
+            c->used = 0;
+        }
+        FlushPlace place{c->buffer.get(), c->used};
+        std::memcpy(c->mapped + c->used, data, size_t(bytes));
+        c->used += bytes;
+        c->lastEpoch = flushEpoch;
+        native::counters().flushChunks[1].fetch_add(1, std::memory_order_relaxed);
+        return place;
     }
     BufferHandle scratch;
     BufferHandle reflect;   // issue 116: the shiny pixels' records (16 bytes per picture pixel)
@@ -711,6 +832,58 @@ struct NativeRenderer::Impl
             scratch = device.create_buffer(info);
         }
     }
+    // Issue 122: the pack's flame textures (13..15) and colour gradient (16) for native_lights.comp, uploaded once per
+    // loaded pack (the blank image where a binding has none)
+    const void *flamesKey = nullptr;
+    ImageHandle flameImages[4];
+    bool flamesReady = false;
+    static ImageHandle uploadDds(Device &dev, const DdsImage &img)
+    {
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        switch (img.format)
+        {
+        case DdsFormat::RGBA8: break;
+        case DdsFormat::BC1: format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
+        case DdsFormat::BC2: format = VK_FORMAT_BC2_UNORM_BLOCK; break;
+        case DdsFormat::BC3: format = VK_FORMAT_BC3_UNORM_BLOCK; break;
+        case DdsFormat::BC7: format = VK_FORMAT_BC7_UNORM_BLOCK; break;
+        }
+        if (!dev.image_format_is_supported(format, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT)) return {};
+        auto info = ImageCreateInfo::immutable_2d_image(img.width, img.height, format);
+        info.levels = std::max(1u, img.levels);
+        std::vector<ImageInitialData> initial(info.levels);
+        size_t at = 0;
+        for (uint32_t l = 0; l < info.levels; ++l)
+        {
+            initial[l].data = img.data.data() + at;
+            at += ddsLevelBytes(img.format, ddsMipSide(img.width, l), ddsMipSide(img.height, l));
+        }
+        if (at > img.data.size()) return {};
+        return dev.create_image(info, initial.data());
+    }
+    bool prepareFlames(const PackFlames *flames)
+    {
+        if (flames == flamesKey) return flamesReady;
+        flamesKey = flames;
+        flamesReady = false;
+        for (auto &i : flameImages) i.reset();
+        if (!flames) return false;
+        for (size_t t = 0; t < flames->textures.size() && t < 3; ++t)
+            flameImages[t] = uploadDds(device, flames->textures[t]);
+        flameImages[3] = uploadDds(device, flames->gradient);
+        flamesReady = flameImages[3] && std::all_of(flames->layers.begin(), flames->layers.end(),
+                                                    [&](const PackFlames::Layer &l) { return l.texture < 3 && flameImages[l.texture]; });
+        std::fprintf(stderr, "[native:lights] pack flames %s\n", flamesReady ? "on the GPU" : "could not be uploaded (BC7 not sampled?): noise volumes instead");
+        return flamesReady;
+    }
+    void bindFlames(CommandBuffer &cmd)
+    {
+        for (uint32_t b = 0; b < 4; ++b)
+        {
+            const ImageHandle &img = flamesReady && flameImages[b] ? flameImages[b] : blank;
+            cmd.set_texture(0, 13 + b, img->get_view(), b == 3 ? StockSampler::LinearClamp : StockSampler::TrilinearClamp);
+        }
+    }
     void ensureReflect(VkDeviceSize bytes)
     {
         if (!reflect || reflect->get_create_info().size < bytes)
@@ -871,7 +1044,8 @@ struct NativeRenderer::Impl
             {
                 const ResourceLayout rl = rtLayout();
                 rt = device.request_program(device.request_shader(k_native_rt_comp, sizeof(k_native_rt_comp), &rl));
-                lightsRt = device.request_program(device.request_shader(k_native_lights_rt_comp, sizeof(k_native_lights_rt_comp), &rl));
+                const ResourceLayout rll = lightsRtLayout();   // issue 122
+                lightsRt = device.request_program(device.request_shader(k_native_lights_rt_comp, sizeof(k_native_lights_rt_comp), &rll));
                 rtCapable = rt && lightsRt;
             }
             native::Scene::setRayTracingSupported(rtCapable);
@@ -1246,6 +1420,100 @@ void NativeRenderer::samplePosition(uint32_t s, uint32_t xLog2, uint32_t yLog2, 
     y = float(sy) / float(dim);
 }
 
+namespace
+{
+bool worldToViewFromScreen(const float screen[16], const native::Camera &cam, float out[3][4]);
+// issue 123 steps 2-3: PS2X_WORLD_CACHE=0 leaves the world cache out (A/B: the ray-traced scene as before)
+bool worldCacheOn()
+{
+    static const bool on = [] { const char *e = std::getenv("PS2X_WORLD_CACHE"); return !(e && e[0] == '0'); }();
+    return on;
+}
+} // namespace
+
+// Issue 123 step 1: the cameras the game's camera rebuild sent through the GS stream since the last shadow map. The
+// newest is this frame's (the rebuild runs before the frame's draws); the one before it the last frame's, whose view
+// the casters are in.
+int NativeRenderer::takeFrameCameras(const native::Camera &cam, float motion[3][4])
+{
+    // The rebuild runs several times a frame, not always with the same matrix: the last one before the frame's first
+    // character is the frame's camera; "before" is the one taken at the last frame's first character (the view the
+    // casters were drawn in), never one of the rebuilds in between.
+    native::Scene::FrameCamera fc;
+    bool any = false;
+    while (native::Scene::popFrameCamera(fc))
+    {
+        if (fc.camera != 0) continue;   // single player: camera 0 draws the battle
+        if (std::memcmp(fc.screen, m_frameCameraScreen, sizeof(fc.screen)) == 0) continue;   // unchanged
+        if (any) ++native::counters().cameraSkipped;   // changed again before the frame's first character
+        std::memcpy(m_frameCameraScreen, fc.screen, sizeof(fc.screen));
+        any = true;
+    }
+    if (!any)
+    {
+        if (!m_frameCameraValid) return -1;
+        for (int r = 0; r < 3; ++r)   // the camera did not change: no motion
+            for (int c = 0; c < 4; ++c) motion[r][c] = r == c ? 1.0f : 0.0f;
+        return 0;
+    }
+    std::memcpy(m_frameCameraBefore, m_frameCamera, sizeof(m_frameCamera));
+    m_frameCameraBeforeValid = m_frameCameraValid;
+    m_frameCameraValid = worldToViewFromScreen(m_frameCameraScreen, cam, m_frameCamera);
+    if (!m_frameCameraValid || !m_frameCameraBeforeValid || !viewMotion(m_frameCameraBefore, m_frameCamera, motion))
+        return -1;
+    return 1;
+}
+
+// Issue 123 step 3: shadow maps (RT shadows off): the ended frame's cached placements in range and out of its picture
+// (buildings, trees, fences; not the ground, which casts nothing here either) join its casters in its view space, with
+// their texels and cut-out rules, so a building or tree that left the picture keeps its shadow.
+void NativeRenderer::addWorldCasters()
+{
+    if (!worldCacheOn() || !native::Scene::shadows() || native::Scene::rayTraced(native::Scene::RtShadows)) return;
+    if (!m_frameCameraValid || m_frameCameraSeq != m_frameSeq || !(std::fabs(m_shadow.camera[0]) > 0.0f)) return;
+    const uint64_t frame = m_frameSeq + 1u;
+    if (m_worldPlacedFrame != frame) m_world.placeFrame(m_rtInstances, m_frameCamera, frame);
+    m_worldPlacedFrame = frame;
+    const float picture[4] = {m_shadow.camera[0], m_shadow.camera[1], m_shadow.camera[2] - m_shadow.ofx, m_shadow.camera[3] - m_shadow.ofy};
+    const float rect[4] = {float(m_shadow.frame[0]), float(m_shadow.frame[1]), float(m_shadow.frame[2]), float(m_shadow.frame[3])};
+    static const float s_range = [] { const char *e = std::getenv("PS2X_WORLD_RANGE"); return e ? float(std::atof(e)) : 9000.0f; }();
+    std::vector<WorldCache::Instance> &unseen = m_rtWorldScratch;
+    unseen.clear();
+    m_world.unseen(m_frameCamera, picture, rect, s_range, frame, unseen);
+    const std::vector<WorldCache::Model> &models = m_world.models();
+    const std::vector<float> &arena = m_world.arenaVerts(), &arenaTexels = m_world.arenaTexels();
+    const std::vector<WorldCache::State> &states = m_world.arenaStates();
+    auto &n = native::counters();
+    for (const WorldCache::Instance &in : unseen)
+    {
+        const WorldCache::Model &model = models[in.model];
+        if (model.ground) continue;
+        const size_t first = size_t(model.first) * 3u, count = size_t(model.triangles) * 3u;
+        for (size_t v = first; v < first + count; ++v)
+        {
+            const float *p = &arena[v * 4u];
+            float rule = 0.0f;
+            const uint32_t state = uint32_t(p[3]);
+            if (state != 0u)
+            {
+                CasterState cs;
+                std::memcpy(&cs, states[state - 1u].words, sizeof(cs));
+                if (!(cs.rule & 0x80000000u))   // a cut-out: its texture's alpha decides (as the drawn casters)
+                {
+                    if (m_casterStates.empty() || std::memcmp(&m_casterStates.back(), &cs, sizeof(cs)) != 0) m_casterStates.push_back(cs);
+                    rule = float(m_casterStates.size());
+                }
+            }
+            const float *m = &in.modelToView[0][0];
+            m_casters.insert(m_casters.end(), {m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3], m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+                                               m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11], rule});
+            m_casterTexels.insert(m_casterTexels.end(), {rule != 0.0f ? arenaTexels[v * 2u] : 0.0f, rule != 0.0f ? arenaTexels[v * 2u + 1u] : 0.0f});
+        }
+        n.worldCasterTriangles += model.triangles;
+        ++n.worldCasterPieces;
+    }
+}
+
 // An orthographic view from the game's light over last frame's characters: rows map view space to the shadow
 // map's x, y (-1..1) and depth (0..1 over the casters, nearest to the light first).
 void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi)
@@ -1263,6 +1531,33 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
     m_shadow.ao = ao;
     m_shadow.view = int(native::Scene::effectView());
     m_shadow.groundPending = true;
+    // Issue 123 step 1: this frame's camera from the game's camera rebuild, and its motion from the last frame's,
+    // taken at every frame's first character whatever uses it (shadow maps here; the world cache later). Where
+    // pieces of ground also give a motion, the two are compared (counters; not with the frame queue).
+    {
+        const int byCamera = takeFrameCameras(mesh.camera, m_cameraMotion);
+        m_cameraMotionValid = byCamera >= 0;
+        if (m_frameCameraValid) m_frameCameraSeq = m_frameSeq;   // issue 123 steps 2-3: this frame's camera is known
+        auto &n = native::counters();
+        if (byCamera >= 0)
+        {
+            ++(byCamera == 1 ? n.cameraUsed : n.cameraSame);
+            float pieces[3][4];
+            if (!m_shadowFromThisFrame && native::frameMotion(m_piecesBefore, m_pieces, pieces) == native::MotionResult::Found)
+            {
+                if (sameMotion(pieces, m_cameraMotion)) ++n.cameraAgree;
+                else if (m_lastCameraMotionValid && sameMotion(pieces, m_lastCameraMotion)) ++n.cameraAgreeLag1;
+                else ++n.cameraDisagree;
+            }
+            std::memcpy(m_lastCameraMotion, m_cameraMotion, sizeof(m_cameraMotion));
+            m_lastCameraMotionValid = true;
+        }
+        else
+        {
+            ++n.cameraNone;
+            m_lastCameraMotionValid = false;
+        }
+    }
     if (!shadows) return;
     if (gpuTimes()) noteShadowLight(mesh);   // DW5XL-DEBUG issue 110 step 0
     float L[3];
@@ -1289,6 +1584,13 @@ void NativeRenderer::buildShadowFrame(const GSContext &c, const native::Batch &m
         const native::MotionResult found = native::frameMotion(m_piecesBefore, m_pieces, motion);
         ++native::counters().shadowMotion[size_t(found)];
         moved = found == native::MotionResult::Found;
+        // Issue 123 step 1: the camera's own motion (taken at the top), exact and present on every frame; the pieces
+        // of ground need the same piece in both frames
+        if (m_cameraMotionValid)
+        {
+            std::memcpy(motion, m_cameraMotion, sizeof(motion));
+            moved = true;
+        }
         if (moved)
         {
             for (size_t i = 0; i + 4 <= m_shadowCasters.size(); i += 4)
@@ -1880,7 +2182,25 @@ void NativeRenderer::traceFrameEnd()
 
 NativeRenderer::Add NativeRenderer::add(const GSNativeDraw &draw, GSTextureReplacer *textures)
 {
-    if (!draw.mesh || draw.triangles.empty() || draw.meshIndex.size() != draw.triangles.size())
+    if (draw.compact && draw.mesh && !draw.mesh->gsTriangles.empty() && draw.mesh->gsVertices.size() == draw.mesh->vertices.size())
+    {
+        // Issue 135 step 1, second half: one state and the mesh's own GS vertices and triangles, no per-triangle copy
+        if (!pictureReadTrace())   // (the trace reads whole triangles: it gets the expanded form below)
+        {
+            const size_t count = draw.triangleCount();   // (step 3: a draw may take a part of the mesh)
+            if (count == 0u)
+            {
+                ++m_stats.refused;
+                return Add::No;
+            }
+            return addPrims(draw.mesh.get(), nullptr, count, draw.mesh->gsTriangles.data() + draw.triFirst, textures, true,
+                            &draw.state, draw.mesh->gsVertices.data(), draw.vtxFirst, draw.vtxCount, &draw);
+        }
+        GSNativeDraw whole = draw;
+        whole.expand();
+        return add(whole, textures);
+    }
+    if (!draw.mesh || draw.compact || draw.triangles.empty() || draw.meshIndex.size() != draw.triangles.size())
     {
         ++m_stats.refused;
         return Add::No;
@@ -1939,9 +2259,75 @@ static bool spriteAligned(const GSPrimitiveBatch *prims, size_t count, bool line
     return true;
 }
 
-NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
-                                             const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState)
+// Issue 135 step 2: consecutive decoded batches with one GS state and one light (a character's parts, soldiers of
+// one kind) share what the intake works out from the state: the draw's pipeline state, its texture or replacement,
+// its shader state and flags. The next batch with the same state takes them from here instead of working them out
+// again; everything that depends on the batch's own vertices (its texels' pages, its rectangle, the order checks,
+// casters, the traced scene, the queue) runs as before. PS2X_MESH_JOIN=0 turns it off (A/B).
+struct NativeRenderer::JoinMemo
 {
+    bool valid = false;
+    GSDrawState state;
+    native::Kind kind = native::Kind::Character;
+    float light[3], lightColor[3], ambient[3], maxColor[4];
+    GSTextureReplacer *textures = nullptr;
+    bool frameBuilt = false, shadowValid = false;
+    Draw draw;
+    State st;
+    uint32_t flags = 0;
+    int texMode = 0;   // 0 no texture, 1 a replacement (no VRAM pages), 2 texels from VRAM (pages per batch)
+};
+namespace
+{
+std::atomic<int> g_meshJoin{-1};   // -1: not chosen yet (the environment decides)
+bool meshJoinOn()
+{
+    int on = g_meshJoin.load(std::memory_order_relaxed);
+    if (on < 0)
+    {
+        const char *v = std::getenv("PS2X_MESH_JOIN");
+        on = (v && *v == '0') ? 0 : 1;
+        g_meshJoin.store(on, std::memory_order_relaxed);
+    }
+    return on != 0;
+}
+}
+void NativeRenderer::setMeshJoin(bool on) { g_meshJoin.store(on ? 1 : 0, std::memory_order_relaxed); }
+// Issue 135: a decoded mesh handed on compact is queued as its own vertices plus an index list (a strip's vertices
+// once instead of once per triangle: about half the vertex data, out/135/census.log). PS2X_MESH_INDEXED=0: as a
+// triangle list, as before.
+namespace
+{
+std::atomic<int> g_meshIndexed{-1};
+bool meshIndexedOn()
+{
+    int on = g_meshIndexed.load(std::memory_order_relaxed);
+    if (on < 0)
+    {
+        const char *v = std::getenv("PS2X_MESH_INDEXED");
+        on = (v && *v == '0') ? 0 : 1;
+        g_meshIndexed.store(on, std::memory_order_relaxed);
+    }
+    return on != 0;
+}
+}
+void NativeRenderer::setMeshIndexed(bool on) { g_meshIndexed.store(on ? 1 : 0, std::memory_order_relaxed); }
+
+NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
+                                             const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState,
+                                             const GSDrawState *compactState, const GSVertex *compactVertices,
+                                             uint32_t vtxFirst, uint32_t vtxCount, const GSNativeDraw *part)
+{
+    static_assert(sizeof(Vertex) == sizeof(native::DrawVertex) && offsetof(Vertex, color) == offsetof(native::DrawVertex, color) &&
+                  offsetof(Vertex, stqf) == offsetof(native::DrawVertex, stqf) && offsetof(Vertex, normal) == offsetof(native::DrawVertex, normal) &&
+                  offsetof(Vertex, view) == offsetof(native::DrawVertex, view), "issue 135 step 5a: one vertex layout");
+    const size_t vbase = compactVertices ? vtxFirst : 0u;   // issue 135 step 3: the mesh vertex its first vertex is
+    // Issue 135: the compact form (prims null): every triangle has *compactState, triangle i's vertex k is
+    // compactVertices[meshIndex[i][k]]; STQ triangles of a mesh only (the caller's part)
+    const auto primVertexCount = [&](size_t i) -> uint32_t { return compactVertices ? 3u : prims[i].vertexCount; };
+    const auto primVertex = [&](size_t i, size_t k) -> const GSVertex & {
+        return compactVertices ? compactVertices[meshIndex[i][k]] : prims[i].vertices[k];
+    };
     ps2x::waittimes::AddProbe probe;   // DW5XL-DEBUG issue 109: the intake's steps, sampled
     using R = native::Counters::Refusal;
     const auto refuse = [&](R reason, int line) {
@@ -1952,7 +2338,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         return Add::No;
     };
     if (!count) return refuse(R::RefuseEmpty, __LINE__);
-    const GSDrawState &s = prims[0].state;
+    if (compactVertices && (!mesh || !compactState || compactState->prim.fst)) return refuse(R::RefuseShape, __LINE__);
+    const GSDrawState &s = compactVertices ? *compactState : prims[0].state;
     const GSContext &c = s.context;
     const bool sprite = s.prim.type == GS_PRIM_SPRITE;
     // Issue 101 (perf): lines and points are drawn here too (one PS2 pixel wide, as quads): before, each went to
@@ -1973,7 +2360,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     };
     // one state for the whole batch; issue 130 step 1: a caller that split its triangles by an exact comparison of
     // their states (oneState) has only the first's shape to check (the loop below cost per triangle on every draw)
-    if (oneState && prims[0].vertexCount != primVertices) return refuse(R::RefuseShape, __LINE__);
+    if (oneState && primVertexCount(0) != primVertices) return refuse(R::RefuseShape, __LINE__);
     for (size_t i = 0; i < (oneState ? 0u : count); ++i)
     {
         const GSPrimitiveBatch &t = prims[i];
@@ -2101,6 +2488,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         else
         {
             m_shadowFromThisFrame = false;
+            { FsTimer t{ps2x::waittimes::FsWorldCasters}; addWorldCasters(); }   // issue 123 step 3
             m_shadowCasters.swap(m_casters);
             m_shadowCasterTexels.swap(m_casterTexels);
             m_shadowCasterStates.swap(m_casterStates);
@@ -2116,8 +2504,53 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_rtPrevGround.swap(m_rtGround); m_rtGround.clear();
         m_rtPrevGroundTexels.swap(m_rtGroundTexels); m_rtGroundTexels.clear();
         m_rtPrevBatches = m_rtBatches; m_rtBatches = 0;
+        m_rtPrevInstances.swap(m_rtInstances); m_rtInstances.clear();   // issue 123
+        m_worldLastMesh = nullptr;
+        // issue 123: no battle camera for 10 s (another screen, another battle): the cached world goes
+        if (m_frameSeq > m_frameCameraSeq + 600u && (!m_world.models().empty() || m_world.placements()))
+        {
+            m_world.clear();
+            m_impl->worldBlas.clear();
+        }
         m_piecesBefore.swap(m_pieces);
         m_pieces.clear();
+        // DW5XL-DEBUG issue 123 step 0: the finished frame's static pieces placed in the world with its record
+        static const bool s_rangeCensus = [] { const char *e = std::getenv("PS2X_RANGE_CENSUS"); return e && *e == '1'; }();   // issue 130: was PS2X_STATS (~125 ms/s of the GS worker)
+        if (s_rangeCensus)
+        {
+            FsTimer censusTimer{ps2x::waittimes::FsCensus};
+            float w2v[3][4];
+            bool placed = false;
+            if (m_range.hasCamera() && m_gameFrame.id != 0 && m_gameFrame.id != m_rangeRecord)
+            {
+                const float *k = m_range.camera();
+                native::Camera cam;
+                cam.fx = k[0]; cam.fy = k[1]; cam.cx = k[2]; cam.cy = k[3]; cam.za = k[4]; cam.zb = k[5];
+                placed = worldToViewFromScreen(m_gameFrame.screen, cam, w2v);
+                m_rangeRecord = m_gameFrame.id;
+            }
+            std::string line;
+            if (m_range.endFrame(placed ? w2v : nullptr, std::chrono::steady_clock::now(), line))
+            {
+                const auto &n = native::counters();   // issue 123 step 1
+                std::fprintf(stderr, "%s cameras pushed=%llu atStart/same/none/skipped=%llu/%llu/%llu/%llu agree/lag1/disagree=%llu/%llu/%llu\n",
+                             line.c_str(), (unsigned long long)n.cameraPushed.load(), (unsigned long long)n.cameraUsed.load(),
+                             (unsigned long long)n.cameraSame.load(), (unsigned long long)n.cameraNone.load(), (unsigned long long)n.cameraSkipped.load(),
+                             (unsigned long long)n.cameraAgree.load(), (unsigned long long)n.cameraAgreeLag1.load(),
+                             (unsigned long long)n.cameraDisagree.load());
+                const WorldCache::Totals &w = m_world.totals();   // issue 123 steps 2-3 (totals since the start)
+                std::fprintf(stderr, "[native:world] models=%zu arenaTris=%zu placements=%zu candidates=%llu admitted=%llu unstable=%llu "
+                             "blas=%llu/%llu tris drawn/cached instances=%llu/%llu placements new/matched=%llu/%llu "
+                             "dropped picture/old=%llu/%llu clears=%llu casters pieces/tris=%llu/%llu\n",
+                             m_world.models().size(), m_world.arenaVerts().size() / 12u, m_world.placements(),
+                             (unsigned long long)w.candidates, (unsigned long long)w.admitted, (unsigned long long)w.unstable,
+                             (unsigned long long)n.worldBlasBuilt.load(), (unsigned long long)n.worldBlasTriangles.load(),
+                             (unsigned long long)n.worldDrawnInstances.load(), (unsigned long long)n.worldCachedInstances.load(),
+                             (unsigned long long)w.newPlacements, (unsigned long long)w.matchedPlacements,
+                             (unsigned long long)w.droppedInPicture, (unsigned long long)w.droppedOld, (unsigned long long)w.clears,
+                             (unsigned long long)n.worldCasterPieces.load(), (unsigned long long)n.worldCasterTriangles.load());
+            }
+        }
         m_charactersFar = 0;
         m_shadow = {};
         m_frameBuilt = false;
@@ -2225,6 +2658,33 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
     }
 
+    // Issue 135 step 2: the same state and light as the batch queued just before this one?
+    if (!m_join) m_join = std::make_shared<JoinMemo>();
+    JoinMemo &join = *m_join;
+    const bool joinable = mesh && mesh->kind != native::Kind::Terrain && !quad && !s.prim.fst && meshJoinOn();
+    const bool joined = joinable && join.valid && !m_draws.empty() && join.textures == textures && join.kind == mesh->kind &&
+                        join.frameBuilt == m_frameBuilt && join.shadowValid == m_shadow.valid &&
+                        std::memcmp(&join.state, &s, sizeof(s)) == 0;
+    // (a batch's light is its own: most batches that follow one with their state have another light (each part of a
+    // body carries its own: out/135/step2b.log), so the light is not part of the match and is set per batch below)
+    const bool sameLight = joined && std::memcmp(join.light, mesh->light, sizeof(join.light)) == 0 &&
+                           std::memcmp(join.lightColor, mesh->lightColor, sizeof(join.lightColor)) == 0 &&
+                           std::memcmp(join.ambient, mesh->ambient, sizeof(join.ambient)) == 0 &&
+                           std::memcmp(join.maxColor, mesh->maxColor, sizeof(join.maxColor)) == 0;
+    if (joinable && !joined)
+    {
+        // DW5XL-DEBUG issue 135 step 2: why not (0 nothing to follow, 1 new group or other renderer state, 2 another
+        // kind, 3 another texture (TEX0), 4 another state otherwise; 5 counts joined batches with another light)
+        GSDrawState other = join.state;
+        other.context.tex0 = s.context.tex0;
+        other.textureWidth = s.textureWidth; other.textureHeight = s.textureHeight;
+        const int why = !join.valid ? 0
+                        : (m_draws.empty() || join.textures != textures || join.frameBuilt != m_frameBuilt || join.shadowValid != m_shadow.valid) ? 1
+                        : join.kind != mesh->kind ? 2
+                        : std::memcmp(&other, &s, sizeof(s)) == 0 ? 3 : 4;
+        ++native::counters().meshJoinWhy[why];
+    }
+    join.valid = false;   // (set again below by a batch that can be followed)
     probe.at(ps2x::waittimes::AddTexture);
     Draw d;
     // issue 109 step 7: the draw's vertices are written straight to the end of the queue's store; every way out
@@ -2237,10 +2697,66 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         ~QueueVertices() { if (!kept) store.resize(start); }
         void reserve(size_t n) { if (store.capacity() < start + n) store.reserve(std::max(start + n, store.capacity() * 2u)); }
         void push_back(const Vertex &v) { store.push_back(v); }
+        void append(const Vertex *v, size_t n) { store.insert(store.end(), v, v + n); }
         size_t size() const { return store.size() - start; }
         Vertex *begin() { return store.data() + start; }
         Vertex *end() { return store.data() + store.size(); }
     } dv{m_vertices, m_vertices.size()};
+    // Texture: texels straight from VRAM in the fragment shader (every format, CLUTs included), or an HD replacement
+    State st{};
+    uint32_t flags = 0;
+    std::bitset<512> texPages;
+    bool readsPicture = false, readsOwnPicture = false;
+    uint32_t readPictureFbp = ~0u;   // issue 105: the picture's buffer
+    uint32_t pictureSource = ~0u;   // issue 103: the picture a copy sprite reads, and its texel span
+    double pictureSpan[4] = {};
+    const bool lightable = mesh && mesh->kind != native::Kind::Prop;
+    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !characterLike && lightable;
+    const bool shadowsOn = mesh && native::Scene::shadows() && !native::Scene::rayTraced(native::Scene::RtShadows);
+    // (issue 135 step 2: the pages a batch's VRAM texels live in, for a batch that works its state out and for one
+    // that takes it from the batch before)
+    const auto markVramPages = [&] {
+        const uint32_t psm = c.tex0.psm & 0x3Fu;
+        const bool pal = psm == 0x13 || psm == 0x14 || psm == 0x1B || psm == 0x24 || psm == 0x2C;
+        const uint32_t wms = c.clamp & 3u, wmt = (c.clamp >> 2) & 3u;
+        const uint32_t maxu = (c.clamp >> 14) & 0x3FFu, maxv = (c.clamp >> 34) & 0x3FFu;
+        const uint32_t tw = 1u << c.tex0.tw, th = 1u << c.tex0.th;
+        const uint32_t filterTaps = s.prim.fst ? 0u : uint32_t(native::Scene::textureFilter());
+    // the pages its texels and palette live in: an upload into them, or drawing into them, needs the queue
+    // drawn first
+    // (the texels the vertices span, when they stay inside the texture; else all of it)
+    double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
+    bool inside = true;
+    for (size_t i = 0; i < count && inside; ++i)
+        for (uint32_t k = 0; k < primVertexCount(i); ++k)
+        {
+            const GSVertex &pv = primVertex(i, k);
+            double u, v;
+            if (s.prim.fst) { u = pv.u / 16.0; v = pv.v / 16.0; }
+            else if (pv.q > 0.0f) { u = double(pv.s) / pv.q * tw; v = double(pv.t) / pv.q * th; }
+            else { inside = false; break; }
+            u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+        }
+    const double pad = d.linear ? 0.5 : 0.0;
+    inside = inside && !filterTaps &&   // M2: anisotropic taps reach past the vertices' texels
+              u0 - pad >= 0.0 && v0 - pad >= 0.0 && u1 + pad <= double(tw) && v1 + pad <= double(th);
+    if (inside)
+    {
+        const uint32_t x0 = uint32_t(std::floor(u0 - pad)), y0 = uint32_t(std::floor(v0 - pad));
+        const uint32_t x1 = std::max(x0, std::min(tw, uint32_t(std::ceil(u1 + pad))) - 1u);
+        const uint32_t y1 = std::max(y0, std::min(th, uint32_t(std::ceil(v1 + pad))) - 1u);
+        markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, x0, y0, x1 - x0 + 1u, y1 - y0 + 1u);
+    }
+    else
+        markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, std::max(tw, wms >= 2u ? maxu + 1u : 0u),
+                  std::max(th, wmt >= 2u ? maxv + 1u : 0u));
+    if (pal) markPages(texPages, c.tex0.cbp, 1, c.tex0.cpsm, 0, 0, 16, 16);
+    for (uint32_t l = 1; l <= (st.mip & 7u); ++l)   // M2: the game's smaller levels are read too
+        markPages(texPages, st.mipBase[l - 1u] & 0x3FFFu, std::max(1u, st.mipBase[l - 1u] >> 14), psm, 0, 0,
+                  std::max(1u, tw >> l), std::max(1u, th >> l));
+    };
+    if (!joined)
+    {
     d.blend = s.prim.abe ? blendSetup(c.alpha) : BlendSetup{true};
     if (!d.blend.ok) return refuse(R::RefuseBlend, __LINE__);
     d.alphaPass = s.prim.abe && fpsm == kCT32;
@@ -2255,14 +2771,6 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     d.scissor[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
     d.scissor[3] = c.scissor.y1;
 
-    // Texture: texels straight from VRAM in the fragment shader (every format, CLUTs included), or an HD replacement
-    State st{};
-    uint32_t flags = 0;
-    std::bitset<512> texPages;
-    bool readsPicture = false, readsOwnPicture = false;
-    uint32_t readPictureFbp = ~0u;   // issue 105: the picture's buffer
-    uint32_t pictureSource = ~0u;   // issue 103: the picture a copy sprite reads, and its texel span
-    double pictureSpan[4] = {};
     if (s.prim.tme)
     {
         const uint32_t psm = c.tex0.psm & 0x3Fu;
@@ -2346,9 +2854,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
             bool spanKnown = true;
             for (size_t i = 0; i < count && spanKnown; ++i)
-                for (uint32_t q = 0; q < prims[i].vertexCount; ++q)
+                for (uint32_t q = 0; q < primVertexCount(i); ++q)
                 {
-                    const GSVertex &pv = prims[i].vertices[q];
+                    const GSVertex &pv = primVertex(i, q);
                     double u, v;
                     if (s.prim.fst) { u = pv.u / 16.0; v = pv.v / 16.0; }
                     else if (pv.q > 0.0f) { u = double(pv.s) / pv.q * tw; v = double(pv.t) / pv.q * th; }
@@ -2379,38 +2887,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
         else
         {
-            // the pages its texels and palette live in: an upload into them, or drawing into them, needs the queue
-            // drawn first
-            // (the texels the vertices span, when they stay inside the texture; else all of it)
-            double u0 = 1e30, v0 = 1e30, u1 = -1e30, v1 = -1e30;
-            bool inside = true;
-            for (size_t i = 0; i < count && inside; ++i)
-                for (uint32_t k = 0; k < prims[i].vertexCount; ++k)
-                {
-                    const GSVertex &pv = prims[i].vertices[k];
-                    double u, v;
-                    if (s.prim.fst) { u = pv.u / 16.0; v = pv.v / 16.0; }
-                    else if (pv.q > 0.0f) { u = double(pv.s) / pv.q * tw; v = double(pv.t) / pv.q * th; }
-                    else { inside = false; break; }
-                    u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
-                }
-            const double pad = d.linear ? 0.5 : 0.0;
-            inside = inside && !filterTaps &&   // M2: anisotropic taps reach past the vertices' texels
-                      u0 - pad >= 0.0 && v0 - pad >= 0.0 && u1 + pad <= double(tw) && v1 + pad <= double(th);
-            if (inside)
-            {
-                const uint32_t x0 = uint32_t(std::floor(u0 - pad)), y0 = uint32_t(std::floor(v0 - pad));
-                const uint32_t x1 = std::max(x0, std::min(tw, uint32_t(std::ceil(u1 + pad))) - 1u);
-                const uint32_t y1 = std::max(y0, std::min(th, uint32_t(std::ceil(v1 + pad))) - 1u);
-                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, x0, y0, x1 - x0 + 1u, y1 - y0 + 1u);
-            }
-            else
-                markPages(texPages, c.tex0.tbp0, c.tex0.tbw, psm, 0, 0, std::max(tw, wms >= 2u ? maxu + 1u : 0u),
-                          std::max(th, wmt >= 2u ? maxv + 1u : 0u));
-            if (pal) markPages(texPages, c.tex0.cbp, 1, c.tex0.cpsm, 0, 0, 16, 16);
-            for (uint32_t l = 1; l <= (st.mip & 7u); ++l)   // M2: the game's smaller levels are read too
-                markPages(texPages, st.mipBase[l - 1u] & 0x3FFFu, std::max(1u, st.mipBase[l - 1u] >> 14), psm, 0, 0,
-                          std::max(1u, tw >> l), std::max(1u, th >> l));
+            markVramPages();
             // Issue 103 step 3: each level the shader reads, decoded once into an image of the texture cache. The
             // image covers every texel the wrap modes can reach (region modes: up to MIN|MAX), so the shader's own
             // wrapping and filtering stay as they are and only its fetch changes.
@@ -2475,8 +2952,6 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Phase 2: per-pixel lighting with the program's own light (Gouraud draws only: flat ones keep one colour).
     // Phase 3: the world programs light the vertex's own colour (flag 18: that colour comes in place of the output).
     // Props (trees, fences) are not lit by their program: they keep their output colours.
-    const bool lightable = mesh && mesh->kind != native::Kind::Prop;
-    const bool worldLight = native::Scene::perPixelLighting() && s.prim.iip && !characterLike && lightable;
     if (native::Scene::perPixelLighting() && s.prim.iip && lightable)
     {
         flags |= 1u << 16;
@@ -2553,26 +3028,93 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             flags |= 1u << 15;
             if (!(flags & (1u << 20)))   // without an HD replacement the map covers the same texels one would
                 for (int k = 0; k < 4; ++k) st.hdRect[k] = float(heightRect[k]);
-            const uint32_t depth = uint32_t(std::lround(std::min(native::Scene::parallaxDepth(), 255.0f) * 256.0f));
+            const uint32_t depth = uint32_t(std::lround(std::min(native::Scene::parallaxDepth(), 127.0f) * 256.0f));   // (bit 31: issue 131's materials)
             st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (std::min(depth, 0xFFFFu) << 16);
             const bool unlit = mesh->light[0] == 0.0f && mesh->light[1] == 0.0f && mesh->light[2] == 0.0f;
             for (int k = 0; k < 3; ++k) st.light[k] = unlit ? m_light[k] : mesh->light[k];
             ++native::counters().parallaxDraws;
         }
     }
+    // Issue 131 (GROUND MODERN): decoded floor whose texture is in ground_materials.txt draws its material, placed by
+    // the point's position in the stage (each ground run's model space is the stage's: its transform inverted), with
+    // issue 126's relief; flag 15 with pad[1] bit 31 and the draw's index in m_grounds.
+    if ((flags & 1u) && mesh && mesh->kind == native::Kind::Terrain && !readsPicture && native::Scene::groundModern() &&
+        textures && textures->hasGroundMaterials())
+        if (const GSTextureReplacer::GroundEntry *ge = textures->groundFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp))
+            if (const GSTextureReplacer::GroundMaterial *gm = textures->groundMaterial(m_impl->device, ge->material))
+            {
+                GroundInfo g{};
+                if (invertRows(mesh->modelToView, g.world))
+                {
+                    std::memcpy(g.mean, gm->mean, sizeof(g.mean));
+                    g.albedo = m_impl->hdSlot(gm->albedo);
+                    g.normal = m_impl->hdSlot(gm->normal);
+                    g.invSize = 1.0f / (gm->size * ge->scale);
+                    g.depth = gm->depth;
+                    g.flags = ge->layer ? 1u : 0u;
+                    if (m_grounds.empty() || std::memcmp(&m_grounds.back(), &g, sizeof(g)) != 0) m_grounds.push_back(g);
+                    flags |= 1u << 15;
+                    st.pad[1] = 0x80000000u | uint32_t(m_grounds.size() - 1u);
+                    const bool unlit = mesh->light[0] == 0.0f && mesh->light[1] == 0.0f && mesh->light[2] == 0.0f;
+                    for (int k = 0; k < 3; ++k) st.light[k] = unlit ? m_light[k] : mesh->light[k];
+                    ++native::counters().groundMaterialDraws;
+                }
+            }
     const uint32_t csel = (c.alpha >> 4) & 3u;
     flags |= csel << 13;
     // Shadows: characters, their weapons, buildings, trees and fences cast them (the terrain only receives: the ground pass).
     // Characters receive them while drawn; the world drawn before the first character gets them from the ground
     // pass, the world drawn after it (flag 19) as the ground does.
     // issue 116: traced sun shadows replace the maps (no casters for them, nothing receives them)
-    const bool shadowsOn = mesh && native::Scene::shadows() && !native::Scene::rayTraced(native::Scene::RtShadows);
     if (shadowsOn && m_shadow.valid && (character || m_frameBuilt)) flags |= (1u << 17) | (characterLike ? 0u : 1u << 19);
-    if ((flags & 1u) && !(flags & (1u << 24)) && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
+    if ((flags & 1u) && !(flags & (1u << 24)) && !compactVertices && spriteAligned(prims, count, d.linear)) flags |= 1u << 27;   // issue 101
     st.flags = flags;
     st.alphaRef = aref;
     st.fix = float((c.alpha >> 32) & 0xFFu) / 128.0f;
     st.fogColor = uint32_t(s.fogR) | (uint32_t(s.fogG) << 8) | (uint32_t(s.fogB) << 16);
+    if (joinable && !readsPicture && !textureCacheOn() && !(textures && textures->censusOn()) && !shineIdView())
+    {
+        join.valid = true;
+        join.state = s;
+        join.kind = mesh->kind;
+        std::memcpy(join.light, mesh->light, sizeof(join.light));
+        std::memcpy(join.lightColor, mesh->lightColor, sizeof(join.lightColor));
+        std::memcpy(join.ambient, mesh->ambient, sizeof(join.ambient));
+        std::memcpy(join.maxColor, mesh->maxColor, sizeof(join.maxColor));
+        join.textures = textures;
+        join.frameBuilt = m_frameBuilt;
+        join.shadowValid = m_shadow.valid;
+        join.draw = d;
+        join.st = st;
+        join.flags = flags;
+        join.texMode = !s.prim.tme ? 0 : (flags & (1u << 20)) ? 1 : 2;
+    }
+    if (joinable) ++native::counters().meshJoinMissed;
+    }
+    else
+    {
+        // the batch before had this state: its results; this batch's own texel pages; the counts a batch adds
+        d = join.draw;
+        st = join.st;
+        flags = join.flags;
+        if (join.texMode == 2) markVramPages();
+        if (flags & (1u << 16))   // lit per pixel: this batch's own light (the non-terrain kinds set nothing else from it)
+            for (int k = 0; k < 3; ++k)
+            {
+                st.light[k] = mesh->light[k];
+                st.lightColor[k] = mesh->lightColor[k];
+                st.ambient[k] = mesh->ambient[k];
+                st.maxColor[k] = mesh->maxColor[k];
+            }
+        if (!sameLight) ++native::counters().meshJoinWhy[5];   // DW5XL-DEBUG: joined with another light
+        if (flags & (1u << 26))
+        {
+            ++native::counters().shineDraws;
+            if (flags & (1u << 30)) ++native::counters().pbrDraws;
+        }
+        join.valid = true;
+        ++native::counters().meshJoined;
+    }
 
     probe.at(ps2x::waittimes::AddVertices);
     // Vertices: positions from the 3D mesh (the projection the program uses) or the GS's own, everything else from
@@ -2585,12 +3127,144 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const bool ps2 = !mesh || usePs2Positions();
     dv.reserve(count * (quad ? 6u : 3u));
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
-    const auto bound = [&](double x, double y) {
-        lo[0] = std::min(lo[0], int32_t(std::floor(x))); lo[1] = std::min(lo[1], int32_t(std::floor(y)));
-        hi[0] = std::max(hi[0], int32_t(std::ceil(x))); hi[1] = std::max(hi[1], int32_t(std::ceil(y)));
+    // (issue 135: floor and ceil without the library call, the same result: in the range an int holds the value is
+    // truncated and stepped; outside it the library's, as before)
+    const auto floorInt = [](double x) -> int32_t {
+        if (!(x > -2.0e9 && x < 2.0e9)) return int32_t(std::floor(x));
+        const int32_t i = int32_t(x);
+        return i - int32_t(x < double(i));
     };
-    for (size_t t = 0; t < count; ++t)
+    const auto ceilInt = [](double x) -> int32_t {
+        if (!(x > -2.0e9 && x < 2.0e9)) return int32_t(std::ceil(x));
+        const int32_t i = int32_t(x);
+        return i + int32_t(x > double(i));
+    };
+    const auto bound = [&](double x, double y) {
+        lo[0] = std::min(lo[0], floorInt(x)); lo[1] = std::min(lo[1], floorInt(y));
+        hi[0] = std::max(hi[0], ceilInt(x)); hi[1] = std::max(hi[1], ceilInt(y));
+    };
+    // Issue 135 (profile: the vertex loop was 14 % of the GS worker): a compact draw's vertices are worked out once
+    // per mesh vertex (a strip uses each in up to three triangles), with the same arithmetic as before.
+    struct UniqueBound { int32_t lo[2], hi[2]; bool bad; };
+    thread_local std::vector<Vertex> unique;
+    thread_local std::vector<UniqueBound> uniqueBound;
+    size_t uniqueCount = 0;
+    // (Gouraud only: a flat triangle takes its last vertex's colour, which a shared vertex cannot hold; not the
+    // static world kinds, whose triangle lists the world cache reads)
+    const bool indexed = compactVertices && count != 0u && s.prim.iip && meshIndexedOn() && mesh->kind != native::Kind::Terrain &&
+                         mesh->kind != native::Kind::Building && mesh->kind != native::Kind::Prop;
+    // Issue 135 step 5a: the mesh's draw vertices as the VU1 thread made them, when it made them for this draw's
+    // frame buffer offset and Z format: copied, with the part's bounds; nothing is worked out per vertex here
+    bool vertsCopied = false;
+    if (indexed)
     {
+        const uint64_t target = native::drawTargetKey(c.xyoffset.ofx, c.xyoffset.ofy, zpsm);
+        auto &n = native::counters();
+        if (part && part->hasBound && !part->boundBad && !worldLight && mesh->drawTarget == target &&
+            mesh->drawVertices.size() == mesh->vertices.size() && mesh->gsVertices.size() == mesh->vertices.size() &&
+            vbase < mesh->drawVertices.size() && part->boundLo[0] <= part->boundHi[0])
+        {
+            uniqueCount = std::min<size_t>(mesh->drawVertices.size() - vbase, vtxCount);
+            dv.reserve(uniqueCount);
+            dv.append(reinterpret_cast<const Vertex *>(mesh->drawVertices.data() + vbase), uniqueCount);
+            for (int k = 0; k < 2; ++k) { lo[k] = part->boundLo[k]; hi[k] = part->boundHi[k]; }
+            vertsCopied = true;
+            ++n.meshVertsCopied;
+        }
+        else
+        {
+            ++(mesh->drawTarget && mesh->drawTarget != target ? n.meshVertsOtherTarget : n.meshVertsWorked);
+            native::noteDrawTarget(c.xyoffset.ofx, c.xyoffset.ofy, zpsm);
+        }
+    }
+    if (compactVertices && !vertsCopied)
+    {
+        uniqueCount = std::min(mesh->vertices.size(), mesh->gsVertices.size());
+        uniqueCount = vbase >= uniqueCount ? 0u : std::min<size_t>(uniqueCount - vbase, vtxCount);
+        if (indexed) dv.reserve(uniqueCount);
+        else unique.resize(uniqueCount);
+        uniqueBound.resize(uniqueCount);
+        for (size_t mi = 0; mi < uniqueCount; ++mi)
+        {
+            const GSVertex &pv = compactVertices[vbase + mi];
+            const native::Vertex &mv = mesh->vertices[vbase + mi];
+            UniqueBound &ub = uniqueBound[mi];
+            Vertex v{};
+            double x, y, z;
+            ub.bad = false;
+            if (ps2)
+            {
+                x = pv.x - ofx;
+                y = pv.y - ofy;
+                z = pv.z;
+            }
+            else
+            {
+                if (!(mv.pos[2] > 1e-3f))
+                {
+                    ub.bad = true;
+                    if (indexed) dv.push_back(Vertex{});   // (keeps its number; a triangle that uses it refuses the draw)
+                    continue;
+                }
+                x = double(mesh->camera.fx) * mv.pos[0] / mv.pos[2] + mesh->camera.cx - ofx;
+                y = double(mesh->camera.fy) * mv.pos[1] / mv.pos[2] + mesh->camera.cy - ofy;
+                z = double(mesh->camera.za) + double(mesh->camera.zb) / mv.pos[2];
+            }
+            std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
+            v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
+            if (worldLight)
+                for (int ch = 0; ch < 3; ++ch) v.color[ch] = uint8_t(std::lround(std::clamp(mv.color[ch], 0.0f, 255.0f)));
+            z = std::clamp(z, 0.0, zmax);
+            v.pos[0] = float(x);
+            v.pos[1] = float(y);
+            v.pos[2] = float(z / 4294967296.0);
+            if (!worldLight) { v.color[0] = pv.r; v.color[1] = pv.g; v.color[2] = pv.b; }
+            v.color[3] = pv.a;
+            v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q;
+            v.stqf[3] = pv.fog / 255.0f;
+            ub.lo[0] = floorInt(x); ub.lo[1] = floorInt(y);
+            ub.hi[0] = ceilInt(x); ub.hi[1] = ceilInt(y);
+            if (indexed) dv.push_back(v);
+            else unique[mi] = v;
+        }
+    }
+    for (size_t t = vertsCopied ? count : 0u; t < count; ++t)
+    {
+        if (compactVertices)
+        {
+            // Issue 135: the mesh's own vertices, each worked out once above; a triangle copies its three
+            const std::array<uint16_t, 3> ix = {uint16_t(meshIndex[t][0] - vbase), uint16_t(meshIndex[t][1] - vbase), uint16_t(meshIndex[t][2] - vbase)};
+            if (ix[0] >= uniqueCount || ix[1] >= uniqueCount || ix[2] >= uniqueCount) return refuse(R::RefuseMeshData, __LINE__);
+            if (indexed)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    const UniqueBound &ub = uniqueBound[ix[size_t(k)]];
+                    if (ub.bad) return refuse(R::RefuseMeshData, __LINE__);
+                    lo[0] = std::min(lo[0], ub.lo[0]); lo[1] = std::min(lo[1], ub.lo[1]);
+                    hi[0] = std::max(hi[0], ub.hi[0]); hi[1] = std::max(hi[1], ub.hi[1]);
+                }
+                continue;
+            }
+            const Vertex &flat = unique[ix[2]];
+            for (int k = 0; k < 3; ++k)
+            {
+                const uint16_t mi = ix[size_t(k)];
+                const UniqueBound &ub = uniqueBound[mi];
+                if (ub.bad) return refuse(R::RefuseMeshData, __LINE__);
+                if (s.prim.iip) dv.push_back(unique[mi]);
+                else
+                {
+                    Vertex v = unique[mi];
+                    if (!worldLight) { v.color[0] = flat.color[0]; v.color[1] = flat.color[1]; v.color[2] = flat.color[2]; }
+                    v.color[3] = flat.color[3];
+                    dv.push_back(v);
+                }
+                lo[0] = std::min(lo[0], ub.lo[0]); lo[1] = std::min(lo[1], ub.lo[1]);
+                hi[0] = std::max(hi[0], ub.hi[0]); hi[1] = std::max(hi[1], ub.hi[1]);
+            }
+            continue;
+        }
         const GSPrimitiveBatch &tri = prims[t];
         if (sprite)
         {
@@ -2918,8 +3592,32 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_rect[0] = std::min(m_rect[0], rect[0]); m_rect[1] = std::min(m_rect[1], rect[1]);
         m_rect[2] = std::max(m_rect[2], rect[2]); m_rect[3] = std::max(m_rect[3], rect[3]);
     }
-    m_stats.triangles += dv.size() / 3u;
+    const size_t drawTriangles = indexed ? count : dv.size() / 3u;
+    // a draw's vertices in triangle order, whichever way they are queued
+    const auto eachTriangleVertex = [&](const auto &fn) {
+        if (indexed)
+        {
+            const Vertex *base = dv.begin();
+            for (size_t t = 0; t < count; ++t)
+                for (size_t k = 0; k < 3u; ++k) fn(base[meshIndex[t][k] - vbase]);
+        }
+        else
+            for (const Vertex &v : dv) fn(v);
+    };
+    m_stats.triangles += drawTriangles;
     ++m_stats.draws;
+    probe.at(ps2x::waittimes::AddCensus);   // issue 128 step 0
+    // DW5XL-DEBUG issue 123 step 0: every decoded batch into the range census (PS2X_RANGE_CENSUS=1, issue 130)
+    static const bool s_rangeCensus = [] { const char *e = std::getenv("PS2X_RANGE_CENSUS"); return e && *e == '1'; }();   // issue 130: was PS2X_STATS (~125 ms/s of the GS worker)
+    if (s_rangeCensus && mesh && dv.size() != 0u)
+    {
+        static_assert(sizeof(Vertex) % sizeof(float) == 0, "vertex stride in floats");
+        const int scissor[4] = {int(c.scissor.x0), int(c.scissor.y0), int(c.scissor.x1), int(c.scissor.y1)};
+        const bool outside = RangeCensus::outsidePicture(&dv.begin()->view[0], dv.size(), sizeof(Vertex) / sizeof(float), &mesh->camera.fx,
+                                                         c.xyoffset.ofx / 16.0f, c.xyoffset.ofy / 16.0f, scissor);
+        const bool isStatic = mesh->kind == native::Kind::Terrain || mesh->kind == native::Kind::Building || mesh->kind == native::Kind::Prop;
+        m_range.note(isStatic, mesh->modelKey, mesh->modelToView, uint32_t(drawTriangles), outside, &mesh->camera.fx);
+    }
     probe.at(ps2x::waittimes::AddCasters);
     if (shadowsOn)
     {
@@ -2938,8 +3636,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 rule = float(m_casterStates.size());
             }
             const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
-            for (const Vertex &v : dv)
-            {
+            eachTriangleVertex([&](const Vertex &v) {
                 m_casters.insert(m_casters.end(), {v.view[0], v.view[1], v.view[2], rule});
                 float u = 0.0f, w = 0.0f;
                 if (rule != 0.0f)
@@ -2948,12 +3645,70 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     else if (v.stqf[2] != 0.0f) { u = v.stqf[0] / v.stqf[2] * tw; w = v.stqf[1] / v.stqf[2] * th; }
                 }
                 m_casterTexels.insert(m_casterTexels.end(), {u, w});
-            }
+            });
             ++native::counters().casterBatches;   // DW5XL-DEBUG issue 110 step 0
             if (rule != 0.0f) ++native::counters().casterCutout;
         }
         if (character)
-            for (const Vertex &v : dv) m_charactersFar = std::max(m_charactersFar, v.view[2]);
+            eachTriangleVertex([&](const Vertex &v) { m_charactersFar = std::max(m_charactersFar, v.view[2]); });
+    }
+    probe.at(ps2x::waittimes::AddWorld);   // issue 128 step 0
+    // Issue 123 steps 2-3: the static pieces (terrain, buildings, trees, fences) go into the world cache while rays or
+    // shadow maps use it; the ones out of the picture then stay in the traced scene and among the shadow casters.
+    // A draw of an admitted model: worldModel >= 0 (the RT scene draws it as an instance).
+    int worldModel = -1;
+    if (mesh)
+    {
+        if (mesh != m_worldLastMesh)
+        {
+            m_worldLastMesh = mesh;
+            m_worldOrdinal = 0;
+        }
+        else
+            ++m_worldOrdinal;
+    }
+    const bool worldStatic = mesh && mesh->modelKey &&
+                             (mesh->kind == native::Kind::Terrain || mesh->kind == native::Kind::Building || mesh->kind == native::Kind::Prop);
+    if (worldStatic && worldCacheOn() && ((native::Scene::rayTraced(native::Scene::RtAll) && m_impl->rtCapable) || shadowsOn))
+    {
+        WorldCache::State ws{};
+        const bool textured = s.prim.tme;
+        if (textured)
+        {
+            const bool cutout = c.tex0.tcc && ((ate && atst != 0u) || s.prim.abe);
+            CasterState cs{};
+            cs.tex0 = st.tex0; cs.tex1 = st.tex1; cs.texa = st.texa; cs.regionU = st.regionU & 0xFFFFFu; cs.regionV = st.regionV;
+            cs.rule = (c.clamp & 3u) | (((c.clamp >> 2) & 3u) << 2) | (ate ? 16u | (atst << 5) | (aref << 8) : 0u) |
+                      (cutout ? 0u : 0x80000000u);
+            static_assert(sizeof(cs) == sizeof(ws.words), "the cache keeps CasterStates");
+            std::memcpy(ws.words, &cs, sizeof(cs));
+        }
+        const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
+        std::vector<float> &uv = m_worldTexels;
+        uv.clear();
+        uv.reserve(dv.size() * 2u);
+        for (const Vertex &v : dv)
+        {
+            float u = 0.0f, w = 0.0f;
+            if (textured)
+            {
+                if (s.prim.fst) { u = v.stqf[0] / 16.0f; w = v.stqf[1] / 16.0f; }
+                else if (v.stqf[2] != 0.0f) { u = v.stqf[0] / v.stqf[2] * tw; w = v.stqf[1] / v.stqf[2] * th; }
+            }
+            uv.insert(uv.end(), {u, w});
+        }
+        uint64_t key = mesh->modelKey * 0x9E3779B97F4A7C15ull ^ (uint64_t(m_worldOrdinal) << 48) ^ (uint64_t(dv.size()) << 20);
+        for (uint32_t w : ws.words) key = (key ^ w) * 0x100000001B3ull;
+        static_assert(sizeof(Vertex) % sizeof(float) == 0, "vertex stride in floats");
+        worldModel = m_world.noteDraw(key, mesh->kind == native::Kind::Terrain, m_frameSeq + 1u, mesh->modelToView, &dv.begin()->view[0],
+                                      dv.size(), sizeof(Vertex) / sizeof(float), uv.data(), textured ? &ws : nullptr);
+        if (worldModel >= 0)
+        {
+            WorldCache::Instance in;   // this frame's drawn placements (the RT scene draws them as instances)
+            in.model = uint32_t(worldModel);
+            std::memcpy(in.modelToView, mesh->modelToView, sizeof(in.modelToView));
+            m_rtInstances.push_back(in);
+        }
     }
     probe.at(ps2x::waittimes::AddRtCopy);   // issue 128 step 0
     // DW5XL-DEBUG issue 116: PS2X_RT_SKIP=<kind mask> leaves kinds out of the scene (1 character, 2 terrain, 4 building, 8 prop, 16 weapon)
@@ -2976,8 +3731,12 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         }
         const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
         const bool ground = mesh->kind == native::Kind::Terrain;
+        // issue 123 steps 2-3: a static piece of a model the world cache holds is an instance of the model's shape
+        const bool asInstance = worldModel >= 0 && m_impl->rtCapable;   // (recorded in m_rtInstances above)
         std::vector<float> &vs = ground ? m_rtGround : m_rtVerts, &ts = ground ? m_rtGroundTexels : m_rtTexels;
-        if (dv.size() != 0u)   // issue 128 step 1: grown once per draw, written in place (same values)
+        if (!asInstance && indexed && count != 0u)
+            native_rt::appendTracedIndexed(vs, ts, dv.begin(), meshIndex, count, state, s.prim.fst, tw, th, vbase);
+        else if (!asInstance && dv.size() != 0u)   // issue 128 step 1: grown once per draw, written in place (same values)
             native_rt::appendTraced(vs, ts, &*dv.begin(), dv.size(), state, s.prim.fst, tw, th);
         ++m_rtBatches;
     }
@@ -3046,10 +3805,28 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     dv.kept = true;
     d.first = uint32_t(dv.start);
     d.count = uint32_t(dv.size());
+    d.ifirst = uint32_t(m_indices.size());
+    d.icount = indexed ? uint32_t(count * 3u) : 0u;
     // (the vertices of the queue's draws lie one after the other in m_vertices: the last run ends where these start)
-    if (!m_draws.empty() && m_draws.back().sameRun(d) && m_draws.back().first + m_draws.back().count == d.first)
+    const bool joinsRun = !m_draws.empty() && m_draws.back().sameRun(d) && m_draws.back().first + m_draws.back().count == d.first &&
+                          (!indexed || m_draws.back().ifirst + m_draws.back().icount == d.ifirst);
+    if (indexed)
+    {
+        // its triangles, numbered from the run's first vertex
+        const uint32_t base = (joinsRun ? d.first - m_draws.back().first : 0u) - uint32_t(vbase);
+        const size_t at = m_indices.size();
+        if (m_indices.capacity() < at + count * 3u) m_indices.reserve(std::max(at + count * 3u, m_indices.capacity() * 2u));
+        m_indices.resize(at + count * 3u);
+        uint32_t *out = m_indices.data() + at;
+        for (size_t t = 0; t < count; ++t, out += 3)
+        {
+            out[0] = base + meshIndex[t][0]; out[1] = base + meshIndex[t][1]; out[2] = base + meshIndex[t][2];
+        }
+    }
+    if (joinsRun)
     {
         Draw &run = m_draws.back();
+        run.icount += d.icount;
         if (!run.texture && d.texture)   // the run's sampler: the first HD replacement's
         {
             run.texture = d.texture;
@@ -3355,6 +4132,7 @@ bool NativeRenderer::noteEffectDraw(const GSContext &c, const GSDrawState &s, co
     const GSTextureReplacer::EffectLightEntry *e = textures->effectLightFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
     if (!e) return false;
     kind = e->kind;
+    if (kind == 1 && !m_fx.flames) m_fx.flames = textures->packFlames();   // issue 122
     EffectsFrame::EffectDraw d;
     d.kind = kind;
     d.strength = e->strength;
@@ -3405,9 +4183,61 @@ bool NativeRenderer::noteEffectDraw(const GSContext &c, const GSDrawState &s, co
 // at most kMaxEffectLights
 namespace {
 constexpr uint32_t kMaxEffectLights = 64, kEffectLightFloats = 20;
+// issue 122: after the lights, the pack's flame layers (native_lights.comp): a head of 4 floats (layers, size, strength,
+// -) and PackFlames::kLayerFloats per layer
+constexpr uint32_t kPackFlameTableFloats = 4u + PackFlames::kMaxLayers * PackFlames::kLayerFloats;
 // each kind's light radius per half height of the drawn effect (view units; a soldier is about 180 high), and limits
 struct EffectKindLight { float perHalfHeight, minRadius, maxRadius; };
 constexpr EffectKindLight kEffectKinds[4] = {{0, 0, 0}, {30.0f, 400.0f, 2000.0f}, {5.0f, 200.0f, 1000.0f}, {6.0f, 300.0f, 1800.0f}};
+}
+
+// Issue 122: the pack's particles are hashes of the fire's seed, so a seed that changes re-rolls every particle: issue
+// 112's seed (from the fire's place in the view) changed with every camera move. Here a pack flame (2 + type in float
+// 11) takes the seed of last frame's fire in nearly the same direction (within 0.05 in x/z and y/z, about 3 degrees)
+// and at nearly the same depth (within 25 %), the nearest first; a fire with none gets a new seed (a counter spread
+// by the golden ratio). Several passes in one frame match against the same frame before.
+void NativeRenderer::keepFireSeeds(std::vector<float> &records, uint32_t n)
+{
+    if (m_fireSeedFrame != m_frameSeq)
+    {
+        m_fireSeedsBefore.swap(m_fireSeeds);
+        m_fireSeeds.clear();
+        m_fireSeedFrame = m_frameSeq;
+    }
+    std::vector<bool> taken(m_fireSeedsBefore.size(), false);
+    std::vector<FireSeed> now;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        float *f = records.data() + size_t(i) * kEffectLightFloats;
+        if (f[11] < 2.5f || !(f[2] > 0.0f)) continue;
+        FireSeed me{f[0] / f[2], f[1] / f[2], f[2], 0.0f};
+        int best = -1;
+        float bestD = 1e30f;
+        for (size_t j = 0; j < m_fireSeedsBefore.size(); ++j)
+        {
+            const FireSeed &o = m_fireSeedsBefore[j];
+            if (taken[j] || std::abs(o.sx - me.sx) > 0.05f || std::abs(o.sy - me.sy) > 0.05f ||
+                std::abs(o.depth - me.depth) > 0.25f * me.depth) continue;
+            const float d = (o.sx - me.sx) * (o.sx - me.sx) + (o.sy - me.sy) * (o.sy - me.sy);
+            if (d < bestD) { bestD = d; best = int(j); }
+        }
+        if (best >= 0)
+        {
+            taken[size_t(best)] = true;
+            me.seed = m_fireSeedsBefore[size_t(best)].seed;
+        }
+        else
+        {
+            // the same frame's earlier pass may have given this fire one already
+            for (const FireSeed &o : m_fireSeeds)
+                if (std::abs(o.sx - me.sx) < 1e-4f && std::abs(o.sy - me.sy) < 1e-4f && std::abs(o.depth - me.depth) < 1e-2f * me.depth)
+                    { me.seed = o.seed; best = 0; break; }
+            if (best < 0) me.seed = std::fmod(float(m_fireSeedNext++) * 0.6180339887f, 1.0f) * 97.0f;
+        }
+        f[10] = me.seed;
+        now.push_back(me);
+    }
+    if (!now.empty() || m_fireSeeds.empty()) m_fireSeeds = std::move(now);
 }
 
 uint32_t NativeRenderer::buildEffectLights(const EffectsFrame &fx, std::vector<float> &out, uint32_t &volumes)
@@ -3443,6 +4273,24 @@ uint32_t NativeRenderer::buildEffectLights(const EffectsFrame &fx, std::vector<f
         f[11] = (fx.fire && e.kind == 1) ? 1.0f : 0.0f;
         const float mx = 0.35f * (e.box[2] - e.box[0]) + 1.0f, my = 0.35f * (e.box[3] - e.box[1]) + 1.0f;
         f[12] = e.box[0] - mx; f[13] = e.box[1] - my; f[14] = e.box[2] + mx; f[15] = e.box[3] + my;
+        if (f[11] != 0.0f && fx.flames)
+        {
+            // issue 122: the pack's flame instead of the noise volume: a brazier (the game's drawn flame at least
+            // kBrazierHalfHeight high: Guan Du's brazier 69, its torches 42 and 50) or a torch, else the type it has;
+            // 2 + type in f[11]. Its box: the pack flame stands on the drawn flame's foot, up to kPackFlameReach
+            // times the drawn height above it and as wide either side
+            constexpr float kBrazierHalfHeight = 60.0f, kPackFlameReach = 2.5f;
+            int type = hh >= kBrazierHalfHeight ? PackFlames::Brazier : PackFlames::Torch;
+            if (!fx.flames->hasKind(type)) type = type == PackFlames::Brazier ? PackFlames::Torch : PackFlames::Brazier;
+            if (fx.flames->hasKind(type))
+            {
+                f[11] = float(2 + type);
+                const float h = e.box[3] - e.box[1], cxp = 0.5f * (e.box[0] + e.box[2]), reach = kPackFlameReach * h + 2.0f;
+                const float foot = down > 0.0f ? e.box[3] : e.box[1];
+                f[12] = std::min(f[12], cxp - reach); f[14] = std::max(f[14], cxp + reach);
+                f[13] = std::min(f[13], foot - reach); f[15] = std::max(f[15], foot + reach);
+            }
+        }
         f[16] = e.alpha;
         f[17] = down;
         static const bool trace = std::getenv("PS2X_EFFECT_LIGHT_TRACE") != nullptr;   // DW5XL-DEBUG issue 112
@@ -3522,20 +4370,51 @@ bool NativeRenderer::buildRtScene(void *command, const void *nativePass)
     const bool own = !m_rtVerts.empty() || !m_rtGround.empty();
     const std::vector<float> &objects = own ? m_rtVerts : m_rtPrevVerts, &ground = own ? m_rtGround : m_rtPrevGround;
     const std::vector<float> &objectTexels = own ? m_rtTexels : m_rtPrevTexels, &groundTexels = own ? m_rtGroundTexels : m_rtPrevGroundTexels;
-    const std::vector<CasterState> &states = own ? m_rtStates : m_rtPrevStates;
+    const std::vector<CasterState> &frameStates = own ? m_rtStates : m_rtPrevStates;
+    // Issue 123 steps 2-3: the world cache's models come first in the buffers (their triangles in model space, their
+    // states first); this frame's static draws of them and the unseen placements in range are instances of them
+    const std::vector<WorldCache::Instance> &drawn = own ? m_rtInstances : m_rtPrevInstances;
+    std::vector<WorldCache::Instance> &unseen = m_rtWorldScratch;
+    unseen.clear();
+    if (own && m_frameCameraValid && m_frameCameraSeq == m_frameSeq && worldCacheOn())
+    {
+        if (m_worldPlacedFrame != m_frameSeq + 1u) m_world.placeFrame(drawn, m_frameCamera, m_frameSeq + 1u);
+        m_worldPlacedFrame = m_frameSeq + 1u;
+        const float picture[4] = {m_shadow.camera[0], m_shadow.camera[1], m_shadow.camera[2] - m_shadow.ofx, m_shadow.camera[3] - m_shadow.ofy};
+        const float rect[4] = {float(m_shadow.frame[0]), float(m_shadow.frame[1]), float(m_shadow.frame[2]), float(m_shadow.frame[3])};
+        static const float s_range = [] { const char *e = std::getenv("PS2X_WORLD_RANGE"); return e ? float(std::atof(e)) : 9000.0f; }();
+        m_world.unseen(m_frameCamera, picture, rect, s_range, m_frameSeq + 1u, unseen);
+    }
+    const std::vector<float> &arena = m_world.arenaVerts();
+    const std::vector<WorldCache::State> &arenaStates = m_world.arenaStates();
+    const uint32_t arenaTriangles = uint32_t(arena.size() / 12u);
     const uint32_t objectTriangles = uint32_t(objects.size() / 12u), groundTriangles = uint32_t(ground.size() / 12u);
     const uint32_t triangles = objectTriangles + groundTriangles;
     auto &n = native::counters();
-    if (!impl.rtCapable || triangles == 0u)
+    if (!impl.rtCapable || (triangles == 0u && drawn.empty() && unseen.empty()))
     {
         ++n.rtEmpty;
         return false;
     }
     std::vector<float> &verts = m_rtScratch, &texels = m_rtScratchTexels;
-    verts.assign(objects.begin(), objects.end());
-    verts.insert(verts.end(), ground.begin(), ground.end());
-    texels.assign(objectTexels.begin(), objectTexels.end());
+    verts.assign(arena.begin(), arena.end());
+    const float stateShift = float(arenaStates.size());   // the frame's states follow the arena's
+    for (const std::vector<float> *part : {&objects, &ground})
+    {
+        const size_t at = verts.size();
+        verts.insert(verts.end(), part->begin(), part->end());
+        if (stateShift != 0.0f)
+            for (size_t i = at + 3u; i < verts.size(); i += 4u)
+                if (verts[i] != 0.0f) verts[i] += stateShift;
+    }
+    texels.assign(m_world.arenaTexels().begin(), m_world.arenaTexels().end());
+    texels.insert(texels.end(), objectTexels.begin(), objectTexels.end());
     texels.insert(texels.end(), groundTexels.begin(), groundTexels.end());
+    std::vector<CasterState> &states = m_rtScratchStates;
+    states.resize(arenaStates.size());
+    if (!arenaStates.empty()) std::memcpy(states.data(), arenaStates.data(), arenaStates.size() * sizeof(CasterState));
+    states.insert(states.end(), frameStates.begin(), frameStates.end());
+    static_assert(sizeof(WorldCache::State) == sizeof(CasterState), "the cache keeps CasterStates");
     Device &device = impl.device;
     BufferCreateInfo info{};
     info.domain = BufferDomain::Host;
@@ -3556,11 +4435,32 @@ bool NativeRenderer::buildRtScene(void *command, const void *nativePass)
     // custom index is its first triangle in the buffers (native_rt.h adds it to the hit's primitive)
     const uint32_t partTriangles[2] = {objectTriangles, groundTriangles};
     RTASHandle blas[2];
-    VkAccelerationStructureInstanceKHR instances[2] = {};
-    RTASInstance ri[2] = {};
+    std::vector<VkAccelerationStructureInstanceKHR> instances(2u + drawn.size() + unseen.size(), VkAccelerationStructureInstanceKHR{});
+    std::vector<RTASInstance> ri(instances.size(), RTASInstance{});
     uint32_t count = 0;
     cmd.begin_rtas_batch();
-    for (uint32_t part = 0, first = 0; part < 2; first += partTriangles[part], ++part)
+    // issue 123: the models admitted since the last scene: built once (fast trace), kept until the cache is cleared
+    const std::vector<WorldCache::Model> &models = m_world.models();
+    if (impl.worldBlas.size() < models.size()) impl.worldBlas.resize(models.size());
+    for (uint32_t m : m_world.takeNewModels())
+    {
+        BottomRTASGeometry geometry{};
+        geometry.format = VK_FORMAT_R32G32B32_SFLOAT;
+        geometry.vbo = vb->get_device_address() + VkDeviceAddress(models[m].first) * 48u;
+        geometry.num_vertices = models[m].triangles * 3u;
+        geometry.stride = 16;
+        geometry.index_type = VK_INDEX_TYPE_NONE_KHR;
+        geometry.num_primitives = models[m].triangles;
+        BottomRTASCreateInfo binfo{};
+        binfo.mode = BLASMode::Static;
+        binfo.geometries = &geometry;
+        binfo.count = 1;
+        impl.worldBlas[m] = device.create_rtas(binfo, &cmd, nullptr);
+        if (impl.worldBlas[m]) m_world.markBuilt(m);
+        ++n.worldBlasBuilt;
+        n.worldBlasTriangles += models[m].triangles;
+    }
+    for (uint32_t part = 0, first = arenaTriangles; part < 2; first += partTriangles[part], ++part)
     {
         if (!partTriangles[part]) continue;
         BottomRTASGeometry geometry{};
@@ -3585,6 +4485,22 @@ bool NativeRenderer::buildRtScene(void *command, const void *nativePass)
         ri[count].instance = &instance;
         ++count;
     }
+    for (const std::vector<WorldCache::Instance> *list : {&drawn, static_cast<const std::vector<WorldCache::Instance> *>(&unseen)})
+        for (const WorldCache::Instance &in : *list)
+        {
+            if (in.model >= impl.worldBlas.size() || !impl.worldBlas[in.model]) continue;
+            const WorldCache::Model &model = models[in.model];
+            VkAccelerationStructureInstanceKHR &instance = instances[count];
+            std::memcpy(instance.transform.matrix, in.modelToView, sizeof(instance.transform.matrix));
+            instance.instanceCustomIndex = model.first;
+            instance.mask = model.ground ? 2u : 1u;
+            instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+            instance.accelerationStructureReference = impl.worldBlas[in.model]->get_device_address();
+            ri[count].instance = &instance;
+            ++count;
+        }
+    n.worldDrawnInstances += drawn.size();
+    n.worldCachedInstances += unseen.size();
     cmd.end_rtas_batch();
     if (!count)
     {
@@ -3594,7 +4510,7 @@ bool NativeRenderer::buildRtScene(void *command, const void *nativePass)
     cmd.barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                 VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
     TopRTASCreateInfo tinfo{};
-    tinfo.instances = ri;
+    tinfo.instances = ri.data();
     tinfo.count = count;
     cmd.begin_rtas_batch();
     RTASHandle tlas = device.create_rtas(tinfo, &cmd);
@@ -3628,7 +4544,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     ++native::counters().effectsAt[std::min<uint32_t>(fx.reason, native::Counters::EffectsAtCount - 1u)];
     if (!s.color || !s.depth) return;
     // the bounce light, then the occlusion factor (issue 113), then the effect lights (issue 112)
-    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
+    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + (kMaxEffectLights * kEffectLightFloats + kPackFlameTableFloats) * 4u);
     ApplyPush ap{};
     ap.size[0] = s.W; ap.size[1] = s.H;
     ap.kx = s.kx; ap.ky = s.ky;
@@ -3806,12 +4722,51 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         std::vector<float> data;
         uint32_t volumes = 0;
         const uint32_t n = buildEffectLights(fx, data, volumes);
+        keepFireSeeds(data, n);   // issue 122
         native::counters().effectLights += n;
-        native::counters().fireVolumes += volumes;
+        for (uint32_t i = 0; i < n; ++i)   // issue 122: noise volumes (1) and the pack's flames (2 + type)
+        {
+            const float v = data[size_t(i) * kEffectLightFloats + 11u];
+            if (v == 1.0f) ++native::counters().fireVolumes;
+            else if (v == 3.0f || v == 4.0f) ++native::counters().packFlames[int(v) - 2];
+        }
         if (n != 0)
         {
             const VkDeviceSize base = VkDeviceSize(s.W) * s.H * 8u, bytes = data.size() * sizeof(float);
             std::memcpy(cmd.update_buffer(*impl.scratch, base, bytes), data.data(), size_t(bytes));
+            // issue 122: the pack's flame layers after the lights (only when a fire draws one: 2 + type in f[11])
+            bool packed = false;
+            for (uint32_t i = 0; i < n && !packed; ++i) packed = data[size_t(i) * kEffectLightFloats + 11u] >= 3.0f;
+            if (packed && impl.prepareFlames(fx.flames))
+            {
+                std::vector<float> table(kPackFlameTableFloats, 0.0f);
+                const size_t layers = std::min<size_t>(fx.flames->layers.size(), PackFlames::kMaxLayers);
+                table[0] = float(layers);
+                static const float sizeMul = [] { const char *e = std::getenv("PS2X_PACK_FLAME_SIZE"); const float v = e ? float(std::atof(e)) : 1.0f; return v > 0.0f ? v : 1.0f; }();   // DW5XL-DEBUG
+                static const float strength = [] { const char *e = std::getenv("PS2X_PACK_FLAME_STRENGTH"); const float v = e ? float(std::atof(e)) : 1.0f; return v >= 0.0f ? v : 1.0f; }();   // DW5XL-DEBUG
+                table[1] = sizeMul;
+                table[2] = strength;
+                static const bool view = std::getenv("PS2X_PACK_FLAME_VIEW") != nullptr;   // DW5XL-DEBUG issue 122: plain squares
+                table[3] = view ? 1.0f : 0.0f;
+                for (size_t l = 0; l < layers; ++l)
+                {
+                    const auto r = fx.flames->record(l);
+                    std::copy(r.begin(), r.end(), table.begin() + 4 + l * PackFlames::kLayerFloats);
+                }
+                std::memcpy(cmd.update_buffer(*impl.scratch, base + VkDeviceSize(kMaxEffectLights) * kEffectLightFloats * 4u,
+                                              table.size() * sizeof(float)), table.data(), table.size() * sizeof(float));
+            }
+            else if (packed)
+            {
+                // the textures could not be uploaded: those fires get the noise volume
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    float &v = data[size_t(i) * kEffectLightFloats + 11u];
+                    if (v >= 3.0f) v = 1.0f;
+                }
+                std::memcpy(cmd.update_buffer(*impl.scratch, base, bytes), data.data(), size_t(bytes));
+            }
+            impl.bindFlames(cmd);
             Impl::barrierAll(cmd);
             ap.lightCount = n;
             ap.lightFlags = (fx.lights ? 1u : 0u) | (volumes ? 2u : 0u) | (fx.lights && native::Scene::effectShadows() ? 4u : 0u);
@@ -4122,7 +5077,7 @@ void NativeRenderer::runSky(void *command, void *surface)
             for (int c = 0; c < 3; ++c)
                 v.light[c] = R[3 * c] * st.sunWorld[0] + R[3 * c + 1] * st.sunWorld[1] + R[3 * c + 2] * st.sunWorld[2];
     }
-    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + kMaxEffectLights * kEffectLightFloats * 4u);
+    impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + (kMaxEffectLights * kEffectLightFloats + kPackFlameTableFloats) * 4u);
     float p[36] = {};
     GpuMarks own;   // issue 121: GPU time of the sky pass ([native:gpu] sky=) and of its bake (skyBake=)
     std::memcpy(p, v.viewToWorld, sizeof(v.viewToWorld));
@@ -4652,11 +5607,41 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         cmd.set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
         cmd.set_cull_mode(VK_CULL_MODE_NONE);
         // the draws' GS states, and VRAM for their texels
+        const auto b0 = waittimes::fastNow();   // DW5XL-DEBUG issue 135 step 9
         BufferCreateInfo sinfo{};
         sinfo.size = m_states.size() * sizeof(State);
         sinfo.domain = BufferDomain::Host;
         sinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         BufferHandle states = impl.device.create_buffer(sinfo, m_states.data());
+        if (m_grounds.empty()) m_grounds.emplace_back();   // issue 131 (the binding wants a buffer)
+        sinfo.size = m_grounds.size() * sizeof(GroundInfo);
+        BufferHandle grounds = impl.device.create_buffer(sinfo, m_grounds.data());
+        {
+            native::Counters &fc = native::counters();
+            fc.flushNs[1].fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(waittimes::fastNow() - b0).count()), std::memory_order_relaxed);
+            fc.flushCount.fetch_add(1, std::memory_order_relaxed);
+            fc.flushBuffers.fetch_add(2, std::memory_order_relaxed);
+            fc.flushBytes[2].fetch_add(m_states.size() * sizeof(State) + m_grounds.size() * sizeof(GroundInfo), std::memory_order_relaxed);
+        }
+        // Issue 135 step 9: the queue's vertices and indices, once, into the long-lived buffers
+        Impl::FlushPlace vplace, iplace;
+        if (flushBuffers() && !impl.flushChunksBroken && !m_vertices.empty())
+        {
+            const auto c0 = waittimes::fastNow();
+            vplace = impl.flushPlace(m_vertices.data(), VkDeviceSize(m_vertices.size()) * sizeof(Vertex));
+            if (vplace.buffer && !m_indices.empty())
+            {
+                iplace = impl.flushPlace(m_indices.data(), VkDeviceSize(m_indices.size()) * 4u);
+                if (!iplace.buffer) vplace = {};
+            }
+            if (vplace.buffer)
+            {
+                native::Counters &fc = native::counters();
+                fc.flushNs[0].fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(waittimes::fastNow() - c0).count()), std::memory_order_relaxed);
+                fc.flushBytes[0].fetch_add(m_vertices.size() * sizeof(Vertex), std::memory_order_relaxed);
+                fc.flushBytes[1].fetch_add(m_indices.size() * 4u, std::memory_order_relaxed);
+            }
+        }
         // every HD replacement of the group in one array (an unused blank when there is none)
         impl.bindless.begin();
         for (const ImageHandle &image : impl.hdImages) impl.bindless.push(image->get_view());
@@ -4669,7 +5654,27 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
             if (sx0 > sx1 || sy0 > sy1) continue;
             const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
-            std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), m_vertices.data() + d.first, bytes);
+            if (vplace.buffer)
+            {
+                cmd.set_vertex_binding(0, *vplace.buffer, vplace.offset + VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
+                if (d.icount) cmd.set_index_buffer(*iplace.buffer, iplace.offset + VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
+            }
+            else
+            {
+                const auto c0 = waittimes::fastNow();   // DW5XL-DEBUG issue 135 step 9
+                std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), m_vertices.data() + d.first, bytes);
+                if (d.icount)   // issue 135
+                    std::memcpy(cmd.allocate_index_data(VkDeviceSize(d.icount) * 4u, VK_INDEX_TYPE_UINT32), m_indices.data() + d.ifirst, size_t(d.icount) * 4u);
+                native::Counters &fc = native::counters();
+                fc.flushNs[0].fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(waittimes::fastNow() - c0).count()), std::memory_order_relaxed);
+                fc.flushRuns[bytes > 4096u ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+                fc.flushBytes[0].fetch_add(bytes, std::memory_order_relaxed);
+                if (d.icount)
+                {
+                    fc.flushRuns[d.icount * 4u > 4096u ? 3 : 2].fetch_add(1, std::memory_order_relaxed);
+                    fc.flushBytes[1].fetch_add(uint64_t(d.icount) * 4u, std::memory_order_relaxed);
+                }
+            }
             bindShadow();
             if (d.texture && d.anisotropy)
                 cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
@@ -4680,6 +5685,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);
             cmd.set_storage_buffer(0, 7, *impl.reflect);
+            cmd.set_storage_buffer(0, 8, *grounds);
             ++m_stats.runs;
             const bool depth = t.zbp != ~0u;
             // The run's passes: colour (blended or not), then alpha where blending keeps it out of the first pass.
@@ -4722,7 +5728,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                                          (unsigned long long)key.pack(), int(depth), int(fail), int(writeRgb), int(writeAlpha), int(writeZ),
                                          int(second), (unsigned long long)compile.hash);
                     }
-                    cmd.draw(d.count);
+                    if (d.icount) cmd.draw_indexed(d.icount);
+                    else cmd.draw(d.count);
                     ++m_stats.drawCalls;
                 });
             }
@@ -4763,7 +5770,17 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
                 if (sx0 > sx1 || sy0 > sy1 || X0 >= X1 || Y0 >= Y1) continue;
                 const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
+                if (vplace.buffer)   // issue 135 step 9
+                {
+                    cmd.set_vertex_binding(0, *vplace.buffer, vplace.offset + VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
+                    if (d.icount) cmd.set_index_buffer(*iplace.buffer, iplace.offset + VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
+                }
+                else
+                {
                 std::memcpy(cmd.allocate_vertex_data(0, bytes, sizeof(Vertex)), m_vertices.data() + d.first, bytes);
+                if (d.icount)   // issue 135
+                    std::memcpy(cmd.allocate_index_data(VkDeviceSize(d.icount) * 4u, VK_INDEX_TYPE_UINT32), m_indices.data() + d.ifirst, size_t(d.icount) * 4u);
+                }
                 bindShadow();
                 if (d.texture && d.anisotropy)
                     cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
@@ -4774,6 +5791,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 cmd.set_storage_buffer(0, 3, *pass.vram);
                 cmd.set_storage_buffer(0, 4, *states);
                 cmd.set_storage_buffer(0, 7, *impl.reflect);
+                cmd.set_storage_buffer(0, 8, *grounds);
                 DrawPush push{};
                 push.offset[0] = 0.5f / kx;
                 push.offset[1] = 0.5f / ky;
@@ -4799,7 +5817,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                         cmd.set_blend_op(lb.op, lb.op);
                     }
                     cmd.set_color_write_mask(colour ? 0xFu : 0u);
-                    cmd.draw(d.count);
+                    if (d.icount) cmd.draw_indexed(d.icount);
+                    else cmd.draw(d.count);
                     UiLayer::countDrawCall();
                 };
                 if (d.passPart) part(false, true, d.depthWrite);
@@ -4824,8 +5843,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
+    if (m_join) m_join->valid = false;   // issue 135 step 2: a new group: slots and states start again
     m_vertices.clear();   // issue 109 step 7 (keeps its size)
+    m_indices.clear();
     m_states.clear();
+    m_grounds.clear();
     m_texPages.reset();
     m_writtenPages.reset();
     m_impl->hdImages.clear();
@@ -5030,6 +6052,35 @@ void NativeRenderer::drawnElsewhere(const GSPrimitiveBatch &batch)
     invalidatePages(pages);
 }
 
+namespace
+{
+std::atomic<int> g_uploadFlush{-1};
+std::atomic<int> g_flushBuffers{-1};
+}
+void NativeRenderer::setFlushBuffers(bool on) { g_flushBuffers.store(on ? 1 : 0); }
+static std::atomic<uint64_t> g_flushChunkBytes{0};
+void NativeRenderer::setFlushChunkBytes(uint64_t bytes) { g_flushChunkBytes.store(bytes); }
+VkDeviceSize NativeRenderer::Impl::flushChunkBytes()
+{
+    const uint64_t forced = g_flushChunkBytes.load(std::memory_order_relaxed);
+    return forced ? VkDeviceSize(forced) : VkDeviceSize(8u << 20);
+}
+bool NativeRenderer::flushBuffers()
+{
+    static const bool env = [] { const char *e = std::getenv("PS2X_FLUSH_BUFFERS"); return !(e && *e == '0'); }();
+    const int forced = g_flushBuffers.load(std::memory_order_relaxed);
+    return forced < 0 ? env : forced != 0;
+}
+void NativeRenderer::setUploadFlush(bool asBefore) { g_uploadFlush.store(asBefore ? 1 : 0); }
+bool NativeRenderer::uploadFlushAsBefore()
+{
+    // (2026-12-17: the step halved the groups but gave no CPU or GPU gain, out/135/s6.log, and its replay comparison
+    // is not done: as before unless PS2X_UPLOAD_FLUSH=0)
+    static const bool env = [] { const char *e = std::getenv("PS2X_UPLOAD_FLUSH"); return !(e && *e == '0'); }();
+    const int forced = g_uploadFlush.load(std::memory_order_relaxed);
+    return forced < 0 ? env : forced != 0;
+}
+
 void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command)
 {
     traceTransfer(command);   // DW5XL-DEBUG issue 103 step 4
@@ -5037,15 +6088,58 @@ void NativeRenderer::uploadInto(ParallelGS::GSInterface &gs, const GSTransferCom
     markPages(pages, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.bitbltbuf.dpsm, command.trxpos.dsax,
               command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
     m_impl->stampPages(pages);   // issue 103: cached textures there decode again
+    // Issue 135 step 6: a record that holds nothing (not valid, not newer than VRAM) has nothing to save before the
+    // upload: it is no reason to draw the queue (before: every overlapped record was; one stale record over all of
+    // VRAM then cut the queue at every upload). The queue's own target counts as holding something.
+    const bool asBefore = uploadFlushAsBefore();
     bool any = false;
     for (Impl::Surface &s : m_impl->surfaces)
     {
         std::bitset<512> own;
         markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
         if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
-        if ((own & pages).any()) any = true;
+        if (!(own & pages).any()) continue;
+        const bool target = !m_draws.empty() && s.fbp == m_target.fbp && s.fbw == m_target.fbw && s.fpsm == m_target.fpsm;
+        if (asBefore || s.valid || s.dirty || target) any = true;
     }
-    if (!any) return;
+    {   // DW5XL-DEBUG issue 135 (fact-finding): what this upload overlaps
+        auto &n = native::counters();
+        int worst = 0;
+        const Impl::Surface *seen = nullptr;
+        for (Impl::Surface &s : m_impl->surfaces)
+        {
+            std::bitset<512> own;
+            markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+            if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+            if (!(own & pages).any()) continue;
+            const bool target = !m_draws.empty() && s.fbp == m_target.fbp && s.fbw == m_target.fbw && s.fpsm == m_target.fpsm;
+            const int kind = target ? 4 : s.dirty ? 3 : s.valid ? 2 : 1;
+            if (kind > worst) { worst = kind; seen = &s; }
+        }
+        ++n.uploadOverlap[worst];
+        if (any && !m_draws.empty()) { ++n.uploadOverlap[5]; n.uploadOverlap[6] += m_draws.size(); }
+        static std::atomic<uint32_t> shown[5] = {};
+        static const bool stats = [] { const char *e = std::getenv("PS2X_STATS"); return e && *e && *e != '0'; }();
+        if (seen && stats && shown[worst].fetch_add(1u) % 20000u < 3u)
+            std::fprintf(stderr, "[native:uploads] kind=%d upload dbp=%u dbw=%u psm=%02x at %u,%u size %ux%u | picture fbp=%u fbw=%u psm=%02x zbp=%d %ux%u valid=%d dirty=%d | queue draws=%zu target fbp=%u\n",
+                         worst, unsigned(command.bitbltbuf.dbp), unsigned(command.bitbltbuf.dbw), unsigned(command.bitbltbuf.dpsm),
+                         unsigned(command.trxpos.dsax), unsigned(command.trxpos.dsay), unsigned(command.trxreg.rrw), unsigned(command.trxreg.rrh),
+                         seen->fbp, seen->fbw, seen->fpsm, int(seen->zbp), seen->pw, seen->ph, int(seen->valid), int(seen->dirty),
+                         m_draws.size(), m_target.fbp);
+    }
+    if (!any)
+    {
+        if (!asBefore)   // (the empty records it overlaps: as below, without the queue drawn)
+            for (Impl::Surface &s : m_impl->surfaces)
+                if (s.shownValid)
+                {
+                    std::bitset<512> own;
+                    markPages(own, s.fbp * 32u, s.fbw, s.fpsm, 0, 0, s.pw, s.ph);
+                    if (s.zbp != ~0u) markPages(own, s.zbp * 32u, s.fbw, s.zpsm, 0, 0, s.pw, s.ph);
+                    if ((own & pages).any()) s.shownValid = false;
+                }
+        return;
+    }
     writeBackPages(gs, pages, native::Counters::WbUpload);   // the rest of those pictures reaches VRAM before the upload changes part of it
     for (Impl::Surface &s : m_impl->surfaces)
     {

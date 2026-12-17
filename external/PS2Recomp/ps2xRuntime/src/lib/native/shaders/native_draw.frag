@@ -12,6 +12,7 @@ layout(location = 2) in vec3 vNormal;
 layout(location = 3) in float vNormalLength;
 layout(location = 4) in vec3 vView;
 layout(location = 5) flat in uint vState;
+layout(location = 6) noperspective in vec4 vViewQ;   // issue 131 (native_draw.vert)
 
 // The HD replacements of the group (flags bit 20; the draw's index in pad2[0]), sampled with the run's sampler
 layout(set = 0, binding = 0) uniform sampler uHdSampler;
@@ -78,6 +79,19 @@ struct DrawState
 	vec4 max_color;
 };
 layout(std430, set = 0, binding = 4) readonly buffer States { DrawState s[]; } states;
+// Issue 131 (GROUND MODERN): a decoded floor draw's material (flag 15 with pad2[1] bit 31: its index in bits 0-23)
+struct GroundInfo
+{
+	vec4 world[3];      // view -> the stage's space (rows of [rotation x scale | translation])
+	vec4 mean;          // the material's average colour (0..1) and height
+	uint albedo;        // uHd slots: RGB colour, A height
+	uint normal;        //            RG the normal's x and y (0.5 flat), B roughness
+	float inv_size;     // 1 / the stage's units of one repeat
+	float depth;        // the relief's height in the stage's units
+	uint flags;         // bit 0: an overlay layer (its own picture; only its edges follow the material's height)
+	float pad0, pad1, pad2;
+};
+layout(std430, set = 0, binding = 8) readonly buffer Grounds { GroundInfo g[]; } grounds;
 
 layout(push_constant) uniform Registers
 {
@@ -218,13 +232,16 @@ void main()
 	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
 	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
 	vec3 pdx = dFdx(vView), pdy = dFdy(vView);   // issue 118: the surface's change per pixel, for the normal map's frame
+	// issue 131: the floor materials need the point's position exact across large ground triangles
+	vec3 gView = vViewQ.w > 0.0 ? vViewQ.xyz / vViewQ.w : vView;
+	vec3 gdx = dFdx(gView), gdy = dFdy(gView);
 	// Issue 126 (GROUND DEPTH, flag 15): parallax occlusion mapping on decoded terrain. The height map (128 the surface,
 	// 0 depth below it, 255 depth above) is a relief over the flat triangle; the view ray is followed through it from
 	// its top to its bottom and every texture read takes the point where it meets the relief. A point under a rise
 	// towards the sun, and a slope facing away from it, get less of the light (relief: a factor on the colour, 1 on flat
 	// ground). Faded out where the relief's height is less than a pixel wide along the surface (far away).
 	float relief = 1.0;
-	if (flag(15) && flag(0) && dot(vNormal, vNormal) > 1e-12)
+	if (flag(15) && (ST.pad2[1] & 0x80000000u) == 0u && flag(0) && dot(vNormal, vNormal) > 1e-12)
 	{
 		vec3 r = normalize(vView);   // from the eye to the point
 		vec3 N = normalize(vNormal);
@@ -295,6 +312,141 @@ void main()
 				#undef ELEVATION
 			}
 		}
+	}
+	// Issue 131 (GROUND MODERN, flag 15 with pad2[1] bit 31): the floor's material, placed by the point's position in the
+	// stage (not the game's texture coordinates): projected along the stage's axis nearest the surface's normal, read as
+	// three hex tiles (each turned and shifted by a hash of its corner, blended by weights sharpened with the height:
+	// no repeat shows), its height marched as issue 126's relief (in the stage's units), its normal map and the sun's
+	// self-shadowing giving the light factor; the colour is the game's texture times the material's detail (the
+	// material over its own average), so the stage's colours, paths and patches stay where DW5 painted them.
+	bool ground = false;
+	vec3 groundDetail = vec3(1.0);
+	float groundHeight = 0.5;
+	float groundNear = 0.0;   // 1 where the game's texels are larger than a few pixels: its picture taken blurred
+	if (flag(15) && (ST.pad2[1] & 0x80000000u) != 0u && dot(vNormal, vNormal) > 1e-12)
+	{
+		const uint gi = ST.pad2[1] & 0xFFFFFFu;
+		#define WDIR(v) vec3(dot(grounds.g[gi].world[0].xyz, (v)), dot(grounds.g[gi].world[1].xyz, (v)), dot(grounds.g[gi].world[2].xyz, (v)))
+		vec4 vp = vec4(gView, 1.0);
+		vec3 wp = vec3(dot(grounds.g[gi].world[0], vp), dot(grounds.g[gi].world[1], vp), dot(grounds.g[gi].world[2], vp));
+		vec3 wpdx = WDIR(gdx), wpdy = WDIR(gdy);
+		vec3 N = normalize(WDIR(vNormal));
+		vec3 r = normalize(WDIR(gView));   // from the eye to the point, in the stage's space
+		if (dot(N, r) > 0.0) N = -N;
+		vec3 an = abs(N);
+		int axis = an.y >= an.x && an.y >= an.z ? 1 : (an.x >= an.z ? 0 : 2);
+		#define PLANE(v) (axis == 1 ? (v).xz : axis == 0 ? (v).zy : (v).xy)
+		float invSize = grounds.g[gi].inv_size;
+		vec2 uv = PLANE(wp) * invSize, udx = PLANE(wpdx) * invSize, udy = PLANE(wpdy) * invSize;
+		float det = dot(wpdx, cross(wpdy, N));
+		if (abs(det) > 1e-20)
+		{
+			ground = true;
+			// hex tiles (Heitz and Neyret's triangle grid, three corners per point)
+			vec2 st = uv * 3.4641016;
+			vec2 sk = vec2(st.x - 0.57735027 * st.y, 1.15470054 * st.y);
+			vec2 b = floor(sk);
+			vec3 tw = vec3(fract(sk), 0.0);
+			tw.z = 1.0 - tw.x - tw.y;
+			vec3 w;
+			vec2 corner[3];
+			if (tw.z > 0.0) { w = vec3(tw.z, tw.y, tw.x); corner[0] = b; corner[1] = b + vec2(0.0, 1.0); corner[2] = b + vec2(1.0, 0.0); }
+			else { w = vec3(-tw.z, 1.0 - tw.y, 1.0 - tw.x); corner[0] = b + vec2(1.0); corner[1] = b + vec2(1.0, 0.0); corner[2] = b + vec2(0.0, 1.0); }
+			mat2 rot[3];
+			vec2 shift[3];
+			for (int k = 0; k < 3; k++)
+			{
+				vec2 c2 = corner[k];
+				float a = fract(sin(dot(c2, vec2(127.1, 311.7))) * 43758.5453) * 6.2831853;
+				shift[k] = fract(sin(vec2(dot(c2, vec2(269.5, 183.3)), dot(c2, vec2(419.2, 371.9)))) * 43758.5453);
+				rot[k] = mat2(cos(a), sin(a), -sin(a), cos(a));
+			}
+			#define TILE(slot, k, q) textureGrad(sampler2D(uHd[nonuniformEXT(slot)], uShineSampler), rot[k] * (q) + shift[k], rot[k] * udx, rot[k] * udy)
+			const uint albedo = grounds.g[gi].albedo, nslot = grounds.g[gi].normal;
+			float meanH = grounds.g[gi].mean.a;
+			// the relief: issue 126's march, with the three tiles' height blended by the plain weights
+			vec3 gu = (cross(wpdy, N) * udx.x + cross(N, wpdx) * udy.x) / det;   // repeats per stage unit along the surface
+			vec3 gv = (cross(wpdy, N) * udx.y + cross(N, wpdx) * udy.y) / det;
+			float rn = min(dot(r, N), -0.12);
+			vec3 rt = r - dot(r, N) * N;
+			vec2 perE = vec2(dot(gu, rt), dot(gv, rt)) / rn;
+			float footprint = max(max(length(udx), length(udy)), 1e-9);   // repeats per pixel
+			float depth = grounds.g[gi].depth;
+			float fade = smoothstep(0.25, 1.0, depth * max(length(gu), length(gv)) / (footprint * 64.0));   // (a 1/64-repeat detail: about a pixel)
+			float D = depth * fade;
+			#define ELEVATION(q) (D * 2.0 * (w.x * TILE(albedo, 0, q).a + w.y * TILE(albedo, 1, q).a + w.z * TILE(albedo, 2, q).a - meanH))
+			vec2 hit = uv;
+			if (D > 0.0)
+			{
+				int n = int(mix(20.0, 6.0, clamp(-dot(r, N), 0.0, 1.0)));
+				float stepE = 2.0 * D / float(n);
+				float ePrev = D, hPrev = ELEVATION(uv + perE * D), eHit = -D;
+				for (int i = 1; i <= n; i++)
+				{
+					float e = D - float(i) * stepE;
+					float h = ELEVATION(uv + perE * e);
+					if (h >= e)
+					{
+						float d0 = ePrev - hPrev, d1 = e - h;
+						eHit = mix(ePrev, e, d0 / max(d0 - d1, 1e-6));
+						break;
+					}
+					ePrev = e;
+					hPrev = h;
+				}
+				hit = uv + perE * eHit;
+				groundHeight = eHit;
+			}
+			// colour and normal at the hit, the weights sharpened by each tile's height (higher stones win)
+			vec4 ta[3], tn[3];
+			vec3 ws;
+			for (int k = 0; k < 3; k++)
+			{
+				ta[k] = TILE(albedo, k, hit);
+				tn[k] = TILE(nslot, k, hit);
+				ws[k] = pow(w[k], 3.0) * (0.25 + ta[k].a);
+			}
+			ws /= max(ws.x + ws.y + ws.z, 1e-6);
+			vec4 alb = ta[0] * ws.x + ta[1] * ws.y + ta[2] * ws.z;
+			groundDetail = alb.rgb / max(grounds.g[gi].mean.rgb, vec3(1.0 / 255.0));
+			// the material's normal: each tile's map turned back by its tile's rotation, in the surface's frame
+			vec2 nxy = vec2(0.0);
+			for (int k = 0; k < 3; k++)
+				nxy += ws[k] * ((tn[k].rg * 2.0 - 1.0) * rot[k]);   // (row vector times rot = the inverse turn)
+			vec3 T = normalize(gu), B = normalize(gv);
+			vec3 bent = normalize(T * nxy.x + B * nxy.y + N * sqrt(max(1.0 - dot(nxy, nxy), 0.05)));
+			bent = normalize(mix(N, bent, fade > 0.0 ? 1.0 : 0.5));
+			vec3 L = ST.light.xyz;
+			if (dot(L, L) > 1e-12)
+			{
+				L = normalize(WDIR(L));
+				float ln = dot(L, N);
+				float shade = 1.0;
+				if (ln > 0.02 && D > 0.0)
+				{
+					vec3 lt = L - ln * N;
+					vec2 perL = vec2(dot(gu, lt), dot(gv, lt)) / ln;
+					float occ = 0.0;
+					for (int k = 1; k <= 6; k++)
+					{
+						float e = mix(groundHeight, D, float(k) / 6.0);
+						occ = max(occ, (ELEVATION(hit + perL * (e - groundHeight)) - e) / max(0.25 * D, 1e-3));
+					}
+					shade = 1.0 - clamp(occ, 0.0, 1.0);
+				}
+				const float a = 0.45;   // the share of the light that does not come from the sun
+				float flatLit = a + (1.0 - a) * max(ln, 0.0);
+				float lit = a + (1.0 - a) * max(dot(bent, L), 0.0) * shade;
+				relief = clamp(lit / max(flatLit, 1e-3), 0.0, 1.25);
+			}
+			// the game's texels on screen: up close (texels over 3 pixels) its picture is taken blurred
+			float gameFoot = max(max(length(tdx), length(tdy)), 1e-6);   // game texels per pixel
+			groundNear = 1.0 - smoothstep(0.35, 0.6, gameFoot);
+			#undef ELEVATION
+			#undef TILE
+		}
+		#undef PLANE
+		#undef WDIR
 	}
 	// Issue 101 (sharper 2D, flag 27): a sprite whose texels map 1:1 onto PS2 pixels. The GS reads texel floor(u(i))
 	// for PS2 pixel i (u taken at the pixel's corner); here texel floor(u(i)) lies exactly over PS2 pixel i, and each
@@ -411,6 +563,21 @@ void main()
 			if (!flag(27))
 				t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;   // snapped to 1/16 texel as the GS
 			ct = roundEven(sample_vram(t));
+		}
+		if (ground)
+		{
+			// issue 131: the game's picture (blurred up close) times the material's detail; an overlay layer keeps its
+			// picture, its alpha follows the material's height (lower first)
+			const bool layer = (grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 1u) != 0u;
+			if (layer)
+				ct.a = clamp(ct.a + (groundHeight < 0.0 ? 24.0 : -24.0) * min(abs(groundHeight) / max(grounds.g[ST.pad2[1] & 0xFFFFFFu].depth, 1e-3), 1.0), 0.0, 255.0);
+			else
+			{
+				vec4 low = ct;
+				if (groundNear > 0.0 && flag(20))
+					low = textureGrad(HD_TEXTURE, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx * 8.0 / ST.hd_rect.zw, tdy * 8.0 / ST.hd_rect.zw) * 255.0;
+				ct.rgb = min(mix(ct.rgb, low.rgb, groundNear) * groundDetail, 255.0);
+			}
 		}
 		uint tfx = (ST.flags >> 1u) & 3u;
 		bool tcc = flag(3);

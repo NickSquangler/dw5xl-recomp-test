@@ -242,13 +242,21 @@ private:
 
     Unit m_unit;
     VU1State m_state;
-    std::array<DecodedInstructionPair, kMaxDecodedPairs> m_decodedCodeCache{};
+    // Issue 135 step 8a: the decoded pairs (and the lift timing made from them) are kept per microcode image. The
+    // game swaps a handful of VU1 programs many times a second; decoding all 2048 pairs at every swap was 5 % of
+    // the VU1 thread. m_decodedCodeCache / m_liftTiming point into the current image's tables.
+    // (shared: a copy of the interpreter, as the verify path makes, keeps the images its pointers lead into)
+    struct DecodedImage;
+    std::vector<std::shared_ptr<DecodedImage>> m_decodedImages;
+    DecodedImage *m_decodedImage = nullptr;
+    DecodedInstructionPair *m_decodedCodeCache = nullptr;
     using LiftTiming = VuLiftTiming;
     static constexpr uint8_t kLiftFdiv = VuLiftTiming::kFdiv, kLiftEfu = VuLiftTiming::kEfu,
                              kLiftWaitQ = VuLiftTiming::kWaitQ, kLiftWaitP = VuLiftTiming::kWaitP,
                              kLiftXgkick = VuLiftTiming::kXgkick, kLiftBranchDelay = VuLiftTiming::kBranchDelay;
-    std::array<LiftTiming, kMaxDecodedPairs> m_liftTiming{};
-    bool m_liftTimingValid = false;
+    LiftTiming *m_liftTiming = nullptr;
+    bool liftTimingValid() const;
+    void setLiftTimingValid();
     static LiftTiming makeLiftTiming(const DecodedInstructionPair &decoded);
     const uint8_t *m_cachedVuCode = nullptr;
     const PS2Memory *m_cachedMemory = nullptr;

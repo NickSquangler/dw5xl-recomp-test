@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -187,4 +190,139 @@ std::string report()
     lastAt = now;
     return line;
 }
+
+#if defined(_WIN32) && defined(_M_X64)
+namespace
+{
+// (plain C, structured exception handling: a stopped thread's stack may be mid-change)
+int captureStack(HANDLE thread, uint64_t *out, int max)
+{
+    int n = 0;
+    if (::SuspendThread(thread) == DWORD(-1)) return 0;
+    CONTEXT ctx;
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (::GetThreadContext(thread, &ctx))
+    {
+        __try
+        {
+            while (n < max && ctx.Rip)
+            {
+                out[n++] = ctx.Rip;
+                DWORD64 imageBase = 0;
+                PRUNTIME_FUNCTION fn = ::RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+                if (!fn)
+                {
+                    if (n > 1) break;   // only the innermost frame may be a leaf without unwind data
+                    ctx.Rip = *reinterpret_cast<const DWORD64 *>(ctx.Rsp);
+                    ctx.Rsp += 8;
+                    continue;
+                }
+                void *handlerData = nullptr;
+                DWORD64 establisher = 0;
+                ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
+            }
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+    ::ResumeThread(thread);
+    return n;
+}
+
+struct Sampler
+{
+    std::FILE *file = nullptr;
+    std::vector<std::string> names;
+    std::vector<HANDLE> handles;
+    std::mutex mutex;
+    std::vector<uint64_t> pending;   // per sample: thread index | frames << 8, then the frames
+    std::thread thread;
+    uint64_t marks = 0;
+};
+Sampler *g_sampler = nullptr;
+
+void samplerLoop(Sampler *s)
+{
+    uint64_t frames[32];
+    for (;;)
+    {
+        ::Sleep(1);
+        for (size_t i = 0; i < s->handles.size(); ++i)
+        {
+            HANDLE h = s->handles[i];
+            if (!h) continue;
+            const int n = captureStack(h, frames, 32);
+            if (n <= 0) continue;
+            std::lock_guard<std::mutex> lock(s->mutex);
+            s->pending.push_back(uint64_t(i) | (uint64_t(n) << 8));
+            s->pending.insert(s->pending.end(), frames, frames + n);
+        }
+    }
+}
+} // namespace
+
+void sampleMark(uint64_t tick)
+{
+    static const char *path = std::getenv("PS2X_STACK_SAMPLES");
+    if (!path || !*path) return;
+    if (!g_sampler)
+    {
+        std::FILE *f = std::fopen(path, "w");
+        if (!f) { path = nullptr; return; }
+        g_sampler = new Sampler;
+        g_sampler->file = f;
+        const char *list = std::getenv("PS2X_STACK_SAMPLE_THREADS");
+        std::string names = list && *list ? list : "gs-worker,ps2-device";
+        for (size_t at = 0; at <= names.size();)
+        {
+            const size_t comma = std::min(names.find(',', at), names.size());
+            if (comma > at) g_sampler->names.push_back(names.substr(at, comma - at));
+            at = comma + 1;
+        }
+        g_sampler->handles.assign(g_sampler->names.size(), nullptr);
+        for (size_t i = 0; i < g_sampler->names.size(); ++i) std::fprintf(f, "N %zu %s\n", i, g_sampler->names[i].c_str());
+        g_sampler->thread = std::thread(samplerLoop, g_sampler);
+        g_sampler->thread.detach();
+    }
+    Sampler &s = *g_sampler;
+    // threads that were not there yet (the sampler reads the handles while we set one: a pointer-sized write)
+    bool missing = false;
+    for (HANDLE h : s.handles) missing = missing || !h;
+    if (missing)
+        for (const Thread &t : snapshot())
+            for (size_t i = 0; i < s.names.size(); ++i)
+                if (!s.handles[i] && t.name == s.names[i])
+                    s.handles[i] = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, DWORD(t.id));
+    if (s.marks++ % 20 == 0)
+    {
+        HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            MODULEENTRY32W m{};
+            m.dwSize = sizeof(m);
+            for (BOOL ok = ::Module32FirstW(snap, &m); ok; ok = ::Module32NextW(snap, &m))
+                std::fprintf(s.file, "M %llx %lx %ls\n", (unsigned long long)reinterpret_cast<uintptr_t>(m.modBaseAddr), (unsigned long)m.modBaseSize, m.szModule);
+            ::CloseHandle(snap);
+        }
+    }
+    std::vector<uint64_t> taken;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        taken.swap(s.pending);
+    }
+    for (size_t at = 0; at < taken.size();)
+    {
+        const size_t n = size_t(taken[at] >> 8);
+        std::fprintf(s.file, "S %u", unsigned(taken[at] & 0xFFu));
+        for (size_t k = 0; k < n; ++k) std::fprintf(s.file, " %llx", (unsigned long long)taken[at + 1 + k]);
+        std::fputc('\n', s.file);
+        at += 1 + n;
+    }
+    std::fprintf(s.file, "T %llu\n", (unsigned long long)tick);
+    std::fflush(s.file);
+}
+#else
+void sampleMark(uint64_t) {}
+#endif
 } // namespace ps2x::threadtimes

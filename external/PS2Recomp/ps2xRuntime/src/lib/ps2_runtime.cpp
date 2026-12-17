@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/gs/gs_render_stream.h"   // DW5XL-DEBUG issue 135 step 7
 #include "runtime/native/native_scene.h"
 #include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_log.h"
@@ -804,6 +805,7 @@ namespace ps2x_dev
                 const std::string threads = ps2x::threadtimes::report();
                 if (!threads.empty())
                     std::fprintf(stderr, "[threads] tick=%llu %s\n", static_cast<unsigned long long>(tick), threads.c_str());
+                ps2x::threadtimes::sampleMark(tick);   // DW5XL-DEBUG issue 135 (PS2X_STACK_SAMPLES)
                 const std::string waits = ps2x::waittimes::report();
                 if (!waits.empty())
                     std::fprintf(stderr, "[waits] tick=%llu %s\n", static_cast<unsigned long long>(tick), waits.c_str());
@@ -835,7 +837,7 @@ namespace ps2x_dev
                                  "failed=%llu packets=%llu noTriangles=%llu mismatch=%llu (last %u kicks/%u vertices) "
                                  "accepted=%llu refused=%llu (last at line %u) plain=%llu plainRuns=%llu fallback=%llu groups=%llu drawCalls=%llu "
                                  "pictureLoads=%llu pictureStores=%llu gameFrames=%llu dropped=%llu framesRecords0/1/2+=%llu/%llu/%llu beforeCharacters=%llu "
-                                 "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu pbrDraws=%llu parallaxDraws=%llu blobShadowsSkipped=%llu "
+                                 "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu pbrDraws=%llu parallaxDraws=%llu groundMaterialDraws=%llu stageGround frames/chunks/triangles/leftOut/noTemplate=%llu/%llu/%llu/%llu/%llu area1/area2/skirt/game=%llu/%llu/%llu/%llu buildMs=%.1f compared/gamePx/covered/depthOk=%llu/%llu/%llu/%llu blobShadowsSkipped=%llu "
                                  "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
                                  "picturesAhead=%llu pictureWaits=%llu recordWaits=%llu "
                                  "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu kickSplits=%llu\n",
@@ -855,7 +857,14 @@ namespace ps2x_dev
                                  (unsigned long long)n.framesWithOneRecord.load(), (unsigned long long)n.framesWithMoreRecords.load(),
                                  (unsigned long long)n.recordsBeforeCharacters.load(), (unsigned long long)n.shadowMotion[0].load(),
                                  (unsigned long long)n.shadowMotion[1].load(), (unsigned long long)n.shadowMotion[2].load(),
-                                 (unsigned long long)n.shadowMotion[3].load(), (unsigned long long)n.shineDraws.load(), (unsigned long long)n.pbrDraws.load(), (unsigned long long)n.parallaxDraws.load(),
+                                 (unsigned long long)n.shadowMotion[3].load(), (unsigned long long)n.shineDraws.load(), (unsigned long long)n.pbrDraws.load(), (unsigned long long)n.parallaxDraws.load(), (unsigned long long)n.groundMaterialDraws.load(),
+                                 (unsigned long long)n.stageGroundFrames.load(), (unsigned long long)n.stageGroundChunks.load(),
+                                 (unsigned long long)n.stageGroundTriangles.load(), (unsigned long long)n.stageGroundLeftOut.load(),
+                                 (unsigned long long)n.stageGroundNoTemplate.load(),
+                                 (unsigned long long)n.stageGroundArea[0].load(), (unsigned long long)n.stageGroundArea[1].load(),
+                                 (unsigned long long)n.stageGroundArea[2].load(), (unsigned long long)n.stageGroundGameArea.load(), double(n.stageGroundBuildNs.load()) / 1e6,
+                                 (unsigned long long)n.stageGroundCompared.load(), (unsigned long long)n.stageGroundGamePixels.load(),
+                                 (unsigned long long)n.stageGroundCovered.load(), (unsigned long long)n.stageGroundDepthOk.load(),
                                  (unsigned long long)n.blobShadowsSkipped.load(),
                                  (unsigned long long)n.framesCollected.load(),
                                  (unsigned long long)n.splitByRead.load(), (unsigned long long)n.splitByDisplay.load(),
@@ -872,6 +881,51 @@ namespace ps2x_dev
                                  int(ps2x::native::Scene::skipVu1()), (unsigned long long)n.skipped[0].load(),
                                  (unsigned long long)n.skipped[1].load(), (unsigned long long)n.skipped[2].load(),
                                  (unsigned long long)n.skipped[3].load());
+                // Issue 135 step 1: runs not executed and sent as values without a packet (PS2X_MESH_DIRECT, default on)
+                if (ps2x::native::Scene::enabled())
+                    std::fprintf(stderr, "[native:direct] on=%d runs chars=%llu terrain=%llu buildings=%llu props=%llu weapons=%llu drawn direct=%llu packetMade=%llu joined=%llu notJoined=%llu (none/group/kind/texture/state %llu/%llu/%llu/%llu/%llu) joinedOtherLight=%llu\n",
+                                 int(ps2x::native::Scene::meshDirect()), (unsigned long long)n.directRuns[0].load(),
+                                 (unsigned long long)n.directRuns[1].load(), (unsigned long long)n.directRuns[2].load(),
+                                 (unsigned long long)n.directRuns[3].load(), (unsigned long long)n.directRuns[4].load(),
+                                 (unsigned long long)n.meshDirect.load(), (unsigned long long)n.meshDirectFallback.load(),
+                                 (unsigned long long)n.meshJoined.load(), (unsigned long long)n.meshJoinMissed.load(),   // issue 135 step 2
+                                 (unsigned long long)n.meshJoinWhy[0].load(), (unsigned long long)n.meshJoinWhy[1].load(),
+                                 (unsigned long long)n.meshJoinWhy[2].load(), (unsigned long long)n.meshJoinWhy[3].load(),
+                                 (unsigned long long)n.meshJoinWhy[4].load(), (unsigned long long)n.meshJoinWhy[5].load());
+                if (ps2x::native::Scene::enabled())   // issue 135 step 3
+                    std::fprintf(stderr, "[native:segments] read on the VU1 thread chars=%llu terrain=%llu buildings=%llu props=%llu weapons=%llu otherShape=%llu | front end: taken=%llu draws=%llu asPacket=%llu | indexed draws' vertices copied=%llu workedOut=%llu otherTarget=%llu\n",
+                                 (unsigned long long)n.segmentRuns[0].load(), (unsigned long long)n.segmentRuns[1].load(), (unsigned long long)n.segmentRuns[2].load(),
+                                 (unsigned long long)n.segmentRuns[3].load(), (unsigned long long)n.segmentRuns[4].load(), (unsigned long long)n.segmentShapeNo.load(),
+                                 (unsigned long long)n.meshSegments.load(), (unsigned long long)n.meshSegmentDraws.load(), (unsigned long long)n.meshSegmentsFallback.load(),
+                                 (unsigned long long)n.meshVertsCopied.load(), (unsigned long long)n.meshVertsWorked.load(), (unsigned long long)n.meshVertsOtherTarget.load());
+                if (ps2x::native::Scene::enabled())   // DW5XL-DEBUG issue 135 (fact-finding)
+                    std::fprintf(stderr, "[native:uploads] overlap none=%llu emptyPicture=%llu validPicture=%llu newerPicture=%llu queueTarget=%llu | queueDrawn=%llu draws=%llu\n",
+                                 (unsigned long long)n.uploadOverlap[0].load(), (unsigned long long)n.uploadOverlap[1].load(), (unsigned long long)n.uploadOverlap[2].load(),
+                                 (unsigned long long)n.uploadOverlap[3].load(), (unsigned long long)n.uploadOverlap[4].load(), (unsigned long long)n.uploadOverlap[5].load(),
+                                 (unsigned long long)n.uploadOverlap[6].load());
+                if (ps2x::native::Scene::enabled())   // DW5XL-DEBUG issue 135 step 9 (totals)
+                    std::fprintf(stderr, "[native:flush] flushes=%llu runs fit/own=%llu/%llu index runs fit/own=%llu/%llu bytes vertices=%llu indices=%llu other=%llu buffersMade=%llu copyMs=%.1f buffersMs=%.1f chunks=%llu uploads=%llu reused=%llu\n",
+                                 (unsigned long long)n.flushCount.load(), (unsigned long long)n.flushRuns[0].load(), (unsigned long long)n.flushRuns[1].load(),
+                                 (unsigned long long)n.flushRuns[2].load(), (unsigned long long)n.flushRuns[3].load(),
+                                 (unsigned long long)n.flushBytes[0].load(), (unsigned long long)n.flushBytes[1].load(), (unsigned long long)n.flushBytes[2].load(),
+                                 (unsigned long long)n.flushBuffers.load(), double(n.flushNs[0].load()) / 1e6, double(n.flushNs[1].load()) / 1e6,
+                                 (unsigned long long)n.flushChunks[0].load(), (unsigned long long)n.flushChunks[1].load(), (unsigned long long)n.flushChunks[2].load());
+                {
+                    const std::string stream = renderStreamReport();   // DW5XL-DEBUG issue 135 step 7
+                    if (!stream.empty()) std::fprintf(stderr, "[render:stream] %s\n", stream.c_str());
+                }
+                {
+                    static unsigned shapeTurn = 0;   // DW5XL-DEBUG issue 135 step 3: every 20 s
+                    if (++shapeTurn % 20u == 0u)
+                    {
+                        const std::string shapes = ps2x::native::packetCensusReport();
+                        if (!shapes.empty()) std::fputs(shapes.c_str(), stderr);
+                    }
+                }
+                if (n.sentVertices[0].load() + n.sentVertices[1].load())   // DW5XL-DEBUG issue 135 (PS2X_MESH_CENSUS=1)
+                    std::fprintf(stderr, "[native:meshes] strips vertices=%llu triangles=%llu distinct=%llu | lists vertices=%llu triangles=%llu distinct=%llu\n",
+                                 (unsigned long long)n.sentVertices[0].load(), (unsigned long long)n.sentTriangles[0].load(), (unsigned long long)n.sentDistinct[0].load(),
+                                 (unsigned long long)n.sentVertices[1].load(), (unsigned long long)n.sentTriangles[1].load(), (unsigned long long)n.sentDistinct[1].load());
 
                     {
                         // DW5XL-DEBUG issue 103 (perf): GPU time of the native passes in this window, in ms per

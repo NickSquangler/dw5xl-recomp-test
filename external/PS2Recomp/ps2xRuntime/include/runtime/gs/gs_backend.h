@@ -24,6 +24,24 @@ struct GSNativeDraw
     // Issue 130 step 1: every triangle has triangles[0]'s state byte for byte (set by the front end's split, issue
     // 129); the renderer then skips its per-triangle state check. Recordings do not carry it (checked as before).
     bool oneState = false;
+    // Issue 135 step 1, second half: the compact form. `triangles` and `meshIndex` are empty: every triangle has
+    // `state`, its vertices are mesh->gsVertices picked by mesh->gsTriangles (which are the mesh indices too), with
+    // the UV register's `u`, `v` in each. expand() makes the form above from it (for a backend that wants triangles:
+    // a recording, the frame queue, a refused draw).
+    bool compact = false;
+    GSDrawState state{};
+    uint16_t u = 0, v = 0;
+    // Issue 135 step 3: the part of the mesh a compact draw takes (a run of vertex tags with one GS state): its
+    // triangles in mesh->gsTriangles and the vertices they use (all of them by default)
+    uint32_t triFirst = 0, triCount = 0xFFFFFFFFu;
+    uint32_t vtxFirst = 0, vtxCount = 0xFFFFFFFFu;
+    // Issue 135 step 5a: its part's pixel bounds as the VU1 thread worked them out with the mesh's drawVertices
+    // (hasBound; `bad`: a triangle uses a vertex behind the eye: the renderer then works the vertices out itself)
+    bool hasBound = false, boundBad = false;
+    int32_t boundLo[2] = {}, boundHi[2] = {};
+    const GSDrawState &firstState() const { return compact ? state : triangles.front().state; }
+    size_t triangleCount() const;
+    void expand();
 };
 
 // Issue 103 step 1: the game's frame record as the backend receives it (see native::Scene::GameFrame)
@@ -51,6 +69,9 @@ public:
     // Issue 103 step 1: the game's frame record (frame number, camera matrices), in GS stream order after the frame's
     // packets (sent by the game's battle frame routine). Default: handed to the fork's renderer (native::Scene).
     virtual void EndGameFrame(const GSGameFrame &frame);
+    // Issue 123 step 1: the camera the game's camera rebuild left (id = a running number, camera, screen; projection
+    // and viewport unused), in GS stream order before the frame's 3D draws. Default: handed to the fork's renderer.
+    virtual void FrameCamera(const GSGameFrame &camera);
     // Issue 103 step 1 (the frame queue, gs_frame_queue.h): a whole game frame follows, collected until its record:
     // `meshes` are its native batches in order (pointers valid until EndCollectedFrame). Then the frame's calls,
     // then EndCollectedFrame. Default: nothing.
@@ -60,6 +81,11 @@ public:
         (void)meshes;
     }
     virtual void EndCollectedFrame() {}
+    // Issue 135 step 7: a run of calls from one thread follows (the render stream's chunk), until EndCalls: a backend
+    // with a lock of its own may hold it over the run instead of taking it per call. Calls that return an answer
+    // (pictures, reads) are never inside a run. Default: nothing.
+    virtual void BeginCalls() {}
+    virtual void EndCalls() {}
     virtual void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) = 0;
 
     virtual void BeginTransfer(const GSTransferCommand &command) = 0;

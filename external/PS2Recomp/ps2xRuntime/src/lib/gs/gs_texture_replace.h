@@ -27,6 +27,7 @@
 
 #include "runtime/gs/gs_types.h"
 #include "gs_texture_dds.h"
+#include "gs_pack_flames.h"
 #include "gs_texture_pack.h"
 #include "image.hpp"
 
@@ -197,6 +198,44 @@ public:
     void addEffectLightForTest(const TextureName &n, const EffectLightEntry &e) { m_effectLights.emplace_back(n, e); }
     // the list's entry for a texture of this name (a listed name without a palette serves every palette), or null
     const EffectLightEntry *effectLightNamed(const TextureName &n) const;
+    // Issue 122: textures/<serial>/flames/ (tools/inferno_flames.py): the pack's flames drawn in place of the game's
+    // fire draws with NEW FIRE; null when the folder is missing or cannot be read (NEW FIRE draws its noise volumes)
+    const PackFlames *packFlames() const { return m_packFlames.empty() ? nullptr : &m_packFlames; }
+    void setPackFlamesForTest(PackFlames f) { m_packFlames = std::move(f); }
+
+    // Issue 131 (GROUND MODERN): textures/<serial>/ground_materials.txt maps ground textures to materials, one per line:
+    // <name> <material> [scale] [layer] ('#' starts a comment; a name without a palette serves every palette; layer: an
+    // overlay that keeps its own picture, only its edges follow the material's height). textures/materials/<material>/
+    // holds albedo.png (RGB colour, A height), normal.png (RG the normal's x and y, 128 flat; B roughness) and
+    // material.txt (lines "size <world units of one repeat>", "depth <relief height in world units>"), as written by
+    // tools/ground_materials.py. The files are read at start; a material goes to the GPU at its first draw.
+    struct GroundMaterial
+    {
+        std::string name;
+        float size = 200.0f, depth = 3.0f;
+        float mean[4] = {0.5f, 0.5f, 0.5f, 0.5f};   // average colour (0..1) and average height of level 0
+        DdsImage albedoPixels, normalPixels;        // RGBA8 with every mip level, until uploaded
+        Vulkan::ImageHandle albedo, normal;
+    };
+    struct GroundEntry
+    {
+        int material = -1;
+        float scale = 1.0f;
+        bool layer = false;
+    };
+    bool hasGroundMaterials() const { return !m_groundEntries.empty(); }
+    // the list's entry for this draw's texture (named as the census does, kept until its memory changes), or null
+    const GroundEntry *groundFor(uint64_t tex0, uint64_t texa, uint64_t clamp);
+    // a material with its GPU images (uploaded at the first call), or null (no such material, or it did not load)
+    const GroundMaterial *groundMaterial(Vulkan::Device &device, int index);
+    static bool parseGroundLine(const std::string &line, TextureName &name, std::string &material, float &scale, bool &layer);
+    static void parseMaterialText(const std::string &text, float &size, float &depth);
+    // level 0 RGBA8 pixels in; mips made, mean measured (tests and the loader)
+    int addGroundMaterial(const std::string &name, float size, float depth, std::vector<uint8_t> albedo,
+                          std::vector<uint8_t> normal, uint32_t width, uint32_t height);
+    void addGroundForTest(const TextureName &n, const GroundEntry &e) { m_groundEntries.emplace_back(n, e); }
+    // loads ground_materials.txt and the materials it names (false: no usable line)
+    bool loadGroundMaterials(const std::filesystem::path &file, const std::filesystem::path &materials);
 
     // Exposed for tests: the PCSX2 name of a texture (clamp 0: the whole texture; a CLAMP with region modes: the
     // part PCSX2 would cut out) in the shadowed memory (false: unsupported or unknown memory). rgba: its texels.
@@ -313,12 +352,22 @@ private:
     // Issue 112: the effect-light list and the draws' names (as the census keeps them)
     void loadEffectLights(const std::filesystem::path &file);
     std::vector<std::pair<TextureName, EffectLightEntry>> m_effectLights;
+    PackFlames m_packFlames;   // issue 122
     struct EffectName
     {
         uint64_t version = ~0ull;
         const EffectLightEntry *entry = nullptr;
     };
     std::unordered_map<std::array<uint64_t, 3>, EffectName, CensusKeyHash> m_effectNames;   // TEX0, TEXA, CLAMP
+    // Issue 131
+    std::vector<std::pair<TextureName, GroundEntry>> m_groundEntries;
+    std::vector<GroundMaterial> m_groundMaterials;
+    struct GroundName
+    {
+        uint64_t version = ~0ull;
+        const GroundEntry *entry = nullptr;
+    };
+    std::unordered_map<std::array<uint64_t, 3>, GroundName, CensusKeyHash> m_groundNames;
 };
 
 } // namespace ps2x::gs

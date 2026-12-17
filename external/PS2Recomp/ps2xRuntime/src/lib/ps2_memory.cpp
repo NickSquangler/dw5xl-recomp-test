@@ -1,4 +1,5 @@
 #include "runtime/ps2_memory.h"
+#include "runtime/native/native_scene.h"   // issue 135: submitNativeMesh reads the batch's header
 #include "runtime/ps2_address.h"
 #include "runtime/ps2_device_queue.h"
 #include "runtime/gs/gs_frontend.h"
@@ -2575,6 +2576,26 @@ void PS2Memory::submitNativeGifPacket(const uint8_t *data, uint32_t sizeBytes,
     std::vector<uint8_t> packet(data, data + sizeBytes);
     m_gifArbiter->submitCall([fn = m_nativePacketFn, packet = std::move(packet), mesh = std::move(mesh)]() mutable
                              { fn(packet.data(), uint32_t(packet.size()), std::move(mesh)); });
+}
+
+void PS2Memory::submitNativeMesh(std::shared_ptr<const ps2x::native::Batch> mesh)
+{
+    if (!mesh) return;
+    const bool segments = !mesh->segments.empty();   // step 3: its packet is in the batch
+    const uint8_t *header = segments ? mesh->packet.data() : reinterpret_cast<const uint8_t *>(mesh->header);
+    if (!m_nativePacketFn || !m_gifArbiter)
+    {
+        submitNativeGifPacket(header, segments ? uint32_t(mesh->packet.size()) : 64u, std::move(mesh));
+        return;
+    }
+    // (two pointers: fits the call object's own storage, nothing allocated)
+    m_gifArbiter->submitCall([this, mesh = std::move(mesh)]() mutable
+                             {
+                                 const bool segments = !mesh->segments.empty();
+                                 const uint8_t *h = segments ? mesh->packet.data() : reinterpret_cast<const uint8_t *>(mesh->header);
+                                 const uint32_t size = segments ? uint32_t(mesh->packet.size()) : 64u;
+                                 m_nativePacketFn(h, size, std::move(mesh));
+                             });
 }
 
 void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)

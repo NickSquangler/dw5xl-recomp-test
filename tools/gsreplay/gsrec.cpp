@@ -203,6 +203,7 @@ namespace
                 break;
             }
             case Op::GameFrame:   // issue 103 (v4)
+            case Op::FrameCamera: // issue 123 (v5): same layout
             {
                 GSGameFrame frame;
                 getGameFrame(in, frame);

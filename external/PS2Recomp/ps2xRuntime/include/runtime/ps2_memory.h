@@ -351,6 +351,8 @@ public:
     using NativePacketFn = std::function<void(const uint8_t *, uint32_t, std::shared_ptr<const ps2x::native::Batch>)>;
     void setNativePacketFn(NativePacketFn fn) { m_nativePacketFn = std::move(fn); }
     void submitNativeGifPacket(const uint8_t *data, uint32_t sizeBytes, std::shared_ptr<const ps2x::native::Batch> mesh);
+    // Issue 135: a direct mesh (its 4 header qwords are the batch's own): queued without a copy of anything
+    void submitNativeMesh(std::shared_ptr<const ps2x::native::Batch> mesh);
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }

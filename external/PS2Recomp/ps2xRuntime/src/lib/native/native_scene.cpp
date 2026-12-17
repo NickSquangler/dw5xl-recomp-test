@@ -1,10 +1,13 @@
 // DW5XL fork, issue 101: see runtime/native/native_scene.h.
 #include "runtime/native/native_scene.h"
+#include "runtime/native/native_stage_ground.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/gs_backend.h"
 
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <cstdio>
 #include <mutex>
 #include <deque>
 #include <cmath>
@@ -171,6 +174,12 @@ namespace ps2x::native
     int Scene::shadowQuality() { return g_shadowQuality.load(std::memory_order_relaxed); }
     namespace { std::atomic<int> g_bloom{0}; }   // issue 111: OFF until the owner has looked
     namespace { std::atomic<bool> g_parallax{false}; }   // issue 126: OFF until the owner has looked
+    namespace { std::atomic<bool> g_stageGroundFull{false}; }   // issue 133: GAME by default
+    bool Scene::stageGroundFull() { return g_stageGroundFull.load(std::memory_order_relaxed); }
+    void Scene::setStageGroundFull(bool on) { g_stageGroundFull.store(on, std::memory_order_relaxed); }
+    namespace { std::atomic<bool> g_groundModern{false}; }   // issue 131: GAME by default
+    bool Scene::groundModern() { return g_groundModern.load(std::memory_order_relaxed); }
+    void Scene::setGroundModern(bool on) { g_groundModern.store(on, std::memory_order_relaxed); }
     bool Scene::parallax() { return g_parallax.load(std::memory_order_relaxed); }
     void Scene::setParallax(bool on) { g_parallax.store(on, std::memory_order_relaxed); }
     float Scene::parallaxDepth()
@@ -319,6 +328,27 @@ namespace ps2x::native
         g_gameFrames.pop_front();
         return true;
     }
+    // Issue 123 step 1
+    namespace
+    {
+        std::mutex g_frameCamerasLock;
+        std::deque<Scene::FrameCamera> g_frameCameras;
+    }
+    void Scene::pushFrameCamera(const FrameCamera &camera)
+    {
+        std::lock_guard<std::mutex> lock(g_frameCamerasLock);
+        if (g_frameCameras.size() >= 16u) g_frameCameras.pop_front();   // nobody taking them (NEW RENDERER off)
+        g_frameCameras.push_back(camera);
+        ++counters().cameraPushed;
+    }
+    bool Scene::popFrameCamera(FrameCamera &camera)
+    {
+        std::lock_guard<std::mutex> lock(g_frameCamerasLock);
+        if (g_frameCameras.empty()) return false;
+        camera = g_frameCameras.front();
+        g_frameCameras.pop_front();
+        return true;
+    }
     namespace { std::atomic<int> g_filter{8}; }
     int Scene::textureFilter() { return g_filter.load(std::memory_order_relaxed); }
     void Scene::setTextureFilter(int n)
@@ -348,6 +378,471 @@ namespace ps2x::native
     }
     bool Scene::skipVu1() { return skipVu1Flag().load(std::memory_order_relaxed); }
     void Scene::setSkipVu1(bool on) { skipVu1Flag().store(on, std::memory_order_relaxed); }
+    namespace
+    {
+        std::atomic<bool> &meshDirectFlag()   // issue 135 step 1
+        {
+            static std::atomic<bool> on{[] {
+                const char *v = std::getenv("PS2X_MESH_DIRECT");
+                return !(v && *v == '0');
+            }()};
+            return on;
+        }
+    }
+    bool Scene::meshDirect() { return meshDirectFlag().load(std::memory_order_relaxed); }
+    void Scene::setMeshDirect(bool on) { meshDirectFlag().store(on, std::memory_order_relaxed); }
+
+    namespace
+{
+struct BatchPool
+{
+    std::mutex mutex;
+    std::vector<Batch *> free;
+};
+BatchPool &batchPool()
+{
+    static BatchPool *pool = new BatchPool;   // never destroyed: batches may come back while the process ends
+    return *pool;
+}
+void releaseBatch(Batch *b)
+{
+    // emptied, its vectors' memory kept
+    auto vertices = std::move(b->vertices);
+    auto sent = std::move(b->sent);
+    auto gsVertices = std::move(b->gsVertices);
+    auto gsTriangles = std::move(b->gsTriangles);
+    auto drawVertices = std::move(b->drawVertices);
+    drawVertices.clear();
+    auto packet = std::move(b->packet);
+    auto segments = std::move(b->segments);
+    vertices.clear(); sent.clear(); gsVertices.clear(); gsTriangles.clear(); packet.clear(); segments.clear();
+    *b = Batch{};
+    b->packet = std::move(packet);
+    b->drawVertices = std::move(drawVertices);
+    b->segments = std::move(segments);
+    b->vertices = std::move(vertices);
+    b->sent = std::move(sent);
+    b->gsVertices = std::move(gsVertices);
+    b->gsTriangles = std::move(gsTriangles);
+    BatchPool &pool = batchPool();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        if (pool.free.size() < 16384u)
+        {
+            pool.free.push_back(b);
+            return;
+        }
+    }
+    delete b;
+}
+} // namespace
+
+namespace
+{
+struct ShapeCensus
+{
+    std::mutex mutex;
+    std::map<std::string, uint64_t> counts;
+    bool changed = false;
+};
+ShapeCensus &shapeCensus()
+{
+    static ShapeCensus *c = new ShapeCensus;
+    return *c;
+}
+} // namespace
+
+void packetCensus(const Batch &batch, const uint8_t *packet, uint32_t sizeBytes)
+{
+    static const bool on = [] { const char *e = std::getenv("PS2X_MESH_CENSUS"); return e && *e == '1'; }();
+    if (!on || !packet) return;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "kind=%d", int(batch.kind));
+    std::string sig = buf;
+    uint32_t at = 0, tags = 0;
+    uint64_t kicks = 0;
+    while (at + 16u <= sizeBytes && tags < 12u)
+    {
+        uint64_t lo, hi;
+        std::memcpy(&lo, packet + at, 8);
+        std::memcpy(&hi, packet + at + 8, 8);
+        at += 16u;
+        ++tags;
+        const uint32_t nloop = uint32_t(lo & 0x7FFFu), flg = uint32_t((lo >> 58) & 3u);
+        uint32_t nreg = uint32_t((lo >> 60) & 0xFu);
+        if (nreg == 0u) nreg = 16u;
+        const bool eop = (lo >> 15) & 1u, pre = (lo >> 46) & 1u;
+        const uint32_t prim = uint32_t((lo >> 47) & 0x7FFu);
+        if (flg == 0u && nreg == 1u && (hi & 0xFu) == 0xEu)
+        {
+            sig += " AD[";
+            for (uint32_t k = 0; k < nloop && at + 16u <= sizeBytes; ++k, at += 16u)
+            {
+                std::snprintf(buf, sizeof(buf), "%s%02x", k ? "," : "", unsigned(packet[at + 8]));
+                if (k < 8u) sig += buf;
+            }
+            sig += "]";
+        }
+        else if (flg == 0u)
+        {
+            uint64_t xyz = 0;
+            for (uint32_t r = 0; r < nreg; ++r)
+            {
+                const uint32_t reg = uint32_t((hi >> (4u * r)) & 0xFu);
+                xyz += (reg == 4u || reg == 5u) ? 1u : 0u;   // XYZF2 / XYZ2 (kicks; 0xC/0xD do not draw)
+            }
+            kicks += xyz * nloop;
+            std::snprintf(buf, sizeof(buf), " P(regs=%llx/%u%s n%s%s)", (unsigned long long)(hi & ((nreg >= 16u) ? ~0ull : ((1ull << (4u * nreg)) - 1u))), nreg,
+                          pre ? "" : " nopre", nloop == batch.vertices.size() ? "=V" : "!=V", "");
+            sig += buf;
+            if (pre) { std::snprintf(buf, sizeof(buf), "prim=%03x", prim); sig.insert(sig.size() - 1u, std::string(" ") + buf); }
+            at += nloop * nreg * 16u;
+        }
+        else
+        {
+            std::snprintf(buf, sizeof(buf), " F%u(n=%u)", flg, nloop);
+            sig += buf;
+            at += flg == 1u ? ((nloop * nreg + 1u) / 2u) * 16u : nloop * 16u;
+        }
+        if (eop) { sig += " EOP"; break; }
+    }
+    if (at != sizeBytes) sig += at < sizeBytes ? " +more" : " short";
+    sig += kicks == batch.vertices.size() ? " kicks=V" : " kicks!=V";
+    ShapeCensus &c = shapeCensus();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (c.counts.size() < 200u || c.counts.count(sig)) { ++c.counts[sig]; c.changed = true; }
+}
+
+std::string packetCensusReport()
+{
+    ShapeCensus &c = shapeCensus();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    if (!c.changed) return {};
+    c.changed = false;
+    std::string out;
+    for (const auto &e : c.counts) out += "[native:shapes] " + std::to_string(e.second) + " " + e.first + "\n";
+    return out;
+}
+
+std::shared_ptr<Batch> acquireBatch()
+{
+    BatchPool &pool = batchPool();
+    Batch *b = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        if (!pool.free.empty())
+        {
+            b = pool.free.back();
+            pool.free.pop_back();
+        }
+    }
+    if (!b) b = new Batch;
+    return std::shared_ptr<Batch>(b, &releaseBatch);
+}
+
+void sentPacket(const Batch &batch, std::vector<uint8_t> &packet)
+    {
+        packet.resize((4u + 3u * batch.sent.size()) * 16u);
+        std::memcpy(packet.data(), batch.header, 64);
+        uint8_t *out = packet.data() + 64;
+        for (const Batch::Sent &v : batch.sent)
+        {
+            const uint32_t words[12] = {v.st[0], v.st[1], batch.sentQ, 0u, v.rgb[0], v.rgb[1], v.rgb[2], batch.sentAlpha,
+                                        v.xyz[0], v.xyz[1], v.xyz[2], v.flags};
+            std::memcpy(out, words, sizeof(words));
+            out += sizeof(words);
+        }
+    }
+
+} // namespace ps2x::native
+
+size_t GSNativeDraw::triangleCount() const
+{
+    if (!compact) return triangles.size();
+    const size_t all = mesh ? mesh->gsTriangles.size() : 0u;
+    return triFirst >= all ? 0u : std::min<size_t>(triCount, all - triFirst);
+}
+
+void GSNativeDraw::expand()
+{
+    if (!compact) return;
+    const size_t count = triangleCount();
+    compact = false;
+    oneState = true;
+    triangles.clear();
+    meshIndex.clear();
+    if (!mesh) return;
+    GSPrimitiveBatch proto;
+    proto.vertexCount = 3;
+    proto.state = state;
+    triangles.reserve(count);
+    meshIndex.assign(mesh->gsTriangles.begin() + std::ptrdiff_t(triFirst), mesh->gsTriangles.begin() + std::ptrdiff_t(triFirst + count));
+    for (const std::array<uint16_t, 3> &tri : meshIndex)
+    {
+        GSPrimitiveBatch &b = triangles.emplace_back(proto);
+        for (size_t k = 0; k < 3u; ++k)
+        {
+            b.vertices[k] = mesh->gsVertices[tri[k]];
+            b.vertices[k].u = u;
+            b.vertices[k].v = v;
+        }
+    }
+}
+
+namespace ps2x::native
+{
+    void prepareSent(Batch &batch)
+    {
+        batch.gsVertices.clear();
+        batch.gsTriangles.clear();
+        const size_t count = batch.sent.size();
+        const uint64_t lo = batch.header[6], hi = batch.header[7];   // the vertex tag
+        const uint64_t type = (lo >> 47) & 7u;
+        if (count == 0u || count > 0x7FFFu || (lo & 0x7FFFu) != count || ((lo >> 58) & 3u) != 0u || ((lo >> 60) & 0xFu) != 3u ||
+            (hi & 0xFFFu) != 0x412u || ((lo >> 46) & 1u) == 0u || (type != 3u && type != 4u))
+            return;
+        const bool strip = type == 4u;
+        float q;
+        std::memcpy(&q, &batch.sentQ, 4);
+        if (q == 0.0f) q = 1.0f;
+        const uint8_t alpha = uint8_t(batch.sentAlpha);
+        batch.gsVertices.resize(count);
+        batch.gsTriangles.reserve(strip ? count : count / 3u);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const Batch::Sent &sv = batch.sent[i];
+            GSVertex &v = batch.gsVertices[i];
+            v.x = float(uint16_t(sv.xyz[0])) / 16.0f;
+            v.y = float(uint16_t(sv.xyz[1])) / 16.0f;
+            v.z = float((sv.xyz[2] >> 4) & 0xFFFFFFu);
+            v.r = uint8_t(sv.rgb[0]);
+            v.g = uint8_t(sv.rgb[1]);
+            v.b = uint8_t(sv.rgb[2]);
+            v.a = alpha;
+            v.q = q;
+            std::memcpy(&v.s, &sv.st[0], 4);
+            std::memcpy(&v.t, &sv.st[1], 4);
+            v.fog = uint8_t(sv.flags >> 4);
+            const bool ends = strip ? i >= 2u : i % 3u == 2u;   // a triangle ends at this vertex (unless ADC)
+            if (ends && !(sv.flags & 0x8000u))
+                batch.gsTriangles.push_back({uint16_t(i - 2u), uint16_t(i - 1u), uint16_t(i)});
+        }
+        if (batch.vertices.size() == count) buildDrawVertices(batch);   // step 5a
+        // DW5XL-DEBUG issue 135 (PS2X_MESH_CENSUS=1): vertices, triangles and distinct vertices (same sent values and
+        // same mesh vertex) of strips [0] and separate triangles [1]
+        static const bool census = [] { const char *e = std::getenv("PS2X_MESH_CENSUS"); return e && *e == '1'; }();
+        if (census && batch.vertices.size() == count)
+        {
+            size_t distinct = 0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                bool seen = false;
+                for (size_t k = 0; k < i && !seen; ++k)
+                    seen = std::memcmp(&batch.sent[i], &batch.sent[k], 32) == 0 && (batch.sent[i].flags & 0x0FF0u) == (batch.sent[k].flags & 0x0FF0u) &&
+                           std::memcmp(&batch.vertices[i], &batch.vertices[k], sizeof(Vertex)) == 0;
+                distinct += seen ? 0u : 1u;
+            }
+            Counters &n = counters();
+            n.sentVertices[strip ? 0 : 1] += count;
+            n.sentTriangles[strip ? 0 : 1] += batch.gsTriangles.size();
+            n.sentDistinct[strip ? 0 : 1] += distinct;
+        }
+    }
+
+    namespace
+    {
+        std::atomic<uint64_t> g_drawTarget{0};
+    }
+    uint64_t drawTargetKey(uint32_t ofx, uint32_t ofy, uint32_t zpsm)
+    {
+        return uint64_t(ofx & 0xFFFFu) | uint64_t(ofy & 0xFFFFu) << 16 | uint64_t(zpsm & 0xFFu) << 32 | 1ull << 63;
+    }
+    void noteDrawTarget(uint32_t ofx, uint32_t ofy, uint32_t zpsm)
+    {
+        const uint64_t key = drawTargetKey(ofx, ofy, zpsm);
+        if (g_drawTarget.load(std::memory_order_relaxed) != key) g_drawTarget.store(key, std::memory_order_relaxed);
+    }
+
+    // The arithmetic is NativeRenderer::addPrims' for a compact draw's mesh vertices, value for value.
+    static std::atomic<int> g_drawVerticesForced{-1};   // tests: 1 on, 0 off, -1 the environment's
+    void forceDrawVertices(int on) { g_drawVerticesForced.store(on); }
+    void buildDrawVertices(Batch &batch)
+    {
+        static const bool on = [] {
+            const char *a = std::getenv("PS2X_MESH_VERTS"), *b = std::getenv("PS2X_MESH_INDEXED");
+            // (default off, 2026-12-17: measured no gain for the GS worker and 9 % more VU1 thread, out/135/verts.log)
+            return a && *a == '1' && !(b && *b == '0');
+        }();
+        static const bool ps2 = [] { const char *v = std::getenv("PS2X_NATIVE_POSITIONS"); return v && std::strcmp(v, "ps2") == 0; }();
+        batch.drawVertices.clear();
+        batch.drawTarget = 0;
+        const uint64_t target = g_drawTarget.load(std::memory_order_relaxed);
+        const size_t count = batch.vertices.size();
+        const int forced = g_drawVerticesForced.load(std::memory_order_relaxed);
+        if (!(forced < 0 ? on : forced != 0) || !target || count == 0u || batch.gsVertices.size() != count) return;
+        if (batch.kind != Kind::Character && batch.kind != Kind::Weapon) return;   // (the kinds drawn indexed)
+        const float ofx = float(uint32_t(target & 0xFFFFu)) / 16.0f, ofy = float(uint32_t((target >> 16) & 0xFFFFu)) / 16.0f;
+        const uint32_t zpsm = uint32_t((target >> 32) & 0xFFu);
+        const double zmax = zpsm == 0x31u ? 16777215.0 : (zpsm == 0x32u || zpsm == 0x3Au) ? 65535.0 : 4294967295.0;
+        const auto floorInt = [](double x) -> int32_t {
+            if (!(x > -2.0e9 && x < 2.0e9)) return int32_t(std::floor(x));
+            const int32_t i = int32_t(x);
+            return i - int32_t(x < double(i));
+        };
+        const auto ceilInt = [](double x) -> int32_t {
+            if (!(x > -2.0e9 && x < 2.0e9)) return int32_t(std::ceil(x));
+            const int32_t i = int32_t(x);
+            return i + int32_t(x > double(i));
+        };
+        struct Bound { int32_t lo[2], hi[2]; bool bad; };
+        thread_local std::vector<Bound> bounds;
+        bounds.resize(count);
+        batch.drawVertices.resize(count);
+        for (size_t mi = 0; mi < count; ++mi)
+        {
+            const GSVertex &pv = batch.gsVertices[mi];
+            const Vertex &mv = batch.vertices[mi];
+            Bound &ub = bounds[mi];
+            DrawVertex v{};
+            double x, y, z;
+            ub.bad = false;
+            if (ps2)
+            {
+                x = pv.x - ofx;
+                y = pv.y - ofy;
+                z = pv.z;
+            }
+            else
+            {
+                if (!(mv.pos[2] > 1e-3f))
+                {
+                    ub.bad = true;
+                    batch.drawVertices[mi] = DrawVertex{};
+                    continue;
+                }
+                x = double(batch.camera.fx) * mv.pos[0] / mv.pos[2] + batch.camera.cx - ofx;
+                y = double(batch.camera.fy) * mv.pos[1] / mv.pos[2] + batch.camera.cy - ofy;
+                z = double(batch.camera.za) + double(batch.camera.zb) / mv.pos[2];
+            }
+            std::memcpy(v.normal, mv.normal, sizeof(mv.normal));
+            v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
+            z = std::clamp(z, 0.0, zmax);
+            v.pos[0] = float(x);
+            v.pos[1] = float(y);
+            v.pos[2] = float(z / 4294967296.0);
+            v.color[0] = pv.r; v.color[1] = pv.g; v.color[2] = pv.b;
+            v.color[3] = pv.a;
+            v.stqf[0] = pv.s; v.stqf[1] = pv.t; v.stqf[2] = pv.q;
+            v.stqf[3] = pv.fog / 255.0f;
+            ub.lo[0] = floorInt(x); ub.lo[1] = floorInt(y);
+            ub.hi[0] = ceilInt(x); ub.hi[1] = ceilInt(y);
+            batch.drawVertices[mi] = v;
+        }
+        const auto over = [&](size_t first, size_t triangles, int32_t *lo, int32_t *hi, bool &bad) {
+            lo[0] = lo[1] = INT32_MAX;
+            hi[0] = hi[1] = INT32_MIN;
+            bad = false;
+            for (size_t t = first; t < first + triangles && t < batch.gsTriangles.size(); ++t)
+                for (uint16_t k : batch.gsTriangles[t])
+                {
+                    const Bound &ub = bounds[k];
+                    if (ub.bad) { bad = true; continue; }
+                    lo[0] = std::min(lo[0], ub.lo[0]); lo[1] = std::min(lo[1], ub.lo[1]);
+                    hi[0] = std::max(hi[0], ub.hi[0]); hi[1] = std::max(hi[1], ub.hi[1]);
+                }
+        };
+        over(0u, batch.gsTriangles.size(), batch.drawLo, batch.drawHi, batch.drawBad);
+        for (Batch::Segment &seg : batch.segments)
+            over(seg.firstTriangle, seg.triangles, seg.lo, seg.hi, seg.bad);
+        batch.drawTarget = target;
+    }
+
+    bool prepareSegments(Batch &batch, const uint8_t *packet, uint32_t sizeBytes)
+    {
+        static const bool on = [] { const char *e = std::getenv("PS2X_MESH_SEGMENTS"); return !(e && *e == '0'); }();
+        const size_t total = batch.vertices.size();
+        if (!on || !packet || total == 0u || total > 0x7FFFu || !batch.sent.empty()) return false;
+        batch.gsVertices.clear();
+        batch.gsTriangles.clear();
+        batch.segments.clear();
+        const auto no = [&] {
+            batch.gsVertices.clear();
+            batch.gsTriangles.clear();
+            batch.segments.clear();
+            return false;
+        };
+        batch.gsVertices.resize(total);
+        uint32_t at = 0, prefix = 0;
+        size_t vertex = 0;
+        bool ended = false;
+        while (!ended)
+        {
+            if (at + 16u > sizeBytes) return no();
+            uint64_t lo, hi;
+            std::memcpy(&lo, packet + at, 8);
+            std::memcpy(&hi, packet + at + 8, 8);
+            const uint32_t nloop = uint32_t(lo & 0x7FFFu), nreg = uint32_t((lo >> 60) & 0xFu);
+            if (((lo >> 58) & 3u) != 0u) return no();   // PACKED only
+            const bool eop = (lo >> 15) & 1u;
+            if (nreg == 1u && (hi & 0xFu) == 0xEu)
+            {
+                // an A+D tag: register writes that are not vertex registers (the front end applies it as sent)
+                if (eop || at + 16u + nloop * 16u > sizeBytes) return no();
+                for (uint32_t k = 0; k < nloop; ++k)
+                {
+                    const uint8_t address = packet[at + 16u + k * 16u + 8u];
+                    if (address <= 0x05u || address == 0x0Cu || address == 0x0Du) return no();
+                }
+                at += 16u + nloop * 16u;
+                continue;
+            }
+            const uint32_t type = uint32_t((lo >> 47) & 7u);
+            if (nreg != 3u || (hi & 0xFFFu) != 0x412u || ((lo >> 46) & 1u) == 0u || (type != 3u && type != 4u) || nloop == 0u ||
+                vertex + nloop > total || at + 16u + nloop * 48u > sizeBytes)
+                return no();
+            const bool strip = type == 4u;
+            Batch::Segment seg;
+            seg.prefix = prefix;
+            seg.tag = at;
+            seg.firstVertex = uint32_t(vertex);
+            seg.vertices = nloop;
+            seg.firstTriangle = uint32_t(batch.gsTriangles.size());
+            const uint8_t *q = packet + at + 16u;
+            for (uint32_t i = 0; i < nloop; ++i, q += 48u, ++vertex)
+            {
+                // as the front end's PACKED ST, RGBAQ and XYZF2 take them
+                uint32_t st[3], rgba[4], xyz[4];
+                std::memcpy(st, q, 12);
+                std::memcpy(rgba, q + 16, 16);
+                std::memcpy(xyz, q + 32, 16);
+                GSVertex &v = batch.gsVertices[vertex];
+                std::memcpy(&v.s, &st[0], 4);
+                std::memcpy(&v.t, &st[1], 4);
+                std::memcpy(&v.q, &st[2], 4);
+                if (v.q == 0.0f) v.q = 1.0f;
+                v.r = uint8_t(rgba[0]);
+                v.g = uint8_t(rgba[1]);
+                v.b = uint8_t(rgba[2]);
+                v.a = uint8_t(rgba[3]);
+                v.x = float(uint16_t(xyz[0])) / 16.0f;
+                v.y = float(uint16_t(xyz[1])) / 16.0f;
+                v.z = float((xyz[2] >> 4) & 0xFFFFFFu);
+                v.fog = uint8_t(xyz[3] >> 4);
+                const bool ends = strip ? i >= 2u : i % 3u == 2u;
+                if (ends && !(xyz[3] & 0x8000u))
+                    batch.gsTriangles.push_back({uint16_t(vertex - 2u), uint16_t(vertex - 1u), uint16_t(vertex)});
+            }
+            seg.triangles = uint32_t(batch.gsTriangles.size()) - seg.firstTriangle;
+            batch.segments.push_back(seg);
+            at += 16u + nloop * 48u;
+            prefix = at;
+            ended = eop;
+        }
+        if (at != sizeBytes || vertex != total || batch.segments.empty()) return no();
+        batch.packet.assign(packet, packet + sizeBytes);
+        buildDrawVertices(batch);
+        return true;
+    }
 
     void Scene::setDrawNative(bool on)
     {
@@ -389,9 +884,20 @@ namespace ps2x::native
     }
 } // namespace ps2x::native
 
+// Issue 123 step 1: the camera at the game's camera rebuild, to the fork's renderer
+void GSRasterBackend::FrameCamera(const GSGameFrame &camera)
+{
+    ps2x::native::Scene::FrameCamera c;
+    c.seq = camera.id;
+    c.camera = camera.camera;
+    std::memcpy(c.screen, camera.screen, sizeof(c.screen));
+    ps2x::native::Scene::pushFrameCamera(c);
+}
+
 // Issue 103 step 1: the default backend hands the game's frame record to the fork's renderer
 void GSRasterBackend::EndGameFrame(const GSGameFrame &frame)
 {
+    ps2x::native::noteGameFrameEnd();   // issue 133: the stage ground is drawn once per game frame
     ps2x::native::Scene::GameFrame f;
     f.id = frame.id;
     f.camera = frame.camera;

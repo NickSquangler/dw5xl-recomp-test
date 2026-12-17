@@ -3,6 +3,7 @@
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/gs_render_stream.h"
 #ifdef PS2X_HAS_VULKAN_GS
 #include "runtime/gs/gs_vulkan_backend.h"
 #endif
@@ -81,7 +82,14 @@ namespace
             {
                 put(static_cast<uint8_t>(accepted ? 1u : 0u));
                 put(static_cast<int32_t>(std::fegetround()));
-                GSRecord::putNative(m_writer, draw);
+                if (draw.compact)   // issue 135: a recording keeps the triangles (format unchanged)
+                {
+                    GSNativeDraw whole = draw;
+                    whole.expand();
+                    GSRecord::putNative(m_writer, whole);
+                }
+                else
+                    GSRecord::putNative(m_writer, draw);
                 end();
             }
             return accepted;
@@ -96,6 +104,17 @@ namespace
                 end();
             }
             m_inner->EndGameFrame(frame);
+        }
+
+        void FrameCamera(const GSGameFrame &camera) override
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (begin(Op::FrameCamera))
+            {
+                GSRecord::putGameFrame(m_writer, camera);
+                end();
+            }
+            m_inner->FrameCamera(camera);
         }
 
         void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
@@ -444,6 +463,12 @@ std::unique_ptr<GSRasterBackend> makeGsRasterBackend()
     if (!backend) backend = std::make_unique<GSCpuBackend>();
     // Issue 103 step 1: the frame queue in front of the renderer (recordings keep the GS front end's calls as made)
     if (frameQueueWanted()) backend = makeFrameQueueBackend(std::move(backend));
+    // Issue 135 step 7: the renderer on its own thread (not with the frame queue, which has its own)
+    else if (renderStreamWanted())
+    {
+        backend = makeRenderStreamBackend(std::move(backend));
+        std::fprintf(stderr, "[render:stream] the renderer runs on its own thread (PS2X_RENDER_THREAD=0 turns it off)\n");
+    }
     static std::atomic<bool> s_recorded{false};
     const char *path = std::getenv("PS2X_GS_RECORD");
     if (path && *path && !s_recorded.exchange(true))

@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/native/native_scene.h"
+#include "runtime/native/native_stage_ground.h"
 #include "ps2_runtime.h"
 #include "gs/gs_record_format.h"
 #include "gs/gs_native_renderer.h"
@@ -22,6 +23,7 @@
 #include "gs/gs_native_denoise.h"     // issue 125: the traced shadows' denoiser
 
 #include <array>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -1423,6 +1425,546 @@ void lineChecks()
     CHECK(slantFar <= 2u);              // only at its ends (the GS leaves its last pixel out)
 }
 
+// Issue 135 step 1, second half: a character run handed over in the compact form (one state, the mesh's own GS
+// vertices and triangles) gives the same memory, colour and Z, as the same run as whole triangles.
+void compactChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const uint32_t fb[2] = {0u, 50u}, zb[2] = {100u, 150u};
+    size_t triangles = 0;
+    for (const bool list : {false, true})   // a strip, then separate triangles (the character program sends both)
+    {
+        std::vector<StripVertex> sv = strip();
+        if (list) sv.pop_back();   // 6 vertices: two triangles
+        for (StripVertex &x : sv) { x.a = 128; x.py += list ? 20.0f : 0.0f; }
+        auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(sv));
+        const float one = 1.0f;
+        std::memcpy(&mesh->sentQ, &one, 4);
+        mesh->sentAlpha = 128u;
+        for (size_t i = 0; i < sv.size(); ++i)
+        {
+            const StripVertex &x = sv[i];
+            ps2x::native::Batch::Sent sent{};
+            std::memcpy(&sent.st[0], &x.s, 4);
+            std::memcpy(&sent.st[1], &x.t, 4);
+            sent.rgb[0] = x.r; sent.rgb[1] = x.g; sent.rgb[2] = x.b;
+            sent.xyz[0] = uint32_t(std::lround((x.px + 2048.0f) * 16.0f));
+            sent.xyz[1] = uint32_t(std::lround((x.py + 2048.0f) * 16.0f));
+            sent.xyz[2] = (x.z / g_zdiv) << 4;
+            sent.flags = uint16_t((uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u));
+            mesh->sent.push_back(sent);
+        }
+        const uint64_t prim = (list ? 3u : 4u) | (1u << 3);   // Gouraud
+        mesh->header[6] = uint64_t(sv.size()) | (1ull << 15) | (1ull << 46) | (prim << 47) | (3ull << 60);
+        mesh->header[7] = 0x412ull;
+        ps2x::native::prepareSent(*mesh);
+        CHECK(mesh->gsVertices.size() == sv.size() && mesh->gsTriangles.size() == (list ? 2u : 4u));
+        triangles += mesh->gsTriangles.size();
+        for (int k = 0; k < 2; ++k)
+        {
+            GSNativeDraw draw;
+            draw.mesh = mesh;
+            draw.compact = true;
+            draw.oneState = true;
+            draw.state = drawState(fb[k], zb[k]);
+            draw.state.prim.type = list ? GS_PRIM_TRIANGLE : GS_PRIM_TRISTRIP;
+            if (k == 0) draw.expand();   // the whole triangles, as before
+            CHECK(draw.compact == (k == 1) && draw.triangleCount() == mesh->gsTriangles.size());
+            CHECK(b.SubmitNative(draw));
+        }
+    }
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t page, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    uint32_t drawn = 0, colourDiffers = 0, zDiffers = 0;
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+        {
+            drawn += (word(fb[1], x, y) & 0xFFFFFFu) != 0u;
+            colourDiffers += word(fb[0], x, y) != word(fb[1], x, y);
+            zDiffers += word(zb[0], x, y) != word(zb[1], x, y);
+        }
+    std::printf("compact draws: %zu triangles, %u pixels drawn, colour differs in %u, Z in %u\n", triangles, drawn, colourDiffers, zDiffers);
+    CHECK(drawn > 3000u);
+    CHECK(colourDiffers == 0u && zDiffers == 0u);
+}
+
+// Issue 135 step 2: batches that follow one another with the same state and light take the first one's worked-out
+// state (the join): the same memory as with the join off (PS2X_MESH_JOIN=0), untextured, with texels from VRAM, and
+// lit per pixel with a change of light in the middle (those batches join too and keep their own light).
+void joinChecks()
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    auto &n = ps2x::native::counters();
+    for (int mode = 0; mode < 3; ++mode)   // 0 plain, 1 texels from VRAM, 2 lit per pixel
+    {
+        ps2x::native::Scene::setPerPixelLighting(mode == 2);
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return; }
+        const uint32_t fb[2] = {0u, 50u}, zb[2] = {100u, 150u};
+        const uint32_t tbp = 200u * 32u;
+        if (mode == 1)
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            b.BeginTransfer(c);
+            std::vector<uint32_t> texels(64 * 64);
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                    texels[y * 64 + x] = (((x / 8 + y / 8) & 1) ? 0x802080F0u : 0x40F0A010u) ^ (x * 3u) ^ (y << 9);
+            b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+        }
+        // 6 batches of the strip, each a little lower; batches 3-5 with another light
+        std::vector<std::shared_ptr<ps2x::native::Batch>> meshes;
+        for (int k = 0; k < 6; ++k)
+        {
+            std::vector<StripVertex> sv = strip();
+            for (StripVertex &x : sv) { x.a = 128; x.py += 6.0f * float(k); x.px += 3.0f * float(k); x.s = x.px / 160.0f; x.t = x.py / 96.0f; }
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(sv));
+            mesh->light[0] = k < 3 ? 0.0f : 0.6f; mesh->light[1] = 0.0f; mesh->light[2] = k < 3 ? -1.0f : -0.8f;
+            for (int ch = 0; ch < 3; ++ch) { mesh->lightColor[ch] = 150.0f; mesh->ambient[ch] = 60.0f; mesh->maxColor[ch] = 255.0f; }
+            mesh->maxColor[3] = 128.0f;
+            const float one = 1.0f;
+            std::memcpy(&mesh->sentQ, &one, 4);
+            mesh->sentAlpha = 128u;
+            for (const StripVertex &x : sv)
+            {
+                ps2x::native::Batch::Sent sent{};
+                std::memcpy(&sent.st[0], &x.s, 4);
+                std::memcpy(&sent.st[1], &x.t, 4);
+                sent.rgb[0] = x.r; sent.rgb[1] = x.g; sent.rgb[2] = x.b;
+                sent.xyz[0] = uint32_t(std::lround((x.px + 2048.0f) * 16.0f));
+                sent.xyz[1] = uint32_t(std::lround((x.py + 2048.0f) * 16.0f));
+                sent.xyz[2] = (x.z / g_zdiv) << 4;
+                sent.flags = uint16_t((uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u));
+                mesh->sent.push_back(sent);
+            }
+            mesh->header[6] = uint64_t(sv.size()) | (1ull << 15) | (1ull << 46) | (uint64_t(4u | (1u << 3)) << 47) | (3ull << 60);
+            mesh->header[7] = 0x412ull;
+            ps2x::native::prepareSent(*mesh);
+            meshes.push_back(mesh);
+        }
+        uint64_t joinedBy[2] = {};
+        for (int k = 0; k < 2; ++k)   // buffer 0: join off; buffer 1: join on
+        {
+            ps2x::gs::NativeRenderer::setMeshJoin(k == 1);
+            const uint64_t before = n.meshJoined.load();
+            for (const auto &mesh : meshes)
+            {
+                GSNativeDraw draw;
+                draw.mesh = mesh;
+                draw.compact = true;
+                draw.oneState = true;
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb[k], zb[k]);
+                if (mode == 1)
+                {
+                    p.state.prim.tme = true;
+                    p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+                    p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+                    p.state.textureWidth = 64; p.state.textureHeight = 64;
+                }
+                draw.state = p.state;
+                CHECK(b.SubmitNative(draw));
+            }
+            joinedBy[k] = n.meshJoined.load() - before;
+        }
+        ps2x::gs::NativeRenderer::setMeshJoin(true);
+        b.Flush();
+        std::vector<uint8_t> mem;
+        b.SnapshotVram(mem);
+        const auto word = [&](uint32_t page, uint32_t x, uint32_t y) {
+            uint32_t w;
+            std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            return w;
+        };
+        uint32_t drawn = 0, colourDiffers = 0, zDiffers = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                drawn += (word(fb[1], x, y) & 0xFFFFFFu) != 0u;
+                colourDiffers += word(fb[0], x, y) != word(fb[1], x, y);
+                zDiffers += word(zb[0], x, y) != word(zb[1], x, y);
+            }
+        std::printf("joined batches (mode %d): %llu of 6 joined (off: %llu), %u pixels drawn, colour differs in %u, Z in %u\n", mode,
+                    (unsigned long long)joinedBy[1], (unsigned long long)joinedBy[0], drawn, colourDiffers, zDiffers);
+        CHECK(joinedBy[0] == 0u);
+        CHECK(joinedBy[1] == 5u);   // every batch after the first (batch 3 has another light: it joins and keeps its own)
+        CHECK(drawn > 3000u);
+        CHECK(colourDiffers == 0u && zDiffers == 0u);
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+}
+
+// Issue 135 step 5a: the draw vertices made with the batch (buildDrawVertices, on the VU1 thread in the game) and
+// copied by the intake give the pixels of the vertices the intake works out itself.
+void drawVertexChecks()
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    auto &n = ps2x::native::counters();
+    for (int mode = 0; mode < 3; ++mode)   // 0 plain, 1 texels from VRAM, 2 lit per pixel
+    {
+        ps2x::native::Scene::setPerPixelLighting(mode == 2);
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return; }
+        const uint32_t fb[2] = {0u, 50u}, zb[2] = {100u, 150u};
+        const uint32_t tbp = 200u * 32u;
+        if (mode == 1)
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            b.BeginTransfer(c);
+            std::vector<uint32_t> texels(64 * 64);
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                    texels[y * 64 + x] = (((x / 8 + y / 8) & 1) ? 0x802080F0u : 0x40F0A010u) ^ (x * 3u) ^ (y << 9);
+            b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+        }
+        // 6 batches of the strip, each a little lower; batches 3-5 with another light
+        std::vector<std::shared_ptr<ps2x::native::Batch>> meshes;
+        for (int k = 0; k < 6; ++k)
+        {
+            std::vector<StripVertex> sv = strip();
+            for (StripVertex &x : sv) { x.a = 128; x.py += 6.0f * float(k); x.px += 3.0f * float(k); x.s = x.px / 160.0f; x.t = x.py / 96.0f; }
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(sv));
+            mesh->light[0] = k < 3 ? 0.0f : 0.6f; mesh->light[1] = 0.0f; mesh->light[2] = k < 3 ? -1.0f : -0.8f;
+            for (int ch = 0; ch < 3; ++ch) { mesh->lightColor[ch] = 150.0f; mesh->ambient[ch] = 60.0f; mesh->maxColor[ch] = 255.0f; }
+            mesh->maxColor[3] = 128.0f;
+            const float one = 1.0f;
+            std::memcpy(&mesh->sentQ, &one, 4);
+            mesh->sentAlpha = 128u;
+            for (const StripVertex &x : sv)
+            {
+                ps2x::native::Batch::Sent sent{};
+                std::memcpy(&sent.st[0], &x.s, 4);
+                std::memcpy(&sent.st[1], &x.t, 4);
+                sent.rgb[0] = x.r; sent.rgb[1] = x.g; sent.rgb[2] = x.b;
+                sent.xyz[0] = uint32_t(std::lround((x.px + 2048.0f) * 16.0f));
+                sent.xyz[1] = uint32_t(std::lround((x.py + 2048.0f) * 16.0f));
+                sent.xyz[2] = (x.z / g_zdiv) << 4;
+                sent.flags = uint16_t((uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u));
+                mesh->sent.push_back(sent);
+            }
+            mesh->header[6] = uint64_t(sv.size()) | (1ull << 15) | (1ull << 46) | (uint64_t(4u | (1u << 3)) << 47) | (3ull << 60);
+            mesh->header[7] = 0x412ull;
+            ps2x::native::prepareSent(*mesh);
+            meshes.push_back(mesh);
+        }
+        uint64_t copiedBy[2] = {};
+        for (int k = 0; k < 2; ++k)   // buffer 0: worked out by the intake; buffer 1: copied
+        {
+            const uint64_t before = n.meshVertsCopied.load();
+            for (const auto &mesh : meshes)
+            {
+                GSNativeDraw draw;
+                draw.compact = true;
+                draw.oneState = true;
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb[k], zb[k]);
+                if (mode == 1)
+                {
+                    p.state.prim.tme = true;
+                    p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+                    p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+                    p.state.textureWidth = 64; p.state.textureHeight = 64;
+                }
+                draw.state = p.state;
+                auto own = std::make_shared<ps2x::native::Batch>(*mesh);
+                own->drawVertices.clear();
+                own->drawTarget = 0;
+                if (k == 1)
+                {
+                    ps2x::native::noteDrawTarget(p.state.context.xyoffset.ofx, p.state.context.xyoffset.ofy, uint32_t(p.state.context.zbuf.psm & 15u) | 0x30u);
+                    ps2x::native::forceDrawVertices(1);
+                    ps2x::native::buildDrawVertices(*own);
+                    ps2x::native::forceDrawVertices(-1);
+                    CHECK(own->drawTarget != 0u && own->drawVertices.size() == own->vertices.size() && !own->drawBad);
+                    draw.hasBound = true;
+                    for (int a = 0; a < 2; ++a) { draw.boundLo[a] = own->drawLo[a]; draw.boundHi[a] = own->drawHi[a]; }
+                }
+                draw.mesh = own;
+                CHECK(b.SubmitNative(draw));
+            }
+            copiedBy[k] = n.meshVertsCopied.load() - before;
+        }
+        ps2x::gs::NativeRenderer::setMeshJoin(true);
+        b.Flush();
+        std::vector<uint8_t> mem;
+        b.SnapshotVram(mem);
+        const auto word = [&](uint32_t page, uint32_t x, uint32_t y) {
+            uint32_t w;
+            std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            return w;
+        };
+        uint32_t drawn = 0, colourDiffers = 0, zDiffers = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                drawn += (word(fb[1], x, y) & 0xFFFFFFu) != 0u;
+                colourDiffers += word(fb[0], x, y) != word(fb[1], x, y);
+                zDiffers += word(zb[0], x, y) != word(zb[1], x, y);
+            }
+        std::printf("batch-made draw vertices (mode %d): %llu of 6 copied (without them: %llu), %u pixels drawn, colour differs in %u, Z in %u\n", mode,
+                    (unsigned long long)copiedBy[1], (unsigned long long)copiedBy[0], drawn, colourDiffers, zDiffers);
+        CHECK(copiedBy[0] == 0u);
+        CHECK(copiedBy[1] >= 6u);   // (a draw taken again after the queue was drawn counts twice)
+        CHECK(drawn > 3000u);
+        CHECK(colourDiffers == 0u && zDiffers == 0u);
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+}
+
+// Issue 135 step 3: a compact draw may take a part of its mesh (GSNativeDraw::triFirst/triCount, vtxFirst/vtxCount: a
+// run of a packet's vertex tags). A mesh drawn in two parts gives the pixels of the mesh drawn whole, as a character
+// (indexed) and as ground (whole triangles).
+void partChecks()
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    for (int mode = 0; mode < 5; ++mode)   // 0 plain, 1 texels from VRAM, 2 lit per pixel; 3, 4: 0 and 1 as ground (lit ground takes
+                                           // its colours from the mesh, which this fixture leaves empty)
+    {
+        ps2x::native::Scene::setPerPixelLighting(mode % 3 == 2);
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return; }
+        const uint32_t fb[2] = {0u, 50u}, zb[2] = {100u, 150u};
+        const uint32_t tbp = 200u * 32u;
+        if (mode % 3 == 1)
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            b.BeginTransfer(c);
+            std::vector<uint32_t> texels(64 * 64);
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                    texels[y * 64 + x] = (((x / 8 + y / 8) & 1) ? 0x802080F0u : 0x40F0A010u) ^ (x * 3u) ^ (y << 9);
+            b.UploadImage(reinterpret_cast<const uint8_t *>(texels.data()), uint32_t(texels.size() * 4u));
+        }
+        // 6 batches of the strip, each a little lower; batches 3-5 with another light
+        std::vector<std::shared_ptr<ps2x::native::Batch>> meshes;
+        for (int k = 0; k < 6; ++k)
+        {
+            std::vector<StripVertex> sv = strip();
+            for (StripVertex &x : sv) { x.a = 128; x.py += 6.0f * float(k); x.px += 3.0f * float(k); x.s = x.px / 160.0f; x.t = x.py / 96.0f; }
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(sv));
+            mesh->light[0] = k < 3 ? 0.0f : 0.6f; mesh->light[1] = 0.0f; mesh->light[2] = k < 3 ? -1.0f : -0.8f;
+            for (int ch = 0; ch < 3; ++ch) { mesh->lightColor[ch] = 150.0f; mesh->ambient[ch] = 60.0f; mesh->maxColor[ch] = 255.0f; }
+            mesh->maxColor[3] = 128.0f;
+            const float one = 1.0f;
+            std::memcpy(&mesh->sentQ, &one, 4);
+            mesh->sentAlpha = 128u;
+            for (const StripVertex &x : sv)
+            {
+                ps2x::native::Batch::Sent sent{};
+                std::memcpy(&sent.st[0], &x.s, 4);
+                std::memcpy(&sent.st[1], &x.t, 4);
+                sent.rgb[0] = x.r; sent.rgb[1] = x.g; sent.rgb[2] = x.b;
+                sent.xyz[0] = uint32_t(std::lround((x.px + 2048.0f) * 16.0f));
+                sent.xyz[1] = uint32_t(std::lround((x.py + 2048.0f) * 16.0f));
+                sent.xyz[2] = (x.z / g_zdiv) << 4;
+                sent.flags = uint16_t((uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u));
+                mesh->sent.push_back(sent);
+            }
+            mesh->header[6] = uint64_t(sv.size()) | (1ull << 15) | (1ull << 46) | (uint64_t(4u | (1u << 3)) << 47) | (3ull << 60);
+            mesh->header[7] = 0x412ull;
+            ps2x::native::prepareSent(*mesh);
+            if (mode >= 3) mesh->kind = ps2x::native::Kind::Terrain;
+            meshes.push_back(mesh);
+        }
+        size_t partDraws = 0;
+        for (int k = 0; k < 2; ++k)   // buffer 0: whole; buffer 1: in two parts
+        {
+            for (const auto &mesh : meshes)
+            {
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb[k], zb[k]);
+                if (mode % 3 == 1)
+                {
+                    p.state.prim.tme = true;
+                    p.state.context.tex0.tbp0 = tbp; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+                    p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+                    p.state.textureWidth = 64; p.state.textureHeight = 64;
+                }
+                const size_t tris = mesh->gsTriangles.size(), half = tris / 2u;
+                CHECK(tris >= 4u);
+                for (int part = 0; part < (k ? 2 : 1); ++part)
+                {
+                    GSNativeDraw draw;
+                    draw.mesh = mesh;
+                    draw.compact = true;
+                    draw.oneState = true;
+                    draw.state = p.state;
+                    if (k)
+                    {
+                        draw.triFirst = uint32_t(part ? half : 0u);
+                        draw.triCount = uint32_t(part ? tris - half : half);
+                        uint32_t lo = 0xFFFFu, hi = 0u;
+                        for (size_t t = 0; t < draw.triCount; ++t)
+                            for (uint16_t v : mesh->gsTriangles[draw.triFirst + t]) { lo = std::min<uint32_t>(lo, v); hi = std::max<uint32_t>(hi, v); }
+                        draw.vtxFirst = lo;
+                        draw.vtxCount = hi - lo + 1u;
+                        CHECK(draw.triangleCount() == draw.triCount);
+                        ++partDraws;
+                    }
+                    CHECK(b.SubmitNative(draw));
+                }
+            }
+        }
+        ps2x::gs::NativeRenderer::setMeshJoin(true);
+        b.Flush();
+        std::vector<uint8_t> mem;
+        b.SnapshotVram(mem);
+        const auto word = [&](uint32_t page, uint32_t x, uint32_t y) {
+            uint32_t w;
+            std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            return w;
+        };
+        uint32_t drawn = 0, colourDiffers = 0, zDiffers = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                drawn += (word(fb[1], x, y) & 0xFFFFFFu) != 0u;
+                colourDiffers += word(fb[0], x, y) != word(fb[1], x, y);
+                zDiffers += word(zb[0], x, y) != word(zb[1], x, y);
+            }
+        std::printf("meshes in parts (mode %d): %zu part draws, %u pixels drawn, colour differs in %u, Z in %u\n", mode, partDraws, drawn,
+                    colourDiffers, zDiffers);
+        CHECK(partDraws == 12u);
+        CHECK(drawn > 3000u);
+        CHECK(colourDiffers == 0u && zDiffers == 0u);
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+}
+
+// Issue 135 step 9: the queue's vertices and indices uploaded once per flush into the renderer's long-lived buffers
+// (NativeRenderer::setFlushBuffers(true)) give the same memory as a copy per run into Granite's pools (false): 300
+// flushes (places are used again after the GPU finished with them), runs below and above the pools' 4 KB block
+// (60 vertices), indexed (characters) and not (ground), drawn over each other with blending.
+void flushBufferChecks()
+{
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    ps2x::native::Scene::setPerPixelLighting(false);
+    std::vector<uint8_t> result[2];
+    uint64_t chunks[2] = {}, uploads[2] = {}, reused = 0;
+    ps2x::gs::NativeRenderer::setFlushChunkBytes(64u << 10);   // small chunks: they fill and are used again often
+    const uint64_t reused0 = ps2x::native::counters().flushChunks[2].load();
+    for (int on = 0; on < 2; ++on)
+    {
+        ps2x::gs::NativeRenderer::setFlushBuffers(on == 1);
+        const uint64_t chunks0 = ps2x::native::counters().flushChunks[0].load(), uploads0 = ps2x::native::counters().flushChunks[1].load();
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { ps2x::gs::NativeRenderer::setFlushBuffers(true); ps2x::gs::NativeRenderer::setFlushChunkBytes(0); return; }
+        const uint32_t fb = 0u, zb = 100u;
+        const auto meshOf = [&](uint32_t count, int round, bool ground) {
+            // a zigzag strip of `count` vertices across the picture, moved a little every round
+            std::vector<StripVertex> sv;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                StripVertex x{};
+                x.px = 8.0f + 236.0f * float(i) / float(count) + float(round % 7);
+                x.py = (i & 1u) ? 150.0f - float(round % 11) : 20.0f + float((i * 5u + uint32_t(round)) % 40u);
+                x.z = 200000u + ((i * 7919u + uint32_t(round) * 131u) % 700000u);
+                x.r = uint8_t(40 + (i * 37u + uint32_t(round) * 3u) % 200u); x.g = uint8_t(30 + (i * 11u) % 220u); x.b = uint8_t(20 + (i * 53u) % 230u);
+                x.a = 100; x.q = 1; x.fog = 255; x.adc = i % 23u == 22u;
+                sv.push_back(x);
+            }
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(sv));
+            mesh->light[2] = -1.0f;
+            for (int ch = 0; ch < 3; ++ch) { mesh->lightColor[ch] = 150.0f; mesh->ambient[ch] = 60.0f; mesh->maxColor[ch] = 255.0f; }
+            mesh->maxColor[3] = 128.0f;
+            const float one = 1.0f;
+            std::memcpy(&mesh->sentQ, &one, 4);
+            mesh->sentAlpha = 100u;
+            for (const StripVertex &x : sv)
+            {
+                ps2x::native::Batch::Sent sent{};
+                std::memcpy(&sent.st[0], &x.s, 4);
+                std::memcpy(&sent.st[1], &x.t, 4);
+                sent.rgb[0] = x.r; sent.rgb[1] = x.g; sent.rgb[2] = x.b;
+                sent.xyz[0] = uint32_t(std::lround((x.px + 2048.0f) * 16.0f));
+                sent.xyz[1] = uint32_t(std::lround((x.py + 2048.0f) * 16.0f));
+                sent.xyz[2] = (x.z / g_zdiv) << 4;
+                sent.flags = uint16_t((uint32_t(x.fog) << 4) | (x.adc ? 0x8000u : 0u));
+                mesh->sent.push_back(sent);
+            }
+            mesh->header[6] = uint64_t(sv.size()) | (1ull << 15) | (1ull << 46) | (uint64_t(4u | (1u << 3)) << 47) | (3ull << 60);
+            mesh->header[7] = 0x412ull;
+            ps2x::native::prepareSent(*mesh);
+            if (ground) mesh->kind = ps2x::native::Kind::Terrain;
+            return mesh;
+        };
+        const uint32_t sizes[6] = {7u, 59u, 61u, 150u, 30u, 240u};
+        for (int round = 0; round < 300; ++round)
+        {
+            const int draws = 1 + round % 4;
+            for (int k = 0; k < draws; ++k)
+            {
+                const auto mesh = meshOf(sizes[(round + k) % 6], round * 4 + k, (round + k) % 3 == 2);
+                GSNativeDraw draw;
+                draw.mesh = mesh;
+                draw.compact = true;
+                draw.oneState = true;
+                draw.state = drawState(fb, zb);
+                if (k == 2) draw.state.context.test = (1ull << 16) | (1ull << 17);   // ZTE, ZTST always   // (another pipeline state: another run in the same flush)
+                CHECK(b.SubmitNative(draw));
+            }
+            b.Flush();
+        }
+        b.SnapshotVram(result[on]);
+        chunks[on] = ps2x::native::counters().flushChunks[0].load() - chunks0;
+        uploads[on] = ps2x::native::counters().flushChunks[1].load() - uploads0;
+    }
+    ps2x::gs::NativeRenderer::setFlushBuffers(true);
+    ps2x::gs::NativeRenderer::setFlushChunkBytes(0);
+    reused = ps2x::native::counters().flushChunks[2].load() - reused0;
+    if (result[0].empty() || result[1].empty()) return;
+    uint32_t drawn = 0, differs = 0;
+    for (size_t i = 0; i + 4u <= result[0].size(); i += 4u)
+    {
+        uint32_t a, c;
+        std::memcpy(&a, &result[0][i], 4);
+        std::memcpy(&c, &result[1][i], 4);
+        drawn += a != 0u;
+        differs += a != c;
+    }
+    std::printf("flush buffers: 300 flushes, %u words drawn, %u differ; uploads %llu into %llu chunks, used again %llu times (per-run copies: %llu uploads)\n", drawn,
+                differs, (unsigned long long)uploads[1], (unsigned long long)chunks[1], (unsigned long long)reused, (unsigned long long)uploads[0]);
+    CHECK(drawn > 20000u);
+    CHECK(differs == 0u);
+    CHECK(uploads[0] == 0u && uploads[1] >= 300u);   // the long-lived buffers were used, and only when switched on
+    CHECK(chunks[1] >= 2u && reused >= 20u);         // chunks filled and were used again from their start
+}
+
 // Issue 109 step 4b: plain triangles handed to the native renderer in runs give the same memory as one by one, with an
 // upload into the frame buffer and state changes between them (each must end the run before it).
 void plainRunChecks()
@@ -1482,6 +2024,98 @@ void plainRunChecks()
     CHECK(single.size() == runs.size() && differing == 0u);
     CHECK(handedSingle == 0u);
     CHECK(handedRuns >= 4u);   // before the upload, after it, the other state, the first state again
+}
+
+// Issue 135 step 6: an upload that overlaps only a picture record holding nothing (not valid, not newer than VRAM)
+// does not have the queue drawn; an upload into a texture the waiting draws read still does. Memory as before
+// (NativeRenderer::setUploadFlush(true): every overlapped record has the queue drawn, as before step 6).
+void uploadQueueChecks()
+{
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    auto &n = ps2x::native::counters();
+    const uint32_t emptyFb = 300u, emptyZ = 350u, tbp = 300u * 32u;
+    const auto run = [&](bool asBefore, bool readsUpload, std::vector<uint8_t> &mem, uint64_t &queueDrawn, uint64_t &groups) {
+        ps2x::gs::NativeRenderer::setUploadFlush(asBefore);
+        GSVulkanBackend b;
+        std::vector<uint8_t> vram(4u << 20);
+        try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+        catch (const std::exception &) { return false; }
+        std::mt19937 rng(1356);
+        const auto upload = [&] {
+            GSTransferCommand c{};
+            c.direction = 0;
+            c.bitbltbuf.dbp = tbp; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64;
+            b.BeginTransfer(c);
+            std::vector<uint8_t> image(64u * 64u * 4u);
+            for (uint8_t &x : image) x = uint8_t(rng());
+            b.UploadImage(image.data(), uint32_t(image.size()));
+        };
+        const auto tri = [&](const GSDrawState &st) {
+            GSPrimitiveBatch p{};
+            p.state = st;
+            p.vertexCount = 3;
+            for (int k = 0; k < 3; ++k)
+                p.vertices[k] = gsVertex({float(rng() % 250u), float(rng() % 190u), uint32_t(rng() % 60000u),
+                                          uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), 128, float(rng() % 100u) / 100.0f,
+                                          float(rng() % 100u) / 100.0f, 1, 0, false});
+            b.Submit(p);
+        };
+        // a picture record over the texture's memory, then emptied by an upload into it (written back, read again
+        // from VRAM when next drawn into: it holds nothing)
+        GSDrawState other = drawState(emptyFb, emptyZ);
+        other.prim.type = GS_PRIM_TRIANGLE;
+        for (int i = 0; i < 5; ++i) tri(other);
+        b.Flush();
+        upload();
+        GSDrawState st = drawState(0, 100);
+        st.prim.type = GS_PRIM_TRIANGLE;
+        if (readsUpload)
+        {
+            st.prim.tme = true;
+            st.context.tex0.tbp0 = tbp; st.context.tex0.tbw = 1; st.context.tex0.psm = 0;
+            st.context.tex0.tw = 6; st.context.tex0.th = 6; st.context.tex0.tcc = 1;
+            st.textureWidth = 64; st.textureHeight = 64;
+        }
+        const uint64_t drawn0 = n.uploadOverlap[5].load(), groups0 = n.groups.load();
+        for (int k = 0; k < 10; ++k)
+        {
+            for (int i = 0; i < 20; ++i) tri(st);
+            upload();
+        }
+        for (int i = 0; i < 20; ++i) tri(st);
+        b.Flush();
+        queueDrawn = n.uploadOverlap[5].load() - drawn0;
+        groups = n.groups.load() - groups0;
+        b.SnapshotVram(mem);
+        return true;
+    };
+    for (int reads = 0; reads < 2; ++reads)
+    {
+        std::vector<uint8_t> before, now;
+        uint64_t drawnBefore = 0, drawnNow = 0, groupsBefore = 0, groupsNow = 0;
+        const bool ok = run(true, reads != 0, before, drawnBefore, groupsBefore) && run(false, reads != 0, now, drawnNow, groupsNow);
+        ps2x::gs::NativeRenderer::setUploadFlush(true);   // (the default for the checks after this one)
+        if (!ok) return;
+        size_t differing = 0;
+        for (size_t i = 0; i < before.size() && i < now.size(); ++i) differing += before[i] != now[i];
+        std::printf("uploads over an empty picture record (%s): queue drawn by an upload %llu times (as before: %llu), groups %llu (%llu), "
+                    "bytes differing %zu\n", reads ? "into the texture the waiting draws read" : "elsewhere",
+                    (unsigned long long)drawnNow, (unsigned long long)drawnBefore, (unsigned long long)groupsNow,
+                    (unsigned long long)groupsBefore, differing);
+        CHECK(before.size() == now.size() && differing == 0u);
+        if (!reads)
+        {
+            CHECK(drawnBefore == 10u);
+            CHECK(drawnNow == 0u);            // nothing there to save: the queue goes on
+            CHECK(groupsNow < groupsBefore);
+        }
+        else
+            CHECK(groupsNow >= 10u);          // the texture changes under the waiting draws: each upload ends the queue
+    }
 }
 
 // Issue 103: the game's round blob shadow (black untextured fan, alpha fading to 0 at the rim, blended) is left out
@@ -2690,6 +3324,110 @@ void specularChecks()
 // Criterion 3: lit from the left (45 degrees up), the ground just right of the square gets at least 20 % less light than
 // without parallax, the ground just left of it is not darker. Criterion 1 (the shader path): a texture without a height
 // map draws exactly as with GROUND DEPTH off.
+// Issue 133 M2 (STAGE GROUND): with GAME the picture is the same whether a stage ground is known or not and the game's
+// ground draws stay; with FULL the first grid ground patch of a game frame draws the stage's ground in its place
+// (with its camera and state), the frame's other ground draws are left out, and without a known ground nothing changes.
+void stageGroundChecks()
+{
+    namespace n = ps2x::native;
+    n::Scene::setPerPixelLighting(false);
+    n::Scene::setShadows(false);
+    n::Scene::setAmbientOcclusion(false);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setParallax(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP stage ground: %s\n", e.what()); return; }
+    // the stage: one flat chunk at view depth 500 covering the whole 256x192 picture (model-to-view = identity), red
+    auto ground = std::make_shared<n::StageGround>();
+    ground->entry = 1;
+    const float corners[4][2] = {{-10, -10}, {-10, 110}, {140, -10}, {140, 110}};
+    for (const auto &c : corners)
+    {
+        n::StageGroundVertex v;
+        v.pos[0] = c[0]; v.pos[1] = c[1]; v.pos[2] = 500.0f;
+        v.normal[2] = -1.0f;
+        v.rgba[0] = 200; v.rgba[1] = 40; v.rgba[2] = 40; v.rgba[3] = 128;
+        ground->vertices.push_back(v);
+    }
+    ground->indices = {0, 1, 2, 2, 1, 3};
+    n::StageGroundChunk ch;
+    ch.lo[0] = -10; ch.lo[1] = -10; ch.lo[2] = 499; ch.hi[0] = 140; ch.hi[1] = 110; ch.hi[2] = 501;
+    for (auto &L : ch.levels) { L.vertexCount = 4; L.groups.push_back({{}, 1, 0, 6}); }
+    ground->chunks.push_back(ch);
+    // the game's patch: a grey square on screen 112..144 x 80..112
+    const auto patch = [&](uint32_t slot) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->groundLayout = 1;
+        m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+        m->modelToView[0][0] = m->modelToView[1][1] = m->modelToView[2][2] = 1.0f;
+        const float q[4][2] = {{56, 40}, {56, 56}, {72, 40}, {72, 56}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = q[i][0]; mv.pos[1] = q[i][1]; mv.pos[2] = 500.0f; mv.normal[2] = -1.0f;
+            mv.color[0] = mv.color[1] = mv.color[2] = 100.0f;
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = 2.0f * q[i][0] + 2048.0f; g.y = 2.0f * q[i][1] + 2048.0f; g.z = 8.0e6 / 500.0;
+            g.r = g.g = g.b = 100; g.a = 128; g.q = 1.0f;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    auto &c = n::counters();
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(ground);
+    n::noteGameFrameEnd();
+    const uint64_t left0 = c.stageGroundLeftOut.load(), frames0 = c.stageGroundFrames.load();
+    patch(0);                                     // GAME, ground known
+    n::setStageGround(nullptr);
+    patch(1);                                     // GAME, none known
+    n::Scene::setStageGroundFull(true);
+    patch(2);                                     // FULL, none known: the game's
+    CHECK(c.stageGroundLeftOut.load() == left0 && c.stageGroundFrames.load() == frames0);
+    n::setStageGround(ground);
+    n::noteGameFrameEnd();
+    patch(3);                                     // FULL: the stage's ground instead
+    CHECK(c.stageGroundLeftOut.load() == left0 + 1 && c.stageGroundFrames.load() == frames0 + 1);
+    patch(3);                                     // the same frame's next patch: left out, nothing drawn again
+    CHECK(c.stageGroundLeftOut.load() == left0 + 2 && c.stageGroundFrames.load() == frames0 + 1);
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(nullptr);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t slot, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w & 0xFFFFFFu;
+    };
+    bool same = true;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+            same &= word(0, x, y) == word(1, x, y) && word(0, x, y) == word(2, x, y);
+    CHECK(same);                                  // GAME (and FULL without a ground): unchanged
+    CHECK(word(0, 128, 96) == 0x646464u && word(0, 20, 20) == 0u);
+    const uint32_t red = word(3, 128, 96), corner = word(3, 20, 20);
+    CHECK((red & 0xFF) > 150u && ((red >> 8) & 0xFF) < 80u);   // the ground replaced the grey patch ...
+    CHECK(corner == red);                                       // ... and covers the whole picture
+    std::printf("stage ground: GAME same=%d, FULL centre %06x corner %06x\n", int(same), red, corner);
+}
+
 void parallaxChecks()
 {
     namespace fs = std::filesystem;
@@ -2900,6 +3638,307 @@ void parallaxChecks()
     CHECK(leftOff > 0 && leftOn >= 0.99 * leftOff);
     CHECK(plainDiff == 0u);   // criterion 1 (shader path)
     ps2x::native::Scene::setParallax(false);
+    ps2x::native::Scene::setPerPixelLighting(true);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", "");
+#else
+    unsetenv("PS2X_TEXTURES");
+    unsetenv("PS2X_TEXTURE_PACK");
+#endif
+    fs::remove_all(root, ec);
+}
+
+// Issue 131 (GROUND MODERN): decoded floor quads whose textures are mapped to materials (ground_materials.txt, materials
+// folder), drawn through the backend. Criterion 1: GROUND GAME, or a texture not in the list, draws exactly as before.
+// Criterion 2: the same point of the stage shows the same material colour from two cameras (moved and turned; +-1 per
+// channel at 20 points). Criterion 3: a material with one marked texel, seen from above over 16x16 repeats: no two
+// repeats show the mark at the same offset; the picture's average colour within 2 % of the material's. Criterion 4: a
+// dark-red game texture with a grey material: 8x8-pixel block averages within 6 % of GROUND GAME's.
+namespace ground131
+{
+using V3 = std::array<double, 3>;
+V3 add(V3 a, V3 b, double k = 1.0) { return {a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k}; }
+double dot(V3 a, V3 b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+V3 cross(V3 a, V3 b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
+V3 unit(V3 a) { const double l = std::sqrt(dot(a, a)); return {a[0] / l, a[1] / l, a[2] / l}; }
+struct Camera { double R[3][3]; V3 t; };
+// a camera looking along `forward` (stage space; y is the floor's normal), the point C at picture pixel (128, 96), Z 500
+Camera look(V3 forward, V3 C, V3 upHint = {0.0, 1.0, 0.0})
+{
+    const V3 f = unit(forward), r = unit(cross(f, upHint)), d = cross(f, r);
+    Camera c;
+    for (int k = 0; k < 3; ++k) { c.R[0][k] = r[size_t(k)]; c.R[1][k] = d[size_t(k)]; c.R[2][k] = f[size_t(k)]; }
+    const V3 want{0.128 * 500.0, 0.096 * 500.0, 500.0};
+    V3 rc{};
+    for (int i = 0; i < 3; ++i) rc[size_t(i)] = c.R[i][0] * C[0] + c.R[i][1] * C[1] + c.R[i][2] * C[2];
+    c.t = add(want, rc, -1.0);
+    return c;
+}
+V3 toView(const Camera &c, V3 P)
+{
+    V3 v{};
+    for (int i = 0; i < 3; ++i) v[size_t(i)] = c.R[i][0] * P[0] + c.R[i][1] * P[1] + c.R[i][2] * P[2] + c.t[size_t(i)];
+    return v;
+}
+// the floor (stage y = 0) under picture pixel (x, y) (pixel units, centres at .5)
+V3 floorAt(const Camera &c, double x, double y)
+{
+    const V3 d{x / 1000.0, y / 1000.0, 1.0};
+    const V3 n{c.R[0][1], c.R[1][1], c.R[2][1]};   // the stage's y axis in view space: the floor is dot(n, v) = dot(n, t)
+    const double k = dot(n, c.t) / dot(d, n);
+    const V3 rel = add(V3{d[0] * k, d[1] * k, d[2] * k}, c.t, -1.0);
+    return {c.R[0][0] * rel[0] + c.R[1][0] * rel[1] + c.R[2][0] * rel[2], c.R[0][1] * rel[0] + c.R[1][1] * rel[1] + c.R[2][1] * rel[2],
+            c.R[0][2] * rel[0] + c.R[1][2] * rel[1] + c.R[2][2] * rel[2]};
+}
+}
+
+void groundMaterialChecks()
+{
+    using namespace ground131;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "dw5xl_native_ground_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path serial = root / "NATIVE-DRAW-TESTELF";
+    fs::create_directories(serial / "replacements", ec);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", root.string().c_str());
+    _putenv_s("PS2X_TEXTURE_PACK", "0");
+#else
+    setenv("PS2X_TEXTURES", root.string().c_str(), 1);
+    setenv("PS2X_TEXTURE_PACK", "0", 1);
+#endif
+    // game textures (64x64 CT32): 0 grey (smooth material), 1 grey (marked material), 2 two reds in 16-texel blocks
+    // (noisy grey material), 3 grey with other texels (not in the list)
+    const uint32_t pages[4] = {450u, 460u, 470u, 480u};
+    std::vector<std::vector<uint32_t>> imgs(4, std::vector<uint32_t>(64 * 64, 0x80808080u));
+    for (uint32_t &w : imgs[1]) w = 0x80818080u;
+    for (uint32_t y = 0; y < 64; ++y)
+        for (uint32_t x = 0; x < 64; ++x) imgs[2][y * 64 + x] = ((x / 16 + y / 16) & 1) ? 0x80201C78u : 0x80141050u;
+    for (uint32_t &w : imgs[3]) w = 0x80828080u;
+    // materials: smooth (one soft wave per repeat), mark (16x16 grey, one red texel), noise (grey 128 +- 40)
+    const auto writeMaterial = [&](const char *name, uint32_t side, float size, const std::function<uint32_t(uint32_t, uint32_t)> &albedo) {
+        const fs::path f = root / "materials" / name;
+        fs::create_directories(f, ec);
+        std::vector<uint32_t> a(side * side), n(side * side, 0xFF80FFFFu & 0xFF8080FFu);
+        for (uint32_t y = 0; y < side; ++y)
+            for (uint32_t x = 0; x < side; ++x) a[y * side + x] = albedo(x, y);
+        for (uint32_t &v : n) v = 0xFF808080u;   // flat normal, roughness 128
+        CHECK(ps2x::gs::savePngRgba8((f / "albedo.png").string(), a.data(), int(side), int(side)));
+        CHECK(ps2x::gs::savePngRgba8((f / "normal.png").string(), n.data(), int(side), int(side)));
+        std::FILE *t = std::fopen((f / "material.txt").string().c_str(), "w");
+        if (t) { std::fprintf(t, "size %g\ndepth 0\n", size); std::fclose(t); }
+    };
+    const double kPi = 3.14159265358979;
+    writeMaterial("smooth", 64, 64.0f, [&](uint32_t x, uint32_t y) {
+        const uint32_t v = uint32_t(std::lround(128.0 + 50.0 * std::sin(2.0 * kPi * x / 64.0) * std::cos(2.0 * kPi * y / 64.0)));
+        return 0x80000000u | (v << 16) | (v << 8) | v;
+    });
+    writeMaterial("mark", 16, 6.0f, [](uint32_t x, uint32_t y) { return x == 5 && y == 9 ? 0x800000FFu : 0x80808080u; });
+    writeMaterial("noise", 64, 32.0f, [](uint32_t x, uint32_t y) {
+        const uint32_t h = (x * 73856093u) ^ (y * 19349663u);
+        const uint32_t v = 88u + (((h >> 7) ^ (h >> 13)) % 81u);
+        return 0x80000000u | (v << 16) | (v << 8) | v;
+    });
+    {
+        auto namer = ps2x::gs::GSTextureReplacer::createForTest();
+        std::FILE *list = std::fopen((serial / "ground_materials.txt").string().c_str(), "w");
+        const char *mats[3] = {"smooth", "mark", "noise"};
+        for (int i = 0; i < 4; ++i)
+        {
+            GSTransferCommand c{};
+            c.bitbltbuf.dbp = pages[i] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+            c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+            namer->memory().beginTransfer(c);
+            namer->memory().upload(reinterpret_cast<const uint8_t *>(imgs[size_t(i)].data()), uint32_t(64 * 64 * 4));
+            ps2x::gs::TextureName n;
+            CHECK(namer->name(specTex0(pages[i]), 0, n));
+            if (i < 3 && list) std::fprintf(list, "%s %s\n", ps2x::gs::GSTextureReplacer::fileName(n).c_str(), mats[i]);
+        }
+        if (list) std::fclose(list);
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    ps2x::native::Scene::setParallax(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP ground materials: %s\n", e.what()); return; }
+    for (int i = 0; i < 4; ++i)
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = pages[i] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        b.UploadImage(reinterpret_cast<const uint8_t *>(imgs[size_t(i)].data()), uint32_t(64 * 64 * 4));
+    }
+    // a floor square of side S at stage point C (stage y = 0), game texture coordinates 0..1 across it
+    const auto drawFloor = [&](uint32_t slot, const Camera &cam, V3 C, double S, uint32_t page) {
+        auto m = std::make_shared<ps2x::native::Batch>();
+        m->kind = ps2x::native::Kind::Terrain;
+        m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 3; ++k) m->modelToView[r][k] = float(cam.R[r][k]);
+            m->modelToView[r][3] = float(cam.t[size_t(r)]);
+            m->ambient[r] = 1.0f;
+            m->maxColor[r] = 255.0f;
+        }
+        const double corners[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            const V3 P{C[0] + (corners[i][0] - 0.5) * S, 0.0, C[2] + (corners[i][1] - 0.5) * S};
+            const V3 v = toView(cam, P);
+            ps2x::native::Vertex mv{};
+            for (int k = 0; k < 3; ++k) { mv.pos[k] = float(v[size_t(k)]); mv.normal[k] = float(cam.R[k][1]); }
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = float(1000.0 * v[0] / v[2]) + 2048.0f; g.y = float(1000.0 * v[1] / v[2]) + 2048.0f; g.z = uint32_t(8.0e6 / v[2]);
+            g.r = g.g = g.b = g.a = 128;
+            g.q = float(1000.0 / v[2]);
+            g.s = float(corners[i][0]) * g.q;
+            g.t = float(corners[i][1]) * g.q;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.tme = true;
+            p.state.context.tex0.tbp0 = page * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    const V3 C{100.0, 0.0, 200.0};
+    const Camera camA = look({0.3, -1.0, 0.9}, C), camB = look({-0.6, -1.0, 0.5}, add(C, {0.0, 0.0, 0.0}));
+    const Camera above = look({0.0, -1.0, 0.0}, C, {0.0, 0.0, 1.0});
+    ps2x::native::Scene::setGroundModern(true);
+    uint64_t found = 0;
+    for (int tries = 0; tries < 50 && !found; ++tries)
+    {
+        const uint64_t before = ps2x::native::counters().groundMaterialDraws.load();
+        drawFloor(6, camA, C, 300.0, pages[0]);
+        found = ps2x::native::counters().groundMaterialDraws.load() - before;
+    }
+    CHECK(found != 0);
+    drawFloor(0, camA, C, 300.0, pages[0]);          // criterion 2
+    drawFloor(1, camB, C, 300.0, pages[0]);
+    drawFloor(2, above, C, 96.0, pages[1]);          // criterion 3 (16 repeats of 6 units)
+    drawFloor(3, camA, C, 300.0, pages[2]);          // criterion 4, MODERN
+    drawFloor(4, camA, C, 300.0, pages[3]);          // criterion 1: not in the list, MODERN on
+    ps2x::native::Scene::setGroundModern(false);
+    drawFloor(5, camA, C, 300.0, pages[2]);          // criterion 4, GAME
+    drawFloor(6, camA, C, 300.0, pages[3]);          // criterion 1: GAME
+    uint64_t plainOn = ps2x::native::counters().groundMaterialDraws.load();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t slot, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    const auto chan = [&](uint32_t slot, int x, int y, int k) { return double((word(slot, x, y) >> (8 * k)) & 0xFF); };
+    // criterion 1
+    uint32_t diff1 = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x) diff1 += word(4, x, y) != word(6, x, y);
+    // criterion 2: 20 pixels of camera A, the same stage points in camera B's picture (bilinear between its pixels)
+    int worst2 = 0, points = 0;
+    for (int i = 0; i < 40 && points < 20; ++i)
+    {
+        const double px = 60.0 + (i % 8) * 18.0 + 0.5, py = 50.0 + (i / 8) * 20.0 + 0.5;
+        const V3 P = floorAt(camA, px, py);
+        if (std::fabs(P[0] - C[0]) > 120.0 || std::fabs(P[2] - C[2]) > 120.0) continue;
+        const V3 vb = toView(camB, P);
+        const double bx = 1000.0 * vb[0] / vb[2] - 0.5, by = 1000.0 * vb[1] / vb[2] - 0.5;
+        if (bx < 1 || by < 1 || bx > 254 || by > 190) continue;
+        const int x0 = int(std::floor(bx)), y0 = int(std::floor(by));
+        const double fx = bx - x0, fy = by - y0;
+        ++points;
+        for (int k = 0; k < 3; ++k)
+        {
+            const double vbv = (chan(1, x0, y0, k) * (1 - fx) + chan(1, x0 + 1, y0, k) * fx) * (1 - fy) +
+                               (chan(1, x0, y0 + 1, k) * (1 - fx) + chan(1, x0 + 1, y0 + 1, k) * fx) * fy;
+            worst2 = std::max(worst2, int(std::lround(std::fabs(vbv - chan(0, int(px), int(py), k)))));
+        }
+    }
+    // criterion 3: the 16x16 repeats under the square seen from above; per repeat the reddest pixel's offset
+    const auto corner = [&](double u, double v) {
+        const V3 vv = toView(above, {C[0] + u, 0.0, C[2] + v});
+        return std::array<double, 2>{1000.0 * vv[0] / vv[2], 1000.0 * vv[1] / vv[2]};
+    };
+    const auto o = corner(-48.0, -48.0), e1 = corner(-42.0, -48.0), e2 = corner(-48.0, -42.0);
+    std::map<std::pair<int, int>, int> offsets;
+    int cells = 0, shared = 0;
+    double sum3[3] = {}, n3 = 0;
+    for (int j = 0; j < 16; ++j)
+        for (int i = 0; i < 16; ++i)
+        {
+            double best = -1e9;
+            std::pair<int, int> at{0, 0};
+            for (int b2 = 0; b2 < 12; ++b2)
+                for (int a2 = 0; a2 < 12; ++a2)
+                {
+                    const double fu = (i + (a2 + 0.5) / 12.0), fv = (j + (b2 + 0.5) / 12.0);
+                    const int x = int(std::floor(o[0] + (e1[0] - o[0]) * fu + (e2[0] - o[0]) * fv));
+                    const int y = int(std::floor(o[1] + (e1[1] - o[1]) * fu + (e2[1] - o[1]) * fv));
+                    if (x < 0 || y < 0 || x > 255 || y > 191) continue;
+                    const double red = chan(2, x, y, 0) - chan(2, x, y, 1);
+                    for (int k = 0; k < 3; ++k) sum3[k] += chan(2, x, y, k);
+                    n3 += 1;
+                    if (red > best) { best = red; at = {a2, b2}; }
+                }
+            ++cells;
+            ++offsets[at];
+        }
+    int most = 0;
+    for (const auto &[off, count] : offsets) { if (count > 1) shared += count; most = std::max(most, count); }
+    // the average: the game texel (grey 128, blue 129) times the material's detail, which averages to 1
+    const double plain[3] = {128.0, 128.0, 129.0};
+    double worst3 = 0;
+    for (int k = 0; k < 3; ++k) worst3 = std::max(worst3, std::fabs(sum3[k] / std::max(n3, 1.0) - plain[k]) / plain[k]);
+    // criterion 4: 8x8 blocks over the square
+    double worst4 = 0;
+    int blocks = 0;
+    for (int by = 0; by + 8 <= 192; by += 8)
+        for (int bx = 0; bx + 8 <= 256; bx += 8)
+        {
+            double sm[3] = {}, sg[3] = {};
+            bool inside = true;
+            for (int y = by; y < by + 8 && inside; ++y)
+                for (int x = bx; x < bx + 8; ++x)
+                {
+                    const V3 P = floorAt(camA, x + 0.5, y + 0.5);
+                    if (std::fabs(P[0] - C[0]) > 140.0 || std::fabs(P[2] - C[2]) > 140.0) { inside = false; break; }
+                    for (int k = 0; k < 3; ++k) { sm[k] += chan(3, x, y, k); sg[k] += chan(5, x, y, k); }
+                }
+            if (!inside) continue;
+            ++blocks;
+            for (int k = 0; k < 3; ++k)
+                if (sg[k] > 64.0 * 8.0) worst4 = std::max(worst4, std::fabs(sm[k] - sg[k]) / sg[k]);
+        }
+    std::printf("ground materials: drawn %llu; not listed or GAME: %u pixels differ; two cameras: %d points, worst %d; "
+                "from above: %d repeats, %d share their mark's offset with another, most at one offset %d, %zu offsets, "
+                "average off by %.2f %%; colour match: %d blocks, worst %.2f %%\n",
+                (unsigned long long)plainOn, diff1, points, worst2, cells, shared, most, offsets.size(), worst3 * 100.0, blocks,
+                worst4 * 100.0);
+    CHECK(found != 0);
+    CHECK(diff1 == 0u);                         // criterion 1
+    CHECK(points >= 20 && worst2 <= 1);         // criterion 2
+    CHECK(cells == 256 && shared == 0);         // criterion 3 (as written: no two repeats at the same offset)
+    CHECK(worst3 <= 0.02);
+    CHECK(blocks > 50 && worst4 <= 0.06);       // criterion 4
     ps2x::native::Scene::setPerPixelLighting(true);
 #ifdef _WIN32
     _putenv_s("PS2X_TEXTURES", "");
@@ -3658,6 +4697,10 @@ int main()
             if (change != 3) vulkanChecks(false, false, 2, false, false, false, false, change);
         }
         ps2x::gs::NativeRenderer::setTextureCache(false);
+        compactChecks();   // issue 135
+        joinChecks();
+    partChecks();
+    drawVertexChecks();
         shadowChecks();
         shadowChecks(true);   // phase 3: buildings cast shadows too
         cutoutShadowChecks();   // issue 110 step 1
@@ -3677,6 +4720,8 @@ int main()
         ps2x::native::Scene::setAntiAliasing(0);
         lineChecks();
         plainRunChecks();   // issue 109 step 4b
+        uploadQueueChecks();   // issue 135 step 6
+        flushBufferChecks();   // issue 135 step 9
         blobShadowChecks();
         writeBackReasonChecks();   // issue 103 A2
         pictureHeightChecks();     // issue 109 step 1
@@ -3690,6 +4735,8 @@ int main()
         specularChecks();
         ps2x::gs::NativeRenderer::setTextureCache(false);
         parallaxChecks();   // issue 126 (a temporary textures folder too)
+        groundMaterialChecks();   // issue 131 (a temporary textures folder too)
+        stageGroundChecks();   // issue 133 M2
         spriteAlignChecks(4.0f, true);   // issue 101 (sharper 2D): 1:1 sprites above PS2 resolution
         spriteAlignChecks(3.75f);        // (1440p's 3.75 high-resolution pixels per PS2 pixel)
         spriteAlignChecks(2.0f);         // (the least: paraLLEl-GS's 2x2 sample grid, which the pictures never go below)

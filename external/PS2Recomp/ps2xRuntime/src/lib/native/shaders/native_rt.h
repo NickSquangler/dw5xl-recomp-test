@@ -87,6 +87,9 @@ bool rt_shows(uint prim, vec2 bary)
 
 // the scene's parts (instance masks): the objects (characters, weapons, buildings, trees, fences) and the ground
 const uint kRtObjects = 1u, kRtGround = 2u, kRtAll = 3u;
+// issue 123: the last hit's instance turn (model space -> view space; the frame's own triangles: none). The world
+// cache's models keep their triangles in model space, placed by their instances; rt_normal turns their faces.
+mat3 rt_hit_basis = mat3(1.0);
 // the nearest hit along a ray (t in 0..tMax) among the parts in mask, cut-outs respected; false: nothing. prim / bary:
 // the hit triangle (its index in the buffers: its part's first triangle + its index in the part)
 bool rt_trace(vec3 o, vec3 d, float tMin, float tMax, bool first, uint mask, out float t, out uint prim, out vec2 bary)
@@ -102,6 +105,7 @@ bool rt_trace(vec3 o, vec3 d, float tMin, float tMax, bool first, uint mask, out
 	if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
 		return false;
 	t = rayQueryGetIntersectionTEXT(q, true);
+	rt_hit_basis = mat3(rayQueryGetIntersectionObjectToWorldEXT(q, true));
 	prim = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true) + rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
 	bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
 	return true;
@@ -116,7 +120,7 @@ bool rt_blocked(vec3 o, vec3 d, float tMin, float tMax)
 vec3 rt_normal(uint prim, vec3 d)
 {
 	vec3 a = rt_verts.v[prim * 3u].xyz, b = rt_verts.v[prim * 3u + 1u].xyz, c = rt_verts.v[prim * 3u + 2u].xyz;
-	vec3 n = cross(b - a, c - a);
+	vec3 n = rt_hit_basis * cross(b - a, c - a);   // (the turn of a rigid placement with one scale: no inverse needed)
 	n = dot(n, n) > 1e-20 ? normalize(n) : -d;
 	return dot(n, d) > 0.0 ? -n : n;
 }

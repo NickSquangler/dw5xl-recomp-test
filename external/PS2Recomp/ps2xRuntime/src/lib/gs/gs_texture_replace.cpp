@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <system_error>
 #include <thread>
 #include <chrono>
@@ -416,11 +417,26 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
     const char *censusEnv = std::getenv("PS2X_SHINE_CENSUS");   // issue 108: a folder (relative: to the working folder)
     const bool census = censusEnv && *censusEnv && std::strcmp(censusEnv, "0") != 0;
     const bool effects = fs::is_regular_file(folder / "effect_lights.txt", ec);   // issue 112
-    if (!dump && !replace && !census && !effects)
+    const bool ground = fs::is_regular_file(folder / "ground_materials.txt", ec);  // issue 131
+    if (!dump && !replace && !census && !effects && !ground)
         return nullptr;
     std::unique_ptr<GSTextureReplacer> r(new GSTextureReplacer(folder / "replacements", folder / "dumps", dump));
     r->scan();
     if (effects) r->loadEffectLights(folder / "effect_lights.txt");
+    if (ground) r->loadGroundMaterials(folder / "ground_materials.txt", base / "materials");
+    if (effects && fs::is_regular_file(folder / "flames" / "flames.txt", ec))   // issue 122: the pack's flames
+    {
+        std::string error;
+        if (loadPackFlames(folder / "flames", r->m_packFlames, error))
+            std::fprintf(stderr, "[native:lights] pack flames: %zu layers (torch %s, brazier %s), %zu textures\n",
+                         r->m_packFlames.layers.size(), r->m_packFlames.hasKind(PackFlames::Torch) ? "yes" : "no",
+                         r->m_packFlames.hasKind(PackFlames::Brazier) ? "yes" : "no", r->m_packFlames.textures.size());
+        else
+        {
+            r->m_packFlames = PackFlames{};
+            std::fprintf(stderr, "[native:lights] pack flames not used (NEW FIRE draws its own): %s\n", error.c_str());
+        }
+    }
     std::fprintf(stderr, "[gs:textures] %s: %zu replacement textures%s\n", folder.string().c_str(), r->m_files.size(),
                  dump ? ", dumping new textures" : "");
     if (census)
@@ -430,7 +446,7 @@ std::unique_ptr<GSTextureReplacer> GSTextureReplacer::createFromEnvironment()
         std::fprintf(stderr, "[native:shine] census of the characters' textures into %s\n",
                      fs::absolute(r->m_censusFolder, ec).string().c_str());
     }
-    if (!dump && r->m_files.empty() && !census && r->m_effectLights.empty())
+    if (!dump && r->m_files.empty() && !census && r->m_effectLights.empty() && r->m_groundEntries.empty())
         return nullptr;
     if (!r->m_files.empty())
     {
@@ -837,6 +853,170 @@ const GSTextureReplacer::EffectLightEntry *GSTextureReplacer::effectLightFor(uin
         en.entry = this->name(tex0, texa, name, nullptr, clamp) ? effectLightNamed(name) : nullptr;
     }
     return en.entry;
+}
+
+// Issue 131: one line of ground_materials.txt: <name> <material> [scale] [layer] (false: a comment, empty or bad)
+bool GSTextureReplacer::parseGroundLine(const std::string &line, TextureName &name, std::string &material, float &scale,
+                                        bool &layer)
+{
+    const std::string text = line.substr(0, line.find('#'));
+    char file[128] = {}, mat[64] = {}, third[32] = {}, fourth[32] = {};
+    const int n = std::sscanf(text.c_str(), "%127s %63s %31s %31s", file, mat, third, fourth);
+    if (n < 2 || !parseFileName(file, name)) return false;
+    material = mat;
+    scale = 1.0f;
+    layer = false;
+    for (const char *word : {third, fourth})
+    {
+        if (!*word) continue;
+        if (lower(word) == "layer") { layer = true; continue; }
+        char *end = nullptr;
+        const float v = std::strtof(word, &end);
+        if (end == word || *end || !(v > 0.0f)) return false;
+        scale = v;
+    }
+    return true;
+}
+
+void GSTextureReplacer::parseMaterialText(const std::string &text, float &size, float &depth)
+{
+    size_t start = 0;
+    while (start < text.size())
+    {
+        const size_t end = std::min(text.find('\n', start), text.size());
+        const std::string line = text.substr(start, end - start).substr(0, text.substr(start, end - start).find('#'));
+        char key[32] = {};
+        float v = 0.0f;
+        if (std::sscanf(line.c_str(), "%31s %f", key, &v) == 2)
+        {
+            if (lower(key) == "size" && v > 0.0f) size = v;
+            if (lower(key) == "depth" && v >= 0.0f && v < 128.0f) depth = v;
+        }
+        start = end + 1;
+    }
+}
+
+int GSTextureReplacer::addGroundMaterial(const std::string &name, float size, float depth, std::vector<uint8_t> albedo,
+                                         std::vector<uint8_t> normal, uint32_t width, uint32_t height)
+{
+    if (!width || !height || albedo.size() != size_t(width) * height * 4u || normal.size() != albedo.size()) return -1;
+    GroundMaterial m;
+    m.name = name;
+    m.size = size;
+    m.depth = depth;
+    double sum[4] = {};
+    for (size_t i = 0; i < albedo.size(); i += 4)
+        for (int k = 0; k < 4; ++k) sum[k] += albedo[i + size_t(k)];
+    for (int k = 0; k < 4; ++k) m.mean[k] = float(sum[k] / (255.0 * double(width) * height));
+    for (DdsImage *img : {&m.albedoPixels, &m.normalPixels})
+    {
+        img->format = DdsFormat::RGBA8;
+        img->width = width;
+        img->height = height;
+        img->levels = 1;
+        img->data = std::move(img == &m.albedoPixels ? albedo : normal);
+        completeMips(*img);
+    }
+    m_groundMaterials.push_back(std::move(m));
+    return int(m_groundMaterials.size()) - 1;
+}
+
+bool GSTextureReplacer::loadGroundMaterials(const std::filesystem::path &file, const std::filesystem::path &materials)
+{
+    namespace fs = std::filesystem;
+    std::ifstream in(file);
+    std::string line;
+    int bad = 0, missing = 0;
+    std::unordered_map<std::string, int> byName;
+    while (std::getline(in, line))
+    {
+        TextureName name;
+        std::string material;
+        GroundEntry entry;
+        if (!parseGroundLine(line, name, material, entry.scale, entry.layer))
+        {
+            const size_t first = line.find_first_not_of(" \t\r");
+            if (first != std::string::npos && line[first] != '#') ++bad;
+            continue;
+        }
+        auto it = byName.find(material);
+        if (it == byName.end())
+        {
+            const fs::path folder = materials / material;
+            std::vector<uint8_t> albedo, normal;
+            int w = 0, h = 0, nw = 0, nh = 0;
+            float size = 200.0f, depth = 3.0f;
+            std::ifstream text(folder / "material.txt");
+            const std::string body((std::istreambuf_iterator<char>(text)), std::istreambuf_iterator<char>());
+            parseMaterialText(body, size, depth);
+            int index = -1;
+            if (loadPngRgba8((folder / "albedo.png").string(), albedo, w, h) &&
+                loadPngRgba8((folder / "normal.png").string(), normal, nw, nh) && w == nw && h == nh)
+                index = addGroundMaterial(material, size, depth, std::move(albedo), std::move(normal), uint32_t(w), uint32_t(h));
+            if (index < 0)
+            {
+                ++missing;
+                std::fprintf(stderr, "[native:ground] material %s: %s not read (albedo.png, normal.png of one size)\n",
+                             material.c_str(), folder.string().c_str());
+            }
+            it = byName.emplace(material, index).first;
+        }
+        if (it->second < 0) continue;
+        entry.material = it->second;
+        m_groundEntries.emplace_back(name, entry);
+    }
+    std::fprintf(stderr, "[native:ground] %s: %zu ground textures, %zu materials%s%s\n", file.string().c_str(),
+                 m_groundEntries.size(), m_groundMaterials.size(), bad ? " (some lines not understood)" : "",
+                 missing ? " (some materials missing)" : "");
+    return !m_groundEntries.empty();
+}
+
+const GSTextureReplacer::GroundEntry *GSTextureReplacer::groundFor(uint64_t tex0, uint64_t texa, uint64_t clamp)
+{
+    if (m_groundEntries.empty()) return nullptr;
+    const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+    const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
+                             m_memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
+    if (m_groundNames.size() > 8192) m_groundNames.clear();
+    GroundName &gn = m_groundNames[{tex0, texa, clamp}];
+    if (gn.version != version)
+    {
+        gn.version = version;
+        gn.entry = nullptr;
+        TextureName n;
+        if (this->name(tex0, texa, n, nullptr, clamp))
+            for (const auto &[listed, entry] : m_groundEntries)
+                if (listed.tex0Hash == n.tex0Hash && listed.bits == n.bits && (listed.clutHash == 0 || listed.clutHash == n.clutHash) &&
+                    listed.regionWidth == n.regionWidth && listed.regionHeight == n.regionHeight)
+                {
+                    gn.entry = &entry;
+                    break;
+                }
+    }
+    return gn.entry;
+}
+
+const GSTextureReplacer::GroundMaterial *GSTextureReplacer::groundMaterial(Vulkan::Device &device, int index)
+{
+    if (index < 0 || size_t(index) >= m_groundMaterials.size()) return nullptr;
+    GroundMaterial &m = m_groundMaterials[size_t(index)];
+    for (auto [pixels, image] : {std::pair<DdsImage *, Vulkan::ImageHandle *>{&m.albedoPixels, &m.albedo}, {&m.normalPixels, &m.normal}})
+    {
+        if (*image || pixels->data.empty()) continue;
+        auto info = Vulkan::ImageCreateInfo::immutable_2d_image(pixels->width, pixels->height, VK_FORMAT_R8G8B8A8_UNORM);
+        info.levels = pixels->levels;
+        std::vector<Vulkan::ImageInitialData> initial(info.levels);
+        size_t offset = 0;
+        for (uint32_t l = 0; l < info.levels; ++l)
+        {
+            initial[l].data = pixels->data.data() + offset;
+            offset += ddsLevelBytes(DdsFormat::RGBA8, ddsMipSide(pixels->width, l), ddsMipSide(pixels->height, l));
+        }
+        *image = device.create_image(info, initial.data());
+        pixels->data.clear();
+        pixels->data.shrink_to_fit();
+    }
+    return m.albedo && m.normal ? &m : nullptr;
 }
 
 void GSTextureReplacer::countDraw(bool ground, uint64_t tex0, uint64_t texa, uint64_t clamp, char kind)

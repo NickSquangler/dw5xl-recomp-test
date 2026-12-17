@@ -21,6 +21,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <set>
 #if defined(_WIN32)
 #include <stdlib.h>
 static int setenv(const char *name, const char *value, int) { return _putenv_s(name, value); }
@@ -724,6 +725,88 @@ void nativeCheck(const std::string &prefix, int count)
     std::cout << "vertex colours from the decoded lighting: " << colorWithin << "/" << vertices << " within 2 (worst " << colorWorst
               << ", " << colorRuns << " runs)\n";
     require(runs > 0 && within == vertices, "native decode matches the program");
+}
+
+// Issue 131 step 0: are the ground patches placed in one world space? Per field of an F11 bundle: the ground-patch
+// runs' model-to-view transforms (largest element difference to the field's first); across fields: the same piece
+// (model key) turned back from view space with its run's transform (inverse), its first vertex's spread in world units.
+void groundSpace(const std::string &path, int count)
+{
+    std::ifstream f(path, std::ios::binary);
+    require(f.good(), "bundle");
+    std::vector<uint8_t> code;
+    struct Run { uint64_t field; float m[3][4]; uint64_t key; float first[3]; };
+    std::vector<Run> runs;
+    double extent = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        char head[32];
+        if (!f.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+        uint64_t field;
+        std::memcpy(&field, head + 8, 8);
+        uint32_t sizes[3];
+        std::memcpy(sizes, head + 20, 12);
+        if (head[17]) { code.resize(sizes[0]); f.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+        std::vector<uint8_t> image(sizes[1]), stateBytes(sizes[2]);
+        f.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+        if (!f.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        VU1State st{};
+        std::memcpy(&st, stateBytes.data(), sizeof(st));
+        ps2x::native::Kind kind{};
+        if (code.size() != 16384 || !ps2x::native::isGroundPatchProgram(code.data(), st.pc, uint64_t(capture) + 1u, kind)) continue;
+        ps2x::native::Batch b;
+        if (!ps2x::native::decodeGroundPatchBatch(image.data(), st, kind, b) || b.vertices.empty()) continue;
+        Run r{field, {}, b.modelKey, {}};
+        std::memcpy(r.m, b.modelToView, sizeof(r.m));
+        // inverse of [A | t]: A^-1 (p - t), A = rotation x scale
+        const auto &A = b.modelToView;
+        const double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                           A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+        if (std::fabs(det) < 1e-12) continue;
+        double inv[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+            {
+                const int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+                inv[i][j] = (A[i1][j1] * A[i2][j2] - A[i1][j2] * A[i2][j1]) / det;
+            }
+        for (const auto &v : b.vertices)
+        {
+            double w[3];
+            for (int i = 0; i < 3; ++i)
+                w[i] = inv[i][0] * (v.pos[0] - A[0][3]) + inv[i][1] * (v.pos[1] - A[1][3]) + inv[i][2] * (v.pos[2] - A[2][3]);
+            extent = std::max({extent, std::fabs(w[0]), std::fabs(w[1]), std::fabs(w[2])});
+            if (&v == &b.vertices[0]) for (int i = 0; i < 3; ++i) r.first[i] = float(w[i]);
+        }
+        runs.push_back(r);
+    }
+    std::map<uint64_t, std::vector<const Run *>> byField, byKey;
+    for (const Run &r : runs) { byField[r.field].push_back(&r); byKey[r.key].push_back(&r); }
+    double worstSame = 0;
+    for (auto &[field, list] : byField)
+    {
+        double d = 0;
+        for (const Run *r : list)
+            for (int i = 0; i < 3; ++i)
+                for (int k = 0; k < 4; ++k) d = std::max(d, double(std::fabs(r->m[i][k] - list[0]->m[i][k])));
+        worstSame = std::max(worstSame, d);
+        std::printf("field %llu: %zu ground runs, transforms differ by at most %.6g; translation %.1f %.1f %.1f\n",
+                    (unsigned long long)field, list.size(), d, list[0]->m[0][3], list[0]->m[1][3], list[0]->m[2][3]);
+    }
+    double worstSpread = 0;
+    int pieces = 0;
+    for (auto &[key, list] : byKey)
+    {
+        std::set<uint64_t> fields;
+        for (const Run *r : list) fields.insert(r->field);
+        if (fields.size() < 2) continue;
+        ++pieces;
+        for (const Run *r : list)
+            for (int i = 0; i < 3; ++i) worstSpread = std::max(worstSpread, double(std::fabs(r->first[i] - list[0]->first[i])));
+    }
+    std::printf("ground space: %zu runs in %zu fields; within a field transforms differ by at most %.6g; %d pieces seen in "
+                "2+ fields: first vertex back in model space spreads by at most %.6g units; model coordinates up to %.0f\n",
+                runs.size(), byField.size(), worstSame, pieces, worstSpread, extent);
 }
 
 // Issue 101 phase 3: the world programs (terrain, buildings, trees and fences) decoded from captured runs and checked against what
@@ -1853,6 +1936,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "nativecheck")
         {
             nativeCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 4 && std::string(argv[1]) == "groundspace")
+        {
+            groundSpace(argv[2], std::atoi(argv[3]));
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "worldcheck")

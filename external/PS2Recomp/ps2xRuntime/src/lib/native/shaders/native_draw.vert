@@ -22,6 +22,9 @@ layout(location = 2) out vec3 vNormal;
 layout(location = 3) out float vNormalLength;
 layout(location = 4) out vec3 vView;
 layout(location = 5) flat out uint vState;
+// issue 131: the view position over its depth and 1 / depth, interpolated on screen: their ratio is the position
+// interpolated with perspective (vView, with w 1, is interpolated on screen; exact on small triangles only)
+layout(location = 6) noperspective out vec4 vViewQ;
 
 void main()
 {
@@ -33,4 +36,5 @@ void main()
 	vNormalLength = length(aNormal.xyz);   // the weighted normal's length is part of the game's shading
 	vView = aView.xyz;
 	vState = uint(aPos.w);
+	vViewQ = aView.z > 1e-6 ? vec4(aView.xyz / aView.z, 1.0 / aView.z) : vec4(0.0);
 }

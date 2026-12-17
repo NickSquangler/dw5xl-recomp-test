@@ -43,6 +43,34 @@ namespace ps2x::native
     // and the CLIP register the program leaves (the last four vertices' clip flags). false: not buildable.
     bool buildCharacterPacket(const uint8_t *vuData, const VU1State &state, std::vector<uint8_t> &packet, uint32_t &clip);
 
+    // Issue 135 step 0: what the character program's packet carries, as values instead of packet bytes, so a decoded
+    // batch can be drawn without a packet (vertex v here is the batch's vertex v). buildCharacterPacket writes its
+    // packet from these. false: not buildable (as buildCharacterPacket).
+    struct CharacterSent
+    {
+        struct Vertex
+        {
+            uint32_t st[2];    // S, T as sent (float bits)
+            uint32_t rgb[3];   // the lit colour: three lights, clamped to vf29, truncated
+            uint32_t xyz[3];   // clip position / w, truncated; X and Y in 12.4
+            uint16_t flags;    // XYZF2's w word: bit 15 = no triangle ends here (ADC), bits 4-11 = fog
+            bool culled;       // left out by the program: behind the near plane or outside the guard band
+            bool noTriangle() const { return (flags & 0x8000u) != 0u; }
+            uint8_t fog() const { return uint8_t(flags >> 4); }
+        };
+        uint32_t q = 0;        // ST's Q (vf2.z, float bits), one for the run
+        uint32_t alpha = 0;    // RGBAQ's A (vf19.w's bits), one for the run
+        uint32_t clip = 0;     // the CLIP register the run leaves
+        std::vector<Vertex> vertices;
+    };
+    bool characterSentValues(const uint8_t *vuData, const VU1State &state, CharacterSent &out);
+
+    // Issue 135 step 8b: decodeCharacterBatch and characterSentValues in one walk over the run: fills the batch
+    // (header, camera, light, vertices) and its `sent` values, sentQ, sentAlpha, and gives the CLIP register the run
+    // leaves. Each bone's matrices are read and split once per run instead of once per vertex. The same bytes as the
+    // two functions (mesh_direct_test onePassChecks); false where either would refuse.
+    bool characterOnePass(const uint8_t *vuData, const VU1State &state, Batch &out, uint32_t &clip);
+
 }
 
 namespace dw5xl::native_decoders

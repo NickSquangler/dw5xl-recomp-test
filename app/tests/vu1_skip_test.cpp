@@ -65,6 +65,25 @@ bool fakeBuild(const uint8_t *, const VU1State &state, Kind, const Batch &, std:
     return true;
 }
 
+// Issue 135 step 1: another made-up program at 0x300 whose decoder gives the packet's values
+bool directMatch(const uint8_t *code, uint32_t pc, uint64_t, Kind &kind)
+{
+    uint32_t marker;
+    std::memcpy(&marker, code + 0x3F0, 4);
+    if (pc != 0x300 || marker != kMarker) return false;
+    kind = Kind::Character;
+    return true;
+}
+bool fakeDirect(const uint8_t *, const VU1State &, Kind, Batch &batch, uint32_t &clip)
+{
+    batch.sent.resize(batch.vertices.size());
+    std::memset(batch.header, 0, sizeof(batch.header));
+    reinterpret_cast<uint8_t *>(batch.header)[0] = 0x5A;
+    reinterpret_cast<uint8_t *>(batch.header)[63] = 0xA5;
+    clip = 0x13579u;
+    return true;
+}
+
 void writeProgram(uint8_t *code, uint32_t pc)
 {
     const uint32_t pairs[4] = {0x8000033Cu, 0x400002FFu, 0x8000033Cu, 0x000002FFu};   // NOP/NOP[E], NOP/NOP
@@ -120,6 +139,26 @@ void runtimeSkip()
     check(vu.state().cycles > before && calls == 1, "NEW RENDERER off: the program runs");
     ps2x::native::Scene::setDrawNative(true);
     ps2x::native::Scene::setSkipVu1(false);
+
+    // Issue 135 step 1: a decoder that gives the packet's values: the run is not executed and no packet is made, the
+    // batch goes to the GS with its 4 header qwords; PS2X_MESH_DIRECT off: the program runs
+    writeProgram(code, 0x300);
+    rt.memory().write8(0x11008000u, code[0]);
+    ps2x::native::registerProgramDecoder({&directMatch, &fakeDecode, nullptr, &fakeDirect});
+    calls = 0;
+    ps2x::native::Scene::setMeshDirect(true);
+    vu.state().clip = 0x123u;
+    before = vu.state().cycles;
+    run(0x300);
+    check(vu.state().cycles == before, "direct: the program does not run");
+    check(calls == 1 && got.size() == 64 && got[0] == 0x5A && got[63] == 0xA5 && meshVertices == 3,
+          "direct: the batch goes to the GS with its header qwords, no packet");
+    check(vu.state().clip == 0x13579u && n.directRuns[0] == 1, "direct: the run leaves the decoder's CLIP register, counted");
+    ps2x::native::Scene::setMeshDirect(false);
+    before = vu.state().cycles;
+    run(0x300);
+    check(vu.state().cycles > before && calls == 1 && n.directRuns[0] == 1, "direct off: the program runs");
+    ps2x::native::Scene::setMeshDirect(true);
 }
 
 // Character program inputs: header at TOP (4 quadwords, the vertex count in the 4th), then per vertex

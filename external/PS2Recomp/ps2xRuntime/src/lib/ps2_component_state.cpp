@@ -169,7 +169,6 @@ void VU1Interpreter::serializeState(ps2x::StateArchive &a)
     {
         // Decoded code and lift timing are rebuilt from the restored VU code memory.
         m_decodedCodeCacheValid = false;
-        m_liftTimingValid = false;
         m_cachedVuCode = nullptr;
         m_cachedMemory = nullptr;
         m_cachedCodeSize = 0;

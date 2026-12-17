@@ -11,6 +11,8 @@
 #include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
 #include "gs_native_shadows.h"   // issue 106: shadow cascades
+#include "gs_native_range.h"     // issue 123 step 0: the range census (DW5XL-DEBUG)
+#include "gs_native_world.h"     // issue 123 steps 2-3: the static scene in world space
 
 #include <cstdint>
 #include <array>
@@ -27,6 +29,7 @@ namespace ParallelGS { class GSInterface; }
 namespace ps2x::gs
 {
 class GSTextureReplacer;
+struct PackFlames;   // issue 122 (gs_pack_flames.h)
 class NativeTaa;   // issue 101 M3 step 2 (gs_native_taa.h)
 class NativeBloom;   // issue 111 (gs_native_bloom.h)
 class NativeDenoise;   // issue 125 (gs_native_denoise.h)
@@ -79,6 +82,16 @@ public:
     bool hasNewerPictures() const { return m_dirtyPages.any(); }
     // An upload into these VRAM pages: pictures there are written back first, then reloaded from VRAM when used.
     void uploadInto(ParallelGS::GSInterface &gs, const GSTransferCommand &command);
+    // Issue 135 step 6: true = every overlapped picture record has the queue drawn, as before the step
+    // (the default; PS2X_UPLOAD_FLUSH=0 for the step's behaviour; tests set it)
+    static void setUploadFlush(bool asBefore);
+    // Issue 135 step 9 (default on; PS2X_FLUSH_BUFFERS=0 off): a flush uploads the queue's vertices and indices once
+    // into the renderer's long-lived buffers and every run draws from its offset there; off: a copy per run into
+    // Granite's pools (a new Vulkan buffer for every run above 4 KB).
+    static void setFlushBuffers(bool on);
+    static bool flushBuffers();
+    static void setFlushChunkBytes(uint64_t bytes);   // tests: the size of a chunk (0: the default, 8 MB)
+    static bool uploadFlushAsBefore();
     // paraLLEl-GS draws this (after writeBack): pictures under its frame and Z buffers read VRAM again when next used.
     void drawnElsewhere(const GSPrimitiveBatch &batch);
     // VRAM pages changed (a local copy, a reset): pictures there are read again when next used.
@@ -95,6 +108,8 @@ public:
     // Issue 103 step 3: the texture cache (PS2X_TEXTURE_CACHE; tests switch it)
     static bool textureCache();
     static void setTextureCache(bool on);
+    static void setMeshJoin(bool on);
+    static void setMeshIndexed(bool on);   // issue 135: decoded meshes drawn indexed (PS2X_MESH_INDEXED; tests)   // issue 135 step 2 (PS2X_MESH_JOIN; tests)
 
     struct Stats
     {
@@ -129,16 +144,23 @@ private:
     };
     struct Draw;
     struct State;
+    struct JoinMemo;                    // issue 135 step 2
+    std::shared_ptr<JoinMemo> m_join;
+    struct GroundInfo;   // issue 131
     struct Impl;
     Add addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
-                 const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState = false);
+                 const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState = false,
+                 const GSDrawState *compactState = nullptr, const GSVertex *compactVertices = nullptr,   // issue 135
+                 uint32_t vtxFirst = 0u, uint32_t vtxCount = 0xFFFFFFFFu, const GSNativeDraw *part = nullptr);   // (step 5a: its bounds)   // (step 3: the part of the mesh's vertices they use)
     void buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi);
     std::unique_ptr<Impl> m_impl;
     std::vector<Draw> m_draws;       // runs of draws that share their pipeline state
     // issue 109 step 7: the queued draws' vertices, one after the other (a run is a range of it); kept between groups
     // so that it does not grow again from nothing every time
     std::vector<Vertex> m_vertices;
+    std::vector<uint32_t> m_indices;   // issue 135: indexed draws' triangles (vertex numbers from their run's first vertex)
     std::vector<State> m_states;     // the GS state of each queued draw (consecutive equal ones share an entry)
+    std::vector<GroundInfo> m_grounds;   // issue 131: the queued floor draws' materials (native_draw.frag GroundInfo)
     std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)
     std::bitset<512> m_dirtyPages;   // VRAM pages whose high-resolution picture is newer than VRAM
@@ -233,6 +255,7 @@ private:
         // Issue 112: EFFECT LIGHTS / FIRE LOOK NEW this frame, and the frame's effect draws (a listed texture:
         // fire, spark, musou), those of one effect merged (their screen boxes overlap): the lights and flame volumes
         bool lights = false, fire = false;
+        const PackFlames *flames = nullptr;   // issue 122: the pack's flames (NEW FIRE draws them), null: noise volumes
         bool sun = false;   // issue 114: SKY NEW's light shafts and lens flare
         float light[3] = {}, lightColor[3] = {};
         // Issue 116: the effects traced this frame (native::Scene::RtEffect bits), the shadows' light (SHADOW ANGLE
@@ -257,6 +280,13 @@ private:
                         bool sprite, GSTextureReplacer *textures, int &kind);
     // issue 112: the frame's effects as native_lights.comp reads them (20 floats each, nearest first); volumes: fires drawn as flames
     static uint32_t buildEffectLights(const EffectsFrame &fx, std::vector<float> &out, uint32_t &volumes);
+    // issue 122: the pack's flames keep their random seed while the camera moves: a fire takes the seed of the
+    // nearest fire of the frame before (in direction from the camera and depth), a new one a seed of its own
+    struct FireSeed { float sx = 0, sy = 0, depth = 0, seed = 0; };
+    std::vector<FireSeed> m_fireSeeds, m_fireSeedsBefore;
+    uint64_t m_fireSeedFrame = ~0ull;
+    uint32_t m_fireSeedNext = 0;
+    void keepFireSeeds(std::vector<float> &records, uint32_t n);
     // the passes over that picture (a ParallelGS::GSInterface::NativePass, an Impl::Surface); group: the group's
     // GPU marks when run inside one (else they are timed on their own)
     void runEffects(const void *nativePass, void *surface, GpuMarks *group);
@@ -301,7 +331,21 @@ private:
     // the ground's apart (its own shape, mask 2: bounce light only; the decoded ground does not lie exactly where the
     // drawn far ground is, so shadow and occlusion rays would find it over the ground itself)
     std::vector<float> m_rtGround, m_rtGroundTexels, m_rtPrevGround, m_rtPrevGroundTexels;
-    std::vector<float> m_rtScratch, m_rtScratchTexels;   // both parts together, for the upload
+    // Issue 123 steps 2-3: the static scene in world space (gs_native_world.h); this frame's and the last frame's
+    // static draws of admitted models (drawn as instances of the models' own acceleration structures (Impl::
+    // worldBlas), not as triangles of the frame); the draw number within the current batch (part of a model's key);
+    // the frame its camera was last known in (the cache is cleared after a while without one: another screen)
+    WorldCache m_world;
+    std::vector<WorldCache::Instance> m_rtInstances, m_rtPrevInstances, m_rtWorldScratch;
+    std::vector<float> m_worldTexels;
+    const native::Batch *m_worldLastMesh = nullptr;
+    uint32_t m_worldOrdinal = 0;
+    uint64_t m_frameCameraSeq = 0;
+    uint64_t m_worldPlacedFrame = 0;   // the frame (m_frameSeq + 1) whose drawn placements went into the cache
+    // the cached placements out of the picture join the ended frame's shadow casters (shadow maps)
+    void addWorldCasters();
+    std::vector<float> m_rtScratch, m_rtScratchTexels;
+    std::vector<CasterState> m_rtScratchStates;   // issue 123: the world cache's states, then the frame's   // both parts together, for the upload
     std::vector<CasterState> m_rtStates, m_rtPrevStates;
     uint32_t m_rtBatches = 0, m_rtPrevBatches = 0;
     // builds the frame's ray-tracing scene into the command buffer (a Vulkan::CommandBuffer), binds it and its data
@@ -310,6 +354,20 @@ private:
     // A2 step 2: pieces of ground seen this frame and in the last one (their model-to-view transforms): the last
     // frame's casters are moved by the camera's motion between the two before they make this frame's shadow map
     std::vector<native::WorldPiece> m_pieces, m_piecesBefore;
+    // Issue 123 step 0 (DW5XL-DEBUG, PS2X_STATS): what a world-space cache of the static pieces would hold
+    RangeCensus m_range;
+    uint64_t m_rangeRecord = 0;   // the game frame record last used to place a frame's pieces
+    // Issue 123 step 1: the cameras sent at the game's camera rebuild (Scene::FrameCamera): the newest one's
+    // world-to-view and the one before it (the view the last frame's casters were drawn in); the last motion found
+    // between two of them (to tell a camera one frame early from a wrong one)
+    float m_frameCamera[3][4] = {}, m_frameCameraBefore[3][4] = {}, m_lastCameraMotion[3][4] = {};
+    bool m_frameCameraValid = false, m_frameCameraBeforeValid = false, m_lastCameraMotionValid = false;
+    float m_frameCameraScreen[16] = {};   // the newest camera's matrix as the game left it (to skip repeats)
+    float m_cameraMotion[3][4] = {};      // this frame's motion from the last frame's view (valid: both cameras known)
+    bool m_cameraMotionValid = false;
+    // takes the cameras sent since the last call; 1: motion from the last frame's view to this one's, 0: the camera
+    // did not change (motion = identity), -1: no usable pair
+    int takeFrameCameras(const native::Camera &cam, float motion[3][4]);
     // Issue 103 step 1: a collected frame is being drawn; its first draw starts the frame; its casters (and their
     // farthest character depth) were taken from its batches before its draws; the shadow map is from this frame
     bool m_collected = false, m_collectedStart = false, m_shadowFromThisFrame = false;

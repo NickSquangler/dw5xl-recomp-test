@@ -81,7 +81,9 @@ struct CallUpload { std::vector<uint8_t> bytes; };
 struct CallFlush {};
 struct CallTextureFlush {};
 struct CallSync { GSSyncReason reason; };
-using Call = std::variant<CallSubmit, CallNative, CallClut, CallTransfer, CallUpload, CallFlush, CallTextureFlush, CallSync>;
+struct CallCamera { GSGameFrame camera; };   // issue 123 step 1
+using Call = std::variant<CallSubmit, CallNative, CallClut, CallTransfer, CallUpload, CallFlush, CallTextureFlush, CallSync,
+                          CallCamera>;
 struct Queued { Call call; int round; };
 
 // Held calls handed to the renderer: a whole game frame (with its record) or, when something needs results now, the
@@ -142,6 +144,14 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_collecting)
         {
+            if (draw.compact)   // issue 135: a held frame keeps whole triangles (its users read them)
+            {
+                GSNativeDraw whole = draw;
+                whole.expand();
+                for (const GSPrimitiveBatch &b : whole.triangles) markDraw(m_writes, b.state.context);
+                push(CallNative{std::move(whole)});
+                return true;
+            }
             for (const GSPrimitiveBatch &b : draw.triangles) markDraw(m_writes, b.state.context);
             push(CallNative{draw});
             return true;   // refused at replay: its triangles are drawn then, as the GS front end would
@@ -186,6 +196,13 @@ public:
             m_cv.wait(lock, [this] { return m_pending.empty(); });
         }
         handOff(std::move(work));
+    }
+
+    void FrameCamera(const GSGameFrame &camera) override   // issue 123 step 1: in order with the frame's calls
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        if (m_collecting) { push(CallCamera{camera}); return; }
+        forward(lock, [&] { m_inner->FrameCamera(camera); });
     }
 
     void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
@@ -555,6 +572,7 @@ private:
                 m_inner->Submit(batch);
     }
     void run(const CallClut &c) { m_inner->LoadClut(c.tex0, c.clut); }
+    void run(const CallCamera &c) { m_inner->FrameCamera(c.camera); }
     void run(const CallTransfer &c) { m_inner->BeginTransfer(c.command); }
     void run(const CallUpload &c) { m_inner->UploadImage(c.bytes.empty() ? nullptr : c.bytes.data(), uint32_t(c.bytes.size())); }
     void run(const CallFlush &) { m_inner->Flush(); }

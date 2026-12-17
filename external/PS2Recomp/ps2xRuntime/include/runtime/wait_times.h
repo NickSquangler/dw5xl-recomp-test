@@ -8,6 +8,13 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#if defined(_M_X64) || defined(__x86_64__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#endif
 
 namespace ps2x::waittimes
 {
@@ -26,6 +33,22 @@ enum Site : unsigned
     SiteCount
 };
 
+// Issue 135 (profile: the probes' clock reads were 8 % of the GS worker): the probes' clock. On x86-64 the CPU's
+// time-stamp counter scaled to ns (measured once against steady_clock), else steady_clock. Its epoch is its own:
+// only for differences between two fastNow() values.
+extern double g_fastNsPerTick;   // 0 until measured
+double measureFastClock();
+inline std::chrono::steady_clock::time_point fastNow()
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    double k = g_fastNsPerTick;
+    if (k == 0.0) k = measureFastClock();
+    return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(static_cast<int64_t>(static_cast<double>(__rdtsc()) * k)));
+#else
+    return std::chrono::steady_clock::now();
+#endif
+}
+
 const char *name(Site site);
 
 void add(Site site, uint64_t ns);
@@ -34,8 +57,8 @@ void add(Site site, uint64_t ns);
 class Scope
 {
 public:
-    explicit Scope(Site site) : m_site(site), m_start(std::chrono::steady_clock::now()) {}
-    ~Scope() { add(m_site, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - m_start).count())); }
+    explicit Scope(Site site) : m_site(site), m_start(fastNow()) {}
+    ~Scope() { add(m_site, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(fastNow() - m_start).count())); }
     Scope(const Scope &) = delete;
     Scope &operator=(const Scope &) = delete;
 
@@ -108,7 +131,7 @@ enum AddStep : unsigned
     AddLight,      // flags, lighting, shine maps
     AddVertices,   // converting the vertices
     AddOrder,      // whether the queue must be drawn first (pages read/written, write-backs, effects, TAA, UI layer)
-    AddCensus,     // issue 128 step 0: issue 123's range census (PS2X_STATS only)
+    AddCensus,     // issue 128 step 0: issue 123's range census (PS2X_RANGE_CENSUS=1 only, issue 130)
     AddCasters,    // shadow casters: the draw's view positions kept for the next frame's shadow map
     AddWorld,      // issue 128 step 0: issue 123's world cache intake (static pieces)
     AddRtCopy,     // issue 128 step 0: the draw copied into the frame's ray-traced scene

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/native/native_stage_ground.h"
 // ps2_runtime.h before the renderer headers: on Windows they bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro
 // would break ps2_runtime.h's enum of the same name.
 #include "ps2_runtime.h"
@@ -299,8 +300,18 @@ struct GSVulkanBackend::Impl
     // keepShown (issue 101 M1): for calls that do not read VRAM (present, flush, finish): the picture the window
     // shows stays on the GPU only.
     // reason (issue 103 A2): who would read the pictures written back (native::Counters::WriteBack)
+    // Issue 135 step 7: the thread that holds `mutex` over a run of calls (BeginCalls..EndCalls: the render stream's
+    // thread, for one chunk); its calls in between take no lock of their own.
+    std::atomic<std::thread::id> callsHolder{};
+    bool heldForCalls() const { return callsHolder.load(std::memory_order_relaxed) == std::this_thread::get_id(); }
+    std::unique_lock<std::mutex> lockPlain()
+    {
+        if (heldForCalls()) return std::unique_lock<std::mutex>(mutex, std::defer_lock);
+        return std::unique_lock<std::mutex>(mutex);
+    }
     std::unique_lock<std::mutex> lockDevice()
     {
+        if (heldForCalls()) return std::unique_lock<std::mutex>(mutex, std::defer_lock);   // (thread index set at BeginCalls)
         // EE, VU and presentation callers share this serialized device slot.
         // Granite requires a thread-local index even with one command pool.
         std::unique_lock lock(mutex, std::defer_lock);
@@ -453,11 +464,155 @@ struct GSVulkanBackend::Impl
                          static_cast<unsigned long long>(st.triangles), static_cast<unsigned long long>(st.refused));
     }
     // A decoded VU1 batch (with its 3D mesh). false: its triangles come again through Submit.
+    // Issue 133 (STAGE GROUND FULL): with a stage ground known, the game's ground runs (Kind::Terrain) are left out;
+    // at the first grid patch (layout 1 or 2) of each game frame the stage's ground is drawn instead, with that
+    // patch's camera and draw state. A frame whose ground runs were all left out before any grid patch came draws
+    // no ground (counted: stageGroundNoTemplate).
+    struct StageGroundFrame
+    {
+        uint64_t key = ~0ull;
+        bool drawn = false, leftOut = false;
+        ps2x::native::StageGroundFog fog;
+        std::vector<GSNativeDraw> draws;
+        // DW5XL-DEBUG issue 133 criterion 5: the frame's game ground triangles (into the template's buffer), compared
+        // with ours when the frame ends
+        std::vector<std::array<GSVertex, 3>> game;
+        GSDrawState state{};
+        float za = 0.0f, zb = 0.0f;
+        uint64_t frames = 0;
+    } stageGroundFrame;
+    static bool stageGroundCompare()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_STAGE_GROUND_COMPARE"); return v && *v && *v != '0'; }();
+        return on;
+    }
+    void stageGroundCompareFrame()   // DW5XL-DEBUG issue 133
+    {
+        auto &f = stageGroundFrame;
+        auto &n = ps2x::native::counters();
+        if (f.drawn && !f.game.empty() && !f.draws.empty() && f.frames++ % 10 == 0)
+        {
+            ps2x::native::StageGroundCompare r;
+            static const char *dumpDir = std::getenv("PS2X_STAGE_GROUND_COMPARE_DUMP");   // a folder for the pictures
+            const uint64_t next = n.stageGroundCompared.load() + 1;
+            const bool dump = dumpDir && *dumpDir && (next <= 20 || next % 50 == 0);
+            std::vector<uint8_t> pic;
+            int pw = 0, ph = 0;
+            ps2x::native::compareStageGround(f.game, f.draws, f.state, f.za, f.zb, r, dump ? &pic : nullptr, &pw, &ph);
+            if (dump && pw > 0)
+            {
+                char path[1024];
+                std::snprintf(path, sizeof(path), "%s/compare_%04llu.ppm", dumpDir, (unsigned long long)next);
+                if (FILE *fp = std::fopen(path, "wb"))
+                {
+                    std::fprintf(fp, "P6\n%d %d\n255\n", pw, ph);
+                    std::fwrite(pic.data(), 1, pic.size(), fp);
+                    std::fclose(fp);
+                }
+            }
+            ++n.stageGroundCompared;
+            n.stageGroundGamePixels += r.gamePixels;
+            n.stageGroundCovered += r.covered;
+            n.stageGroundDepthOk += r.depthOk;
+            const uint64_t c = n.stageGroundCompared.load();
+            if (c <= 20 || c % 50 == 0)
+                std::fprintf(stderr, "[stage:compare] frame %llu: game %llu px, covered %.3f %%, depth within 0.5 %% %.3f %%, worst %.2f %%\n",
+                             (unsigned long long)c, (unsigned long long)r.gamePixels,
+                             r.gamePixels ? 100.0 * double(r.covered) / double(r.gamePixels) : 0.0,
+                             r.covered ? 100.0 * double(r.depthOk) / double(r.covered) : 0.0, 100.0 * r.worstRel);
+        }
+        f.game.clear();
+    }
+    bool stageGroundTakes(const GSNativeDraw &draw)
+    {
+        // only the near layer's ground patches (layouts 1-4): the far view's terrain (layout 0, its own projection, drawn
+        // before the game's depth reset) stays the game's
+        if (!draw.mesh || draw.mesh->kind != ps2x::native::Kind::Terrain || draw.mesh->groundLayout == 0 ||
+            !ps2x::native::Scene::stageGroundFull())
+            return false;
+        const auto ground = ps2x::native::stageGround();
+        if (!ground)
+            return false;
+        if (draw.compact)   // issue 135 step 3: this reads whole triangles
+        {
+            GSNativeDraw whole = draw;
+            whole.expand();
+            return whole.triangles.empty() ? false : stageGroundTakes(whole);
+        }
+        auto &f = stageGroundFrame;
+        auto &n = ps2x::native::counters();
+        const uint64_t ends = ps2x::native::gameFramesEnded();
+        const uint64_t key = ends ? ends : (draw.mesh->field | 1ull << 63);
+        if (key != f.key)
+        {
+            if (f.leftOut && !f.drawn) ++n.stageGroundNoTemplate;
+            if (stageGroundCompare()) stageGroundCompareFrame();
+            f.key = key;
+            f.drawn = f.leftOut = false;
+        }
+        {   // DW5XL-DEBUG issue 133: PS2X_STAGE_GROUND_TRACE=N: every ground draw of game frames N and N+1 (counted from the
+            // first frame with a known ground), to see the frame's layers
+            static const long traceFrame = [] { const char *v = std::getenv("PS2X_STAGE_GROUND_TRACE"); return v ? std::atol(v) : 0L; }();
+            static uint64_t firstKey = 0;
+            if (!firstKey) firstKey = key;
+            const long index = long(key - firstKey);
+            if (traceFrame > 0 && index >= traceFrame && index < traceFrame + 2)
+            {
+                const auto &st = draw.triangles.front().state;
+                const auto &cam = draw.mesh->camera;
+                std::fprintf(stderr, "[stage:trace] frame %ld seq %u layout %u tris %zu cam fx %.1f fy %.1f cx %.1f cy %.1f za %.2f zb %.0f "
+                             "scissor %u-%u x %u-%u ofs %u,%u fbp %u zbp %u test %llx fge %d fog %u template %d\n",
+                             index, draw.mesh->sequence, unsigned(draw.mesh->groundLayout), draw.triangles.size(), cam.fx, cam.fy,
+                             cam.cx, cam.cy, cam.za, cam.zb, st.context.scissor.x0, st.context.scissor.x1, st.context.scissor.y0,
+                             st.context.scissor.y1, st.context.xyoffset.ofx / 16u, st.context.xyoffset.ofy / 16u, st.context.frame.fbp,
+                             st.context.zbuf.zbp, (unsigned long long)st.context.test, int(st.prim.fge),
+                             unsigned(draw.triangles.front().vertices[0].fog),
+                             int(!f.drawn && (draw.mesh->groundLayout == 1 || draw.mesh->groundLayout == 2)));
+            }
+        }
+        f.leftOut = true;
+        ++n.stageGroundLeftOut;
+        {   // DW5XL-DEBUG issue 133 (cost): what the game's ground would have covered
+            double area = 0.0;
+            for (const GSPrimitiveBatch &t : draw.triangles) area += ps2x::native::triangleScreenArea(t.state, t.vertices.data());
+            n.stageGroundGameArea += uint64_t(area);
+        }
+        if (stageGroundCompare())   // DW5XL-DEBUG issue 133: the game's ground into the same buffer, for the comparison
+            for (const GSPrimitiveBatch &t : draw.triangles)
+                if (t.state.context.frame.fbp == draw.triangles.front().state.context.frame.fbp)
+                    f.game.push_back(t.vertices);
+        if (!f.drawn && (draw.mesh->groundLayout == 1 || draw.mesh->groundLayout == 2))
+        {
+            f.drawn = true;
+            ps2x::native::StageGroundStats st;
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool built = ps2x::native::buildStageGroundDraws(*ground, draw, f.fog, f.draws, st);
+            f.state = draw.triangles.front().state;
+            f.za = draw.mesh->camera.za;
+            f.zb = draw.mesh->camera.zb;
+            n.stageGroundBuildNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            for (int k = 0; k < 3; ++k) n.stageGroundArea[k] += uint64_t(st.area[k]);
+            if (built)
+            {
+                ++n.stageGroundFrames;
+                n.stageGroundChunks += st.chunks;
+                n.stageGroundTriangles += st.triangles;
+                for (const GSNativeDraw &d : f.draws)
+                    addNative(d);
+            }
+        }
+        return true;
+    }
     bool submitNative(const GSNativeDraw &draw)
     {
-        using Add = ps2x::gs::NativeRenderer::Add;
         ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
         if (!nativeReady()) return false;
+        if (stageGroundTakes(draw)) return true;
+        return addNative(draw);
+    }
+    bool addNative(const GSNativeDraw &draw)
+    {
+        using Add = ps2x::gs::NativeRenderer::Add;
         Add r = native->add(draw, textures.get());
         for (int retry = 0; r == Add::Flush && retry < 4; ++retry)   // (a draw can need the queue drawn, then a
         {                                                             // picture written back)
@@ -466,7 +621,7 @@ struct GSVulkanBackend::Impl
         }
         if (r != Add::Ok) return false;
         ++ps2x::native::counters().accepted;   // DW5XL-DEBUG issue 101
-        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(draw.triangles.front().state); }
+        if (textures) { ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::TexMemory); textures->memory().noteDraw(draw.firstState()); }
         nativeStats();
         return true;
     }
@@ -623,27 +778,42 @@ void GSVulkanBackend::SetPlainRuns(bool on)
 }
 uint64_t GSVulkanBackend::NativeDrawCount() const
 {
-    std::unique_lock lock(m_impl->mutex);
+    auto lock = m_impl->lockPlain();
     m_impl->handOverPlain();
     return m_impl->native ? m_impl->native->stats().draws : 0u;
 }
+void GSVulkanBackend::BeginCalls()
+{
+    m_impl->mutex.lock();
+    Util::register_thread_index(0);
+    ps2x::vkpipe::markRendererThread();
+    m_impl->callsHolder.store(std::this_thread::get_id(), std::memory_order_relaxed);
+}
+void GSVulkanBackend::EndCalls()
+{
+    m_impl->callsHolder.store(std::thread::id{}, std::memory_order_relaxed);
+    m_impl->mutex.unlock();
+}
 bool GSVulkanBackend::SubmitNative(const GSNativeDraw &draw)
 {
-    std::unique_lock lock(m_impl->mutex);   // not access(): that would draw the queue on every batch
-    Util::register_thread_index(0);
-    ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
+    auto lock = m_impl->lockPlain();   // not access(): that would draw the queue on every batch
+    if (lock.owns_lock())
+    {
+        Util::register_thread_index(0);
+        ps2x::vkpipe::markRendererThread();   // issue 103 (A4): pipelines built here count for the renderer
+    }
     m_impl->handOverPlain();   // issue 109 step 4b
     return m_impl->submitNative(draw);
 }
 void GSVulkanBackend::BeginCollectedFrame(const GSGameFrame &frame, const std::vector<const GSNativeDraw *> &meshes)
 {
-    std::unique_lock lock(m_impl->mutex);
+    auto lock = m_impl->lockPlain();
     m_impl->handOverPlain();   // issue 109 step 4b
     if (m_impl->native) m_impl->native->beginCollectedFrame(frame, meshes);
 }
 void GSVulkanBackend::EndCollectedFrame()
 {
-    std::unique_lock lock(m_impl->mutex);
+    auto lock = m_impl->lockPlain();
     m_impl->handOverPlain();   // issue 109 step 4b
     if (m_impl->native) m_impl->native->endCollectedFrame();
 }

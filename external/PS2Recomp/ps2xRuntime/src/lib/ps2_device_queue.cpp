@@ -165,7 +165,10 @@ namespace ps2x::device
                 std::atomic<bool> paused{false};
             };
             Channel gifControl, vifControl;
-            std::atomic<uint64_t> vuEpoch{0};
+            // On a cache line of its own (issue 135 step 8a): the VU1 thread reads it at every program run, and the
+            // channels' counters beside it are written by the game's thread at every transfer.
+            struct alignas(64) VuEpoch : std::atomic<uint64_t> { using std::atomic<uint64_t>::atomic; } vuEpoch{0};
+            alignas(64) char afterVuEpoch = 0;
 
             Channel *channel(uint32_t base)
             {

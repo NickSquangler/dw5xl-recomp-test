@@ -78,6 +78,7 @@ add_executable(dw5xl
     src/dw5xl_main_menu.cpp
     src/dw5xl_region.cpp
     src/dw5xl_native_decoders.cpp
+    src/dw5xl_stage_ground.cpp
     setup/wizard_console.cpp
 )
 target_include_directories(dw5xl PRIVATE "${DW5XL_GENERATED_DIR}" "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
@@ -105,7 +106,7 @@ set_target_properties(dw5xl PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 64)
 if(DW5XL_BATCHED)
     set_target_properties(dw5xl PROPERTIES UNITY_BUILD OFF)
 endif()
-set_source_files_properties(src/dw5xl_allocators.cpp src/dw5xl_pad2.cpp src/dw5xl_images.cpp src/ipu_idec.cpp src/dw5xl_overlays.cpp src/dw5xl_install.cpp src/dw5xl_load_original.cpp src/dw5xl_widescreen.cpp src/dw5xl_player_speed.cpp src/dw5xl_draw_distance.cpp src/dw5xl_camera_orbit.cpp src/dw5xl_pc_settings.cpp src/dw5xl_main_menu.cpp src/dw5xl_region.cpp src/dw5xl_native_decoders.cpp setup/wizard_console.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(src/dw5xl_allocators.cpp src/dw5xl_pad2.cpp src/dw5xl_images.cpp src/ipu_idec.cpp src/dw5xl_overlays.cpp src/dw5xl_install.cpp src/dw5xl_load_original.cpp src/dw5xl_widescreen.cpp src/dw5xl_player_speed.cpp src/dw5xl_draw_distance.cpp src/dw5xl_camera_orbit.cpp src/dw5xl_pc_settings.cpp src/dw5xl_main_menu.cpp src/dw5xl_region.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp setup/wizard_console.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
 # Lifted VU1 microprograms are translated from the game's own microcode (dw5xl_vu1lift, run by the launcher or
 # tools/regen.sh) into the ignored recomp/dw5xl/vu1/ folder. Game-derived: never committed. Without it,
 # VU1 microcode runs in the interpreter.
@@ -330,6 +331,10 @@ if(DW5XL_BUILD_TESTS)
     target_link_libraries(dw5xl_camera_orbit_test PRIVATE ps2_runtime)
     target_include_directories(dw5xl_camera_orbit_test PRIVATE src)
     add_test(NAME camera_orbit COMMAND dw5xl_camera_orbit_test)
+    add_executable(dw5xl_stage_ground_test tests/stage_ground_test.cpp src/dw5xl_stage_ground.cpp)
+    target_link_libraries(dw5xl_stage_ground_test PRIVATE ps2_runtime)   # issue 133 M2: the runtime's ground draws
+    target_include_directories(dw5xl_stage_ground_test PRIVATE src)
+    add_test(NAME stage_ground COMMAND dw5xl_stage_ground_test)
     add_executable(dw5xl_overlay_dispatch_test tests/overlay_dispatch_test.cpp)
     target_link_libraries(dw5xl_overlay_dispatch_test PRIVATE ps2_runtime)
     target_compile_options(dw5xl_overlay_dispatch_test PRIVATE ${DW5XL_ARCH_FLAGS})
@@ -354,6 +359,12 @@ if(DW5XL_BUILD_TESTS)
     target_include_directories(dw5xl_shadow_angle_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
     target_link_libraries(dw5xl_shadow_angle_test PRIVATE Threads::Threads)
     add_test(NAME shadow_angle COMMAND dw5xl_shadow_angle_test)
+    # issue 123 step 0: the range census (static pieces placed in the world, remembered, counted near the camera)
+    add_executable(dw5xl_range_census_test tests/range_census_test.cpp
+        "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs/gs_native_range.cpp"
+        "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs/gs_native_world.cpp")
+    target_include_directories(dw5xl_range_census_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
+    add_test(NAME range_census COMMAND dw5xl_range_census_test)
     # issue 128 step 3: the GS worker never waits on a fence the window thread is waiting on
     add_executable(dw5xl_fence_poll_test tests/fence_poll_test.cpp)
     target_include_directories(dw5xl_fence_poll_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
@@ -492,6 +503,11 @@ if(DW5XL_BUILD_TESTS)
         target_link_libraries(dw5xl_texture_pack_test PRIVATE ps2_runtime)
         target_include_directories(dw5xl_texture_pack_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs")
         add_test(NAME texture_pack COMMAND dw5xl_texture_pack_test)
+        # issue 122: the pack flames' recipes (flames.txt), records and heights; no mod files
+        add_executable(dw5xl_pack_flames_test tests/pack_flames_test.cpp tests/empty_function_table.cpp)
+        target_link_libraries(dw5xl_pack_flames_test PRIVATE ps2_runtime)
+        target_include_directories(dw5xl_pack_flames_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib/gs")
+        add_test(NAME pack_flames COMMAND dw5xl_pack_flames_test)
         # issue 109 step 4a: the texture replacer's memory copy after uploads, every format, whole and in pieces
         add_executable(dw5xl_texture_shadow_upload_test tests/texture_shadow_upload_test.cpp tests/empty_function_table.cpp)
         target_link_libraries(dw5xl_texture_shadow_upload_test PRIVATE ps2_runtime parallel-gs)
@@ -673,7 +689,7 @@ if(DW5XL_BUILD_TESTS)
     endif()
 
     # Issue 103 step 5: VU1 runs skipped for natively drawn batches (runtime path, DW5's character builder); no game data
-    add_executable(dw5xl_vu1_skip_test tests/vu1_skip_test.cpp src/dw5xl_native_decoders.cpp)
+    add_executable(dw5xl_vu1_skip_test tests/vu1_skip_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp)
     target_link_libraries(dw5xl_vu1_skip_test PRIVATE ps2_runtime)
     target_include_directories(dw5xl_vu1_skip_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -681,8 +697,25 @@ if(DW5XL_BUILD_TESTS)
     add_test(NAME vu1_skip_native COMMAND dw5xl_vu1_skip_test)
     set_tests_properties(vu1_skip_native PROPERTIES TIMEOUT 30)
 
+    # Issue 135 step 0: the character packet's values made without a packet, against the builder; no game data
+    add_executable(dw5xl_mesh_direct_test tests/mesh_direct_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp)
+    target_link_libraries(dw5xl_mesh_direct_test PRIVATE ps2_runtime)
+    target_include_directories(dw5xl_mesh_direct_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(dw5xl_mesh_direct_test PRIVATE ${DW5XL_ARCH_FLAGS})
+    add_test(NAME mesh_direct COMMAND dw5xl_mesh_direct_test)
+    set_tests_properties(mesh_direct PROPERTIES TIMEOUT 60)
+
+    # Issue 135 step 7: the render stream hands the backend the same calls in the same order; no game data
+    add_executable(dw5xl_render_stream_test tests/render_stream_test.cpp)
+    target_link_libraries(dw5xl_render_stream_test PRIVATE ps2_runtime)
+    target_include_directories(dw5xl_render_stream_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include")
+    target_compile_options(dw5xl_render_stream_test PRIVATE ${DW5XL_ARCH_FLAGS})
+    add_test(NAME render_stream COMMAND dw5xl_render_stream_test)
+    set_tests_properties(render_stream PROPERTIES TIMEOUT 60)
+
     if(EXISTS "${DW5XL_VU1_LIFTED_SRC}")
-        add_executable(dw5xl_vu1_lift_test tests/vu1_lift_test.cpp src/dw5xl_native_decoders.cpp ${DW5XL_VU1_LIFTED_SOURCES})
+        add_executable(dw5xl_vu1_lift_test tests/vu1_lift_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp ${DW5XL_VU1_LIFTED_SOURCES})
         target_link_libraries(dw5xl_vu1_lift_test PRIVATE ps2_runtime dw5xl_setup_core)
         target_include_directories(dw5xl_vu1_lift_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
             "${CMAKE_CURRENT_SOURCE_DIR}")

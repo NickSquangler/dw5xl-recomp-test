@@ -2073,11 +2073,331 @@ void GS::vertexKick(bool drawing)
     }
 }
 
+bool GS::nativeMeshDirect(GSNativeDraw &draw, const uint8_t *header, uint32_t sizeBytes)
+{
+    const ps2x::native::Batch &mesh = *draw.mesh;
+    const size_t count = mesh.sent.size();
+    // anything that looks at single register writes or kicks keeps the packet path
+    static const bool s_traced = [] {
+        const char *a = std::getenv("PS2X_VBL_DRAW_TRACE"), *b = std::getenv("PS2X_GIF_PARSE_TRACE");
+        return (a && *a && *a != '0') || b != nullptr;
+    }();
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    // DW5XL-DEBUG issue 135: why a run kept the packet path (counted; the first headers of each reason printed)
+    const auto no = [&](int why) {
+        static std::atomic<uint32_t> s_seen[8] = {};
+        if (s_seen[why & 7].fetch_add(1u, std::memory_order_relaxed) < 3u && header && sizeBytes == 64u)
+            std::fprintf(stderr, "[native:direct] packet made, why=%d vertices=%zu header=%016llx %016llx | %016llx %016llx | %016llx %016llx | %016llx %016llx\n",
+                         why, count, (unsigned long long)loadLE64(header), (unsigned long long)loadLE64(header + 8),
+                         (unsigned long long)loadLE64(header + 16), (unsigned long long)loadLE64(header + 24),
+                         (unsigned long long)loadLE64(header + 32), (unsigned long long)loadLE64(header + 40),
+                         (unsigned long long)loadLE64(header + 48), (unsigned long long)loadLE64(header + 56));
+        return false;
+    };
+    if (!header || sizeBytes != 64u || count == 0u || count > 0x7FFFu || count != mesh.vertices.size() || !m_backend ||
+        !m_debugHistoryPaused || s_traced || GSTrace::enabled())
+        return no(0);
+    if (mesh.gsVertices.size() != count)   // not a shape prepareSent takes (or not prepared)
+        return no(6);
+    // The header this handles (the character program's): a PACKED tag with two A+D writes that are not vertex
+    // registers, then the vertex tag: PACKED ST, RGBAQ, XYZF2, one loop per vertex, PRIM in the tag, a triangle strip
+    // or separate triangles.
+    const uint64_t t0lo = loadLE64(header), t0hi = loadLE64(header + 8);
+    const uint64_t t1lo = loadLE64(header + 48), t1hi = loadLE64(header + 56);
+    const auto vertexRegister = [](uint64_t address) { const uint8_t a = uint8_t(address); return a <= 0x05u || a == 0x0Cu || a == 0x0Du; };
+    if ((t0lo & 0x7FFFu) != 2u || ((t0lo >> 58) & 3u) != GIF_FMT_PACKED || ((t0lo >> 60) & 0xFu) != 1u || (t0hi & 0xFu) != 0xEu ||
+        vertexRegister(loadLE64(header + 24)) || vertexRegister(loadLE64(header + 40)))
+        return no(1);
+    if ((t1lo & 0x7FFFu) != count)
+        return no(2);
+    if (((t1lo >> 58) & 3u) != GIF_FMT_PACKED || ((t1lo >> 60) & 0xFu) != 3u || (t1hi & 0xFFFu) != 0x412u)
+        return no(3);
+    const uint64_t primType = (t1lo >> 47) & 7u;   // the character program sends strips and separate triangles
+    if (((t1lo >> 46) & 1u) == 0u || (primType != uint64_t(GS_PRIM_TRISTRIP) && primType != uint64_t(GS_PRIM_TRIANGLE)))
+        return no(4);
+    const bool strip = primType == uint64_t(GS_PRIM_TRISTRIP);
+    const int path = g_gifArbiterCurrentPath;   // a PATH1 packet (XGKICK), with PATH1's GIF tag state
+    g_gifArbiterCurrentPath = 1;
+    if (gifPathMidTag())
+    {
+        g_gifArbiterCurrentPath = path;
+        return no(5);
+    }
+    {
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeDecode);   // DW5XL-DEBUG issue 109
+        const auto decodeStart = ps2x::waittimes::fastNow();   // DW5XL-DEBUG issue 128 step 0: by kind
+        processGIFPacket(header, 48u);   // the first tag and its two register writes, as sent
+        // the vertex tag, as processGIFPacket takes a tag
+        GifPathResumeState &st = gifPathState();
+        m_curQ = 1.0f;
+        st.flg = GIF_FMT_PACKED;
+        st.nreg = 3;
+        writeRegisterUnlocked(GS_REG_PRIM, (t1lo >> 47) & 0x7FF);
+        st.regs[0] = 0x2;
+        st.regs[1] = 0x1;
+        st.regs[2] = 0x4;
+        st.consumed = uint32_t(count) * 3u;   // as after the tag's last register
+        st.remaining = 0;
+        st.reglistPad = false;
+        // One state for the whole run (nothing between its vertices writes a register that a draw reads). Second
+        // half: the draw goes on in the compact form: this state, and the vertices and triangles the VU1 thread made
+        // (Batch::gsVertices, gsTriangles); nothing is copied per triangle here.
+        GSPrimitiveBatch proto;
+        std::memset(static_cast<void *>(&proto), 0, sizeof(proto));   // (step 2: equal states compare equal byte for byte)
+        fillDrawBatch(proto, 3);
+        draw.compact = true;
+        draw.oneState = true;
+        draw.state = proto.state;
+        draw.u = m_curU;
+        draw.v = m_curV;
+        if (mesh.drawTarget && mesh.drawVertices.size() == count)   // step 5a
+        {
+            draw.hasBound = true;
+            draw.boundBad = mesh.drawBad;
+            for (int k = 0; k < 2; ++k) { draw.boundLo[k] = mesh.drawLo[k]; draw.boundHi[k] = mesh.drawHi[k]; }
+        }
+        const auto queued = [&](size_t i) {
+            GSVertex vtx = mesh.gsVertices[i];
+            vtx.u = m_curU;
+            vtx.v = m_curV;
+            return vtx;
+        };
+        // what a draw leaves behind, as vertexKick does per triangle: the field a picture is drawn for (it depends on
+        // a triangle's first vertex only when the draw copies a picture) and the count of writes into shown pages
+        const size_t tris = mesh.gsTriangles.size();
+        const GSContext &ctx = proto.state.context;
+        const bool readsOwnTarget = proto.state.prim.tme && ctx.tex0.tbp0 % 32u == 0u && ctx.tex0.tbp0 / 32u == (ctx.frame.fbp & 0x1FFu);
+        for (size_t t = readsOwnTarget ? 0u : (tris ? tris - 1u : 0u); t < tris; ++t)
+        {
+            for (size_t k = 0; k < 3u; ++k)
+                proto.vertices[k] = queued(mesh.gsTriangles[t][k]);
+            updatePreferredDisplaySourceForDraw(proto);
+            noteDrawWriteUnlocked(ctx, &proto);
+            if (!readsOwnTarget && m_drawOverlap.overlaps)
+                m_displayWritesSinceRead += static_cast<decltype(m_displayWritesSinceRead)>(tris - 1u);
+        }
+        // the vertex queue as the run's last vertices leave it (the PRIM write emptied it)
+        const size_t whole = strip ? count : count - count % 3u;
+        const size_t start = whole >= 3u ? (strip ? count - 3u : whole - 3u) : 0u;
+        m_vtxIndex += static_cast<decltype(m_vtxIndex)>(start);
+        for (size_t i = start; i < count; ++i)
+        {
+            m_vtxQueue[m_vtxCount % kMaxVerts] = queued(i);
+            ++m_vtxCount;
+            ++m_vtxIndex;
+            if (m_vtxCount < 3)
+                continue;
+            if (!strip)   // separate triangles: the next one starts empty
+            {
+                m_vtxCount = 0;
+                continue;
+            }
+            m_vtxQueue[0] = m_vtxQueue[1];
+            m_vtxQueue[1] = m_vtxQueue[2];
+            m_vtxCount = 2;
+        }
+        // the registers the last vertex leaves set
+        const GSVertex &last = mesh.gsVertices[count - 1u];
+        m_curR = last.r;
+        m_curG = last.g;
+        m_curB = last.b;
+        m_curA = last.a;
+        m_curS = last.s;
+        m_curT = last.t;
+        m_curQ = last.q;
+        m_nativeKick = static_cast<uint16_t>(count);
+        ps2x::waittimes::addDecode(unsigned(mesh.kind),
+                                   uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::waittimes::fastNow() - decodeStart).count()));
+    }
+    g_gifArbiterCurrentPath = path;
+    return true;
+}
+
+// Issue 135 step 3: a run whose packet the VU1 thread read (Batch::segments: A+D tags and PACKED ST/RGBAQ/XYZF2 vertex
+// tags): the A+D tags are processed as sent, each vertex tag is taken as processGIFPacket would leave it, and each
+// run of vertex tags with one GS state goes on as one compact draw of the mesh's part. false: nothing was done (the
+// caller reads the packet as before).
+bool GS::nativeMeshSegments(const std::shared_ptr<const ps2x::native::Batch> &meshPtr)
+{
+    const ps2x::native::Batch &mesh = *meshPtr;
+    static const bool s_traced = [] {
+        const char *a = std::getenv("PS2X_VBL_DRAW_TRACE"), *b = std::getenv("PS2X_GIF_PARSE_TRACE");
+        return (a && *a && *a != '0') || b != nullptr;
+    }();
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (mesh.segments.empty() || mesh.gsVertices.size() != mesh.vertices.size() || !m_backend || !m_debugHistoryPaused || s_traced ||
+        GSTrace::enabled())
+        return false;
+    const int path = g_gifArbiterCurrentPath;   // a PATH1 packet (XGKICK), with PATH1's GIF tag state
+    g_gifArbiterCurrentPath = 1;
+    if (gifPathMidTag())
+    {
+        g_gifArbiterCurrentPath = path;
+        return false;
+    }
+    auto &counters = ps2x::native::counters();
+    {
+        ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeDecode);   // DW5XL-DEBUG issue 109
+        const auto decodeStart = ps2x::waittimes::fastNow();
+        const uint8_t *packet = mesh.packet.data();
+        GSNativeDraw cur;
+        bool have = false;
+        const auto submit = [&] {
+            if (!have) return;
+            have = false;
+            if (cur.triCount == 0u) return;
+            ++counters.meshSegmentDraws;
+            if (!m_backend->SubmitNative(cur))
+            {
+                cur.expand();
+                for (const GSPrimitiveBatch &batch : cur.triangles)
+                    m_backend->Submit(batch);
+            }
+        };
+        for (const ps2x::native::Batch::Segment &seg : mesh.segments)
+        {
+            if (seg.tag > seg.prefix)
+            {
+                submit();   // (register writes may reach the backend: after the draws before them)
+                processGIFPacket(packet + seg.prefix, seg.tag - seg.prefix);
+            }
+            const uint64_t tlo = loadLE64(packet + seg.tag);
+            const size_t count = seg.vertices;
+            const bool strip = ((tlo >> 47) & 7u) == uint64_t(GS_PRIM_TRISTRIP);
+            GifPathResumeState &st = gifPathState();
+            m_curQ = 1.0f;
+            st.flg = GIF_FMT_PACKED;
+            st.nreg = 3;
+            writeRegisterUnlocked(GS_REG_PRIM, (tlo >> 47) & 0x7FF);
+            st.regs[0] = 0x2;
+            st.regs[1] = 0x1;
+            st.regs[2] = 0x4;
+            st.consumed = uint32_t(count) * 3u;   // as after the tag's last register
+            st.remaining = 0;
+            st.reglistPad = false;
+            GSPrimitiveBatch proto;
+            std::memset(static_cast<void *>(&proto), 0, sizeof(proto));
+            fillDrawBatch(proto, 3);
+            if (have && cur.u == m_curU && cur.v == m_curV && std::memcmp(&cur.state, &proto.state, sizeof(proto.state)) == 0)
+            {
+                cur.triCount += seg.triangles;
+                cur.vtxCount += seg.vertices;
+                cur.boundBad = cur.boundBad || seg.bad;
+                for (int k = 0; k < 2; ++k)
+                {
+                    cur.boundLo[k] = std::min(cur.boundLo[k], seg.lo[k]);
+                    cur.boundHi[k] = std::max(cur.boundHi[k], seg.hi[k]);
+                }
+            }
+            else
+            {
+                submit();
+                cur = GSNativeDraw{};
+                cur.mesh = meshPtr;
+                cur.compact = true;
+                cur.oneState = true;
+                cur.state = proto.state;
+                cur.u = m_curU;
+                cur.v = m_curV;
+                cur.triFirst = seg.firstTriangle;
+                cur.triCount = seg.triangles;
+                cur.vtxFirst = seg.firstVertex;
+                cur.vtxCount = seg.vertices;
+                cur.hasBound = mesh.drawTarget != 0u && mesh.drawVertices.size() == mesh.vertices.size();   // step 5a
+                cur.boundBad = seg.bad;
+                for (int k = 0; k < 2; ++k) { cur.boundLo[k] = seg.lo[k]; cur.boundHi[k] = seg.hi[k]; }
+                have = true;
+            }
+            const auto queued = [&](size_t i) {
+                GSVertex vtx = mesh.gsVertices[i];
+                vtx.u = m_curU;
+                vtx.v = m_curV;
+                return vtx;
+            };
+            // what a draw leaves behind, as vertexKick does per triangle (see nativeMeshDirect)
+            const size_t tris = seg.triangles;
+            const GSContext &ctx = proto.state.context;
+            const bool readsOwnTarget = proto.state.prim.tme && ctx.tex0.tbp0 % 32u == 0u && ctx.tex0.tbp0 / 32u == (ctx.frame.fbp & 0x1FFu);
+            for (size_t t = readsOwnTarget ? 0u : (tris ? tris - 1u : 0u); t < tris; ++t)
+            {
+                for (size_t k = 0; k < 3u; ++k)
+                    proto.vertices[k] = queued(mesh.gsTriangles[seg.firstTriangle + t][k]);
+                updatePreferredDisplaySourceForDraw(proto);
+                noteDrawWriteUnlocked(ctx, &proto);
+                if (!readsOwnTarget && m_drawOverlap.overlaps)
+                    m_displayWritesSinceRead += static_cast<decltype(m_displayWritesSinceRead)>(tris - 1u);
+            }
+            // the vertex queue as the tag's last vertices leave it (the PRIM write emptied it)
+            const size_t whole = strip ? count : count - count % 3u;
+            const size_t start = whole >= 3u ? (strip ? count - 3u : whole - 3u) : 0u;
+            m_vtxIndex += static_cast<decltype(m_vtxIndex)>(start);
+            for (size_t i = start; i < count; ++i)
+            {
+                m_vtxQueue[m_vtxCount % kMaxVerts] = queued(seg.firstVertex + i);
+                ++m_vtxCount;
+                ++m_vtxIndex;
+                if (m_vtxCount < 3)
+                    continue;
+                if (!strip)
+                {
+                    m_vtxCount = 0;
+                    continue;
+                }
+                m_vtxQueue[0] = m_vtxQueue[1];
+                m_vtxQueue[1] = m_vtxQueue[2];
+                m_vtxCount = 2;
+            }
+            const GSVertex &last = mesh.gsVertices[seg.firstVertex + count - 1u];
+            m_curR = last.r;
+            m_curG = last.g;
+            m_curB = last.b;
+            m_curA = last.a;
+            m_curS = last.s;
+            m_curT = last.t;
+            m_curQ = last.q;
+        }
+        submit();
+        m_nativeKick = static_cast<uint16_t>(mesh.vertices.size());
+        ps2x::waittimes::addDecode(unsigned(mesh.kind),
+                                   uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::waittimes::fastNow() - decodeStart).count()));
+    }
+    g_gifArbiterCurrentPath = path;
+    ++counters.packets;
+    return true;
+}
+
 void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
                                 std::shared_ptr<const ps2x::native::Batch> mesh)
 {
+    if (mesh && !mesh->segments.empty())   // issue 135 step 3: its packet was read on the VU1 thread
+    {
+        if (nativeMeshSegments(mesh))
+        {
+            ++ps2x::native::counters().meshSegments;
+            return;
+        }
+        ++ps2x::native::counters().meshSegmentsFallback;
+        data = mesh->packet.data();
+        sizeBytes = uint32_t(mesh->packet.size());
+    }
     GSNativeDraw draw;
     draw.mesh = std::move(mesh);
+    // Issue 135 step 1: a batch with its packet's values and no packet (`data` is its 4 header qwords)
+    bool direct = false;
+    thread_local std::vector<uint8_t> made;
+    if (draw.mesh && !draw.mesh->sent.empty())
+    {
+        direct = nativeMeshDirect(draw, data, sizeBytes);
+        ++(direct ? ps2x::native::counters().meshDirect : ps2x::native::counters().meshDirectFallback);
+        if (!direct)
+        {
+            ps2x::native::sentPacket(*draw.mesh, made);
+            data = made.data();
+            sizeBytes = uint32_t(made.size());
+        }
+    }
+    if (!direct)
+    {
     if (draw.mesh)   // issue 128 step 2: at most one triangle per kick
     {
         draw.triangles.reserve(draw.mesh->vertices.size());
@@ -2092,19 +2412,30 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
     g_gifArbiterCurrentPath = 1;
     {
         ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeDecode);   // DW5XL-DEBUG issue 109
-        const auto decodeStart = std::chrono::steady_clock::now();   // DW5XL-DEBUG issue 128 step 0: by kind
+        const auto decodeStart = ps2x::waittimes::fastNow();   // DW5XL-DEBUG issue 128 step 0: by kind
         processGIFPacket(data, sizeBytes);
         ps2x::waittimes::addDecode(draw.mesh ? unsigned(draw.mesh->kind) : 7u,
-                                   uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - decodeStart).count()));
+                                   uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::waittimes::fastNow() - decodeStart).count()));
     }
     g_gifArbiterCurrentPath = path;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_nativeCapture = nullptr;
     auto &counters = ps2x::native::counters();   // DW5XL-DEBUG issue 101
     ++counters.packets;
-    if (!m_backend || draw.triangles.empty())
+    if (!m_backend || draw.triangleCount() == 0u)
     {
         ++counters.noTriangles;
+        return;
+    }
+    if (draw.compact)   // issue 135: one state, one kick per mesh vertex (checked by nativeMeshDirect)
+    {
+        if (!m_backend->SubmitNative(draw))
+        {
+            draw.expand();
+            for (const GSPrimitiveBatch &batch : draw.triangles)
+                m_backend->Submit(batch);
+        }
         return;
     }
     // The packet's vertices must be the mesh's, one kick each; anything else stays on the PS2 path.
@@ -2174,6 +2505,12 @@ void GS::endGameFrame(const GSGameFrame &frame)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_pictureTargetAtRecord = m_pictureTarget;   // issue 103 A1: what the frame queue's renderer has at this record
     if (m_backend) m_backend->EndGameFrame(frame);
+}
+
+void GS::frameCamera(const GSGameFrame &camera)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_backend) m_backend->FrameCamera(camera);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)

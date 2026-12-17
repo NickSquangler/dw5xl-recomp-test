@@ -406,7 +406,10 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_trace.cpp
     src/lib/gs/gs_record.cpp
     src/lib/gs/gs_frame_queue.cpp
+    src/lib/gs/gs_render_stream.cpp
     src/lib/gs/gs_native_shadows.cpp
+    src/lib/gs/gs_native_range.cpp   # issue 123 step 0
+    src/lib/gs/gs_native_world.cpp   # issue 123 steps 2-3
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_device_queue.cpp
@@ -428,6 +431,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu1_lift.cpp
     src/lib/native/native_scene.cpp
+    src/lib/native/native_stage_ground.cpp
     src/lib/games_database.cpp
 )
 

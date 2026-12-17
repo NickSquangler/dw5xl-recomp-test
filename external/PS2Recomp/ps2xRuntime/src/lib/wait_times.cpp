@@ -11,6 +11,25 @@ namespace
 std::array<std::atomic<uint64_t>, SiteCount> g_ns{};
 }
 
+double g_fastNsPerTick = 0.0;
+double measureFastClock()
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    // 2 ms against steady_clock (threads that race here measure the same thing twice)
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t c0 = __rdtsc();
+    auto t1 = t0;
+    while (t1 - t0 < std::chrono::milliseconds(2)) t1 = std::chrono::steady_clock::now();
+    const uint64_t c1 = __rdtsc();
+    const double k = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()) /
+                     static_cast<double>(c1 > c0 ? c1 - c0 : 1u);
+    g_fastNsPerTick = k;
+    return k;
+#else
+    return 1.0;
+#endif
+}
+
 const char *name(Site site)
 {
     static const char *const names[SiteCount] = {"eePacing", "eeIdle",   "gsIdleWait",  "deviceDrain", "gsNoWork",
@@ -54,7 +73,7 @@ uint64_t total(Phase phase)
     return phase < PhaseCount ? g_phaseNs[phase].load(std::memory_order_relaxed) : 0u;
 }
 
-PhaseScope::PhaseScope(Phase phase) : m_phase(phase), m_parent(t_current), m_start(std::chrono::steady_clock::now())
+PhaseScope::PhaseScope(Phase phase) : m_phase(phase), m_parent(t_current), m_start(fastNow())
 {
     if (m_parent)   // the outer phase stops counting while this one runs
         g_phaseNs[m_parent->m_phase].fetch_add(since(m_parent->m_start, m_start), std::memory_order_relaxed);
@@ -63,7 +82,7 @@ PhaseScope::PhaseScope(Phase phase) : m_phase(phase), m_parent(t_current), m_sta
 
 PhaseScope::~PhaseScope()
 {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = fastNow();
     g_phaseNs[m_phase].fetch_add(since(m_start, now), std::memory_order_relaxed);
     t_current = m_parent;
     if (m_parent) m_parent->m_start = now;   // and counts again from here
@@ -116,7 +135,7 @@ void addFrameStart(unsigned part, uint64_t ns)
 AddProbe::AddProbe() : m_on((t_addCounter++ % kAddSample) == 0)
 {
     g_addCalls.fetch_add(1, std::memory_order_relaxed);
-    if (m_on) m_start = std::chrono::steady_clock::now();
+    if (m_on) m_start = fastNow();
 }
 
 AddProbe::~AddProbe()
@@ -126,7 +145,7 @@ AddProbe::~AddProbe()
 
 void AddProbe::switchTo(AddStep next)
 {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = fastNow();
     g_addNs[m_step].fetch_add(since(m_start, now), std::memory_order_relaxed);
     m_start = now;
     m_step = next;

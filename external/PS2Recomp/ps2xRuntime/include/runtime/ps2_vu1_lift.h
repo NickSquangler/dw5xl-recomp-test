@@ -86,13 +86,13 @@ namespace vl
         {
             VU1Interpreter &v = vu(c);
             v.getDecodedInstructionPairForPc(vuCode, c.codeSize, memory, 0u);
-            if (!v.m_liftTimingValid)
+            if (!v.liftTimingValid())
             {
-                for (size_t i = 0; i < v.m_liftTiming.size(); ++i)
+                for (size_t i = 0; i < VU1Interpreter::kMaxDecodedPairs; ++i)
                     v.m_liftTiming[i] = VU1Interpreter::makeLiftTiming(v.m_decodedCodeCache[i]);
-                v.m_liftTimingValid = true;
+                v.setLiftTimingValid();
             }
-            c.decoded = v.m_liftTiming.data();
+            c.decoded = v.m_liftTiming;
         }
 
         // prepare() for the running program's microcode (ps2_vu1_lift.cpp).

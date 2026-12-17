@@ -6,7 +6,7 @@
 // The renderer found the effects among the frame's draws (their textures are listed in effect_lights.txt) and put
 // one record per effect after the scratch buffer's two picture-sized planes (light_count records of 20 floats):
 //   0..3   view position, radius          4..7   colour x intensity, kind (1 fire, 2 spark, 3 musou)
-//   8..11  half width, half height, seed, 1 = draw a flame volume
+//   8..11  half width, half height, seed, 1 = draw a flame volume (issue 122: 2 + type = the pack's flame, below)
 //   12..15 the volume's screen box (GS pixels)    16..19 alpha, view y of screen-down, -, -
 // Light (light_flags 1): each pixel with depth gets, per light within its radius, colour x falloff x facing; the
 // picture's colour stands for the surface's own colour (it is lit by the light in proportion). Shadows (4): a short
@@ -197,6 +197,154 @@ vec3 flame(uint i, vec3 dir, float tScene)
 	return sum * (dt / max(hw, 1.0)) * 0.9 * clamp(alpha * 1.2, 0.4, 1.0);
 }
 
+// Issue 122: the pack's flames (textures/<serial>/flames/, made by tools/inferno_flames.py from the Skyrim mod "Inferno -
+// Fire Effects Redux") in place of the noise volume: a light record with 2 + type in its float 11 (type 1 torch,
+// 2 brazier). The flame types' particle layers follow the lights in the scratch buffer: a head (layers, size factor,
+// strength, -) and 96 floats per layer (PackFlames::record, gs_pack_flames.cpp):
+//   0 type  1 texture  2 rate (1/s)  3 longest life  4 life  5 its spread  6 size  7 its spread  8 speed  9 spread
+//   10 declination  11 spread  12 planar angle  13 spread  14 emitter (1 sphere, 2 box, 3 cylinder)  15 drag
+//   16..18 emitter extent  19 gravity (up)  20 cells across  21 cells down  22..25 frames: start, its spread, frames
+//   over a life, their spread  26 fade in  27 fade out  28..31 colour keys  32..43 colours 1..3 (rgba)
+//   44..46 emissive colour  47 emissive multiple  48 soft depth  49 particle-system scale  50 size steps
+//   51 greyscale to palette (1 colour, 2 alpha)  52 the type's height at the reference scale  53 its lowest point
+//   54 frames animated (else one random cell per particle)  64..95 size over life
+// The particles keep no state: particle k of a layer is born at k / rate and its random values are hashes of the
+// fire's seed, the layer and k, so a fire looks the same in every replay and needs no tracking between frames. Each
+// is a camera-facing square in the flame's place (the pack's flame stands on the game's drawn flame's foot and is as
+// tall as it at the reference scale), its cell of the texture coloured through the gradient (as Skyrim's effect
+// shader does), added (SrcAlpha + One) and faded where it meets what is drawn (soft depth).
+layout(set = 0, binding = 13) uniform sampler2D uFlame0;
+layout(set = 0, binding = 14) uniform sampler2D uFlame1;
+layout(set = 0, binding = 15) uniform sampler2D uFlame2;
+layout(set = 0, binding = 16) uniform sampler2D uFlameGradient;
+const uint kLayerFloats = 96u, kMaxLights = 64u;
+float FT(uint k) { return uintBitsToFloat(scratch.data[registers.size.x * registers.size.y * 2u + kMaxLights * kFloats + k]); }
+float LY(uint j, uint k) { return FT(4u + j * kLayerFloats + k); }
+
+vec4 flame_texel(uint t, vec2 uv, float lod)
+{
+	if (t == 0u) return textureLod(uFlame0, uv, lod);
+	if (t == 1u) return textureLod(uFlame1, uv, lod);
+	return textureLod(uFlame2, uv, lod);
+}
+vec2 flame_texture_size(uint t)
+{
+	return vec2(t == 0u ? textureSize(uFlame0, 0) : t == 1u ? textureSize(uFlame1, 0) : textureSize(uFlame2, 0));
+}
+float layer_scale(uint j, float x)
+{
+	float n = LY(j, 50u);
+	if (n < 1.5)
+		return n < 0.5 ? 1.0 : LY(j, 64u);
+	float f = clamp(x, 0.0, 1.0) * (n - 1.0);
+	uint i = uint(min(floor(f), n - 2.0));
+	return mix(LY(j, 64u + i), LY(j, 65u + i), f - float(i));
+}
+vec4 layer_colour(uint j, float x)
+{
+	vec4 c1 = vec4(LY(j, 32u), LY(j, 33u), LY(j, 34u), LY(j, 35u));
+	vec4 c2 = vec4(LY(j, 36u), LY(j, 37u), LY(j, 38u), LY(j, 39u));
+	vec4 c3 = vec4(LY(j, 40u), LY(j, 41u), LY(j, 42u), LY(j, 43u));
+	float k0 = LY(j, 28u), k1 = LY(j, 29u), k2 = LY(j, 30u), k3 = LY(j, 31u);
+	vec4 c = x <= k0 ? c1 : x < k1 ? mix(c1, c2, (x - k0) / max(k1 - k0, 1e-5))
+	       : x <= k2 ? c2 : x < k3 ? mix(c2, c3, (x - k2) / max(k3 - k2, 1e-5)) : c3;
+	float fi = LY(j, 26u), fo = LY(j, 27u);
+	c.a *= (fi > 0.0 ? clamp(x / fi, 0.0, 1.0) : 1.0) * (fo < 1.0 ? clamp((1.0 - x) / (1.0 - fo), 0.0, 1.0) : 1.0);
+	return c;
+}
+float flame_hash(float seed, uint j, int k, float salt) { return hash13(vec3(seed * 1.37 + salt * 11.3, float(j) * 23.7 + salt, float(k) * 0.917)); }
+
+vec3 pack_flame(uint i, uint type, vec3 dir, float tScene)
+{
+	vec3 C = vec3(L(i, 0u), L(i, 1u), L(i, 2u));
+	float hh = L(i, 9u), seed = L(i, 10u), alpha = L(i, 16u), down = L(i, 17u);
+	C.y -= 0.25 * hh * down;                      // the record holds the light's place: back to the flame's centre
+	vec3 foot = C + vec3(0.0, hh * down, 0.0);    // the drawn flame's foot
+	vec3 ray = dir / max(dir.z, 1e-4);            // the pixel's ray at depth 1
+	uint layers = uint(FT(0u));
+	float sizeMul = FT(1u);
+	vec3 sum = vec3(0.0);
+	for (uint j = 0u; j < layers; j++)
+	{
+		if (uint(LY(j, 0u)) != type)
+			continue;
+		float s = LY(j, 49u), u = 2.0 * hh * sizeMul / max(LY(j, 52u), 1e-3), bottom = LY(j, 53u) * s;
+		float rate = LY(j, 2u), lifeMax = LY(j, 3u);
+		float t = mod(registers.time + seed * 7.31, 4096.0);   // each fire its own phase
+		int k1 = int(floor(t * rate)), k0 = max(int(floor((t - lifeMax) * rate)), k1 - 24);
+		uint tex = uint(LY(j, 1u));
+		vec2 grid = vec2(LY(j, 20u), LY(j, 21u));
+		vec2 cellTexels = flame_texture_size(tex) / grid;
+		uint pf = uint(LY(j, 51u));
+		vec3 emissive = vec3(LY(j, 44u), LY(j, 45u), LY(j, 46u)) * LY(j, 47u);
+		for (int k = k1; k > k0; k--)
+		{
+			float life = LY(j, 4u) + LY(j, 5u) * (2.0 * flame_hash(seed, j, k, 0.0) - 1.0);
+			float age = t - float(k) / rate;
+			if (age < 0.0 || age >= life || life <= 0.0)
+				continue;
+			float x = age / life;
+			// where the emitter starts it (Skyrim's axes: z up)
+			vec3 r = vec3(flame_hash(seed, j, k, 1.0), flame_hash(seed, j, k, 2.0), flame_hash(seed, j, k, 3.0));
+			float em = LY(j, 14u);
+			vec3 e;
+			if (em < 1.5)
+			{
+				float th = 6.2831853 * r.y, ph = acos(2.0 * r.z - 1.0);
+				e = LY(j, 16u) * pow(r.x, 1.0 / 3.0) * vec3(sin(ph) * cos(th), sin(ph) * sin(th), cos(ph));
+			}
+			else if (em < 2.5)
+				e = (r - 0.5) * vec3(LY(j, 16u), LY(j, 17u), LY(j, 18u));
+			else
+			{
+				float rad = LY(j, 16u) * sqrt(r.x), th = 6.2831853 * r.y;
+				e = vec3(rad * cos(th), rad * sin(th), (r.z - 0.5) * LY(j, 17u));
+			}
+			float sp = LY(j, 8u) + LY(j, 9u) * (2.0 * flame_hash(seed, j, k, 4.0) - 1.0);
+			float dc = LY(j, 10u) + LY(j, 11u) * (2.0 * flame_hash(seed, j, k, 5.0) - 1.0);
+			float pl = LY(j, 12u) + LY(j, 13u) * (2.0 * flame_hash(seed, j, k, 6.0) - 1.0);
+			float drag = LY(j, 15u) * 10.0;
+			float trav = drag > 0.0 ? (1.0 - exp(-drag * age)) / drag : age;
+			vec3 p = (e + vec3(sin(dc) * cos(pl), sin(dc) * sin(pl), cos(dc)) * sp * trav + vec3(0.0, 0.0, 0.5 * LY(j, 19u) * age * age)) * s;
+			vec3 P = foot + u * vec3(p.x, -down * (p.z - bottom), p.y);
+			float hs = u * s * (LY(j, 6u) + LY(j, 7u) * (2.0 * flame_hash(seed, j, k, 7.0) - 1.0)) * layer_scale(j, x);
+			if (P.z <= 1.0 || hs <= 0.0)
+				continue;
+			vec3 Q = ray * P.z;
+			vec2 l = (Q.xy - P.xy) / hs;
+			if (abs(l.x) >= 1.0 || abs(l.y) >= 1.0)
+				continue;
+			float tP = length(Q);
+			float soft = clamp((tScene - tP) / max(LY(j, 48u) * s * u, 1e-3), 0.0, 1.0);
+			if (soft <= 0.0)
+				continue;
+			// its cell: animated through the frames over its life, or one random cell
+			float cells = grid.x * grid.y, frame;
+			float rf = flame_hash(seed, j, k, 8.0);
+			if (LY(j, 54u) > 0.5)
+				frame = LY(j, 22u) + floor(LY(j, 23u) * rf + 0.5) + floor(x * max(LY(j, 24u) + LY(j, 25u) * (2.0 * flame_hash(seed, j, k, 9.0) - 1.0), 1.0));
+			else
+				frame = floor(rf * cells);
+			frame = mod(frame, cells);
+			vec2 cell = vec2(mod(frame, grid.x), floor(frame / grid.x));
+			vec2 cuv = clamp(vec2(l.x * 0.5 + 0.5, 0.5 + 0.5 * l.y * down), 0.5 / cellTexels, 1.0 - 0.5 / cellTexels);
+			float pixels = 2.0 * hs * abs(registers.fx) * registers.kx / P.z;
+			float lod = max(log2(cellTexels.y / max(pixels, 1.0)), 0.0);
+			vec4 c = flame_texel(tex, (cell + cuv) / grid, lod);
+			vec4 vc = layer_colour(j, x);
+			if (FT(3u) > 0.5)   // DW5XL-DEBUG issue 122 (PS2X_PACK_FLAME_VIEW=1): each particle a plain square (layer tint)
+			{
+				sum += (j == 0u ? vec3(0.08, 0.0, 0.0) : j == 1u ? vec3(0.0, 0.08, 0.0) : vec3(0.0, 0.0, 0.08)) * (0.5 + 0.5 * x);
+				continue;
+			}
+			vec3 rgb = (pf & 1u) != 0u ? textureLod(uFlameGradient, vec2(c.g, clamp(vc.r, 0.0, 1.0)), 0.0).rgb : c.rgb * vc.rgb;
+			float a = (pf & 2u) != 0u ? textureLod(uFlameGradient, vec2(c.a, clamp(vc.a, 0.0, 1.0)), 0.0).a : c.a * vc.a;
+			sum += rgb * emissive * a * soft;
+		}
+	}
+	return sum * FT(2u) * clamp(alpha * 1.6, 0.5, 1.0);
+}
+
 void main()
 {
 	ivec2 X = ivec2(gl_GlobalInvocationID.xy);
@@ -277,7 +425,8 @@ void main()
 				continue;
 			if (g.x < L(i, 12u) || g.y < L(i, 13u) || g.x > L(i, 14u) || g.y > L(i, 15u))
 				continue;
-			add += flame(i, dir, tScene);
+			float look = L(i, 11u);
+			add += look >= 2.5 ? pack_flame(i, uint(look) - 2u, dir, tScene) : flame(i, dir, tScene);   // issue 122
 		}
 	}
 	if (any(greaterThan(add, vec3(0.0))))

@@ -29,9 +29,9 @@
 namespace GSRecord
 {
     inline constexpr char kMagic[8] = {'P', 'S', '2', 'X', 'G', 'S', 'R', '2'};
-    inline constexpr uint32_t kVersion = 4u;   // 3: native batches carry kind, colour limit and vertex colours;
-                                               // 4 (issue 103): GameFrame records
-    inline bool supportedVersion(uint32_t version) { return version == 3u || version == kVersion; }
+    inline constexpr uint32_t kVersion = 5u;   // 3: native batches carry kind, colour limit and vertex colours;
+                                               // 4 (issue 103): GameFrame records; 5 (issue 123): FrameCamera
+    inline bool supportedVersion(uint32_t version) { return version >= 3u && version <= kVersion; }
 
     enum class Op : uint8_t
     {
@@ -53,15 +53,16 @@ namespace GSRecord
         SubmitNative,       // issue 101: u8 accepted, i32 FP rounding mode, the GSNativeDraw (see putNative); when
                             // not accepted its triangles follow as Submit records
         GameFrame,          // issue 103 (v4): u64 id, i32 camera, 16 floats screen, projection, viewport
+        FrameCamera,        // issue 123 (v5): as GameFrame (projection and viewport zero)
     };
-    inline constexpr uint8_t kOpCount = 18u; // valid ops are 1..17
+    inline constexpr uint8_t kOpCount = 19u; // valid ops are 1..18
 
     inline const char *opName(uint8_t op)
     {
         static const char *const names[] = {"?", "Initialize", "Reset", "Submit", "LoadClut", "BeginTransfer",
                                             "UploadImage", "Flush", "TextureFlush", "Sync", "Present",
                                             "ClearFramebuffer", "ConsumeLocalToHost", "ReadVram", "WriteVram",
-                                            "SnapshotVram", "SubmitNative", "GameFrame"};
+                                            "SnapshotVram", "SubmitNative", "GameFrame", "FrameCamera"};
         return op < kOpCount ? names[op] : "?";
     }
 
@@ -220,7 +221,7 @@ namespace GSRecord
     // ---- natively drawn batches (issue 101) -------------------------------
     // u32 triangles, per triangle GSPrimitiveBatch and 3 x u16 mesh vertex; the mesh: u64 field, u32 sequence,
     // u8 kind, 6 camera floats, 9 light floats, 4 colour-limit floats, 8 x u64 header, u32 vertices, per vertex
-    // 12 floats (position, normal, uv, colour) and u8 noKick.
+    // 12 floats (position, normal, uv, colour) and u8 noKick; v5: u64 model key, 12 floats model-to-view.
     inline void putNative(Writer &w, const GSNativeDraw &d)
     {
         w.raw(static_cast<uint32_t>(d.triangles.size()));
@@ -247,6 +248,11 @@ namespace GSRecord
             for (float f : v.color) w.raw(f);
             w.raw(static_cast<uint8_t>(v.noKick ? 1u : 0u));
         }
+        // issue 123 (v5): the model key and model-to-view (the world cache keys on them), last in the record, so
+        // readers of older recordings find none
+        w.raw(b.modelKey);
+        for (const auto &row : b.modelToView)
+            for (float f : row) w.raw(f);
     }
     template <typename W> inline void putGameFrame(W &w, const GSGameFrame &f)
     {
@@ -298,6 +304,12 @@ namespace GSRecord
             uint8_t k = 0;
             r.raw(k);
             v.noKick = k != 0u;
+        }
+        if (static_cast<size_t>(r.end - r.cur) >= sizeof(uint64_t) + 12u * sizeof(float))   // issue 123 (v5)
+        {
+            r.raw(b->modelKey);
+            for (auto &row : b->modelToView)
+                for (float &f : row) r.raw(f);
         }
         d.mesh = std::move(b);
     }

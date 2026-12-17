@@ -1063,7 +1063,23 @@ void VU1Interpreter::finishXgkick()
     }
 
     if (m_activeMemory && m_xgkickNativeBatch)
-        m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_xgkickNativeBatch));
+        ps2x::native::packetCensus(*m_xgkickNativeBatch, m_xgkick.packet.data(), m_xgkick.totalBytes);   // DW5XL-DEBUG issue 135 step 3
+    if (m_activeMemory && m_xgkickNativeBatch)
+    {
+        // Issue 135 step 3: the packet read here, on the VU1 thread, into the batch's compact form (the batch is
+        // this thread's own until it is sent: made in execute(), held only by m_nativeBatch/m_xgkickNativeBatch)
+        ps2x::native::Batch &own = const_cast<ps2x::native::Batch &>(*m_xgkickNativeBatch);
+        if (ps2x::native::Scene::meshDirect() && ps2x::native::prepareSegments(own, m_xgkick.packet.data(), m_xgkick.totalBytes))
+        {
+            ++ps2x::native::counters().segmentRuns[std::min(int(own.kind), 4)];
+            m_activeMemory->submitNativeMesh(std::move(m_xgkickNativeBatch));
+        }
+        else
+        {
+            ++ps2x::native::counters().segmentShapeNo;
+            m_activeMemory->submitNativeGifPacket(m_xgkick.packet.data(), m_xgkick.totalBytes, std::move(m_xgkickNativeBatch));
+        }
+    }
     else if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -1782,13 +1798,54 @@ VU1Interpreter::LiftTiming VU1Interpreter::makeLiftTiming(const DecodedInstructi
     return t;
 }
 
+struct VU1Interpreter::DecodedImage
+{
+    uint64_t key = 0;
+    std::vector<uint8_t> bytes;
+    std::array<DecodedInstructionPair, kMaxDecodedPairs> decoded{};
+    std::array<LiftTiming, kMaxDecodedPairs> timing{};
+    bool timingValid = false;
+};
+bool VU1Interpreter::liftTimingValid() const { return m_decodedImage && m_decodedImage->timingValid; }
+void VU1Interpreter::setLiftTimingValid() { if (m_decodedImage) m_decodedImage->timingValid = true; }
+
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
                                              const PS2Memory *memory, uint64_t generation)
 {
-    const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
-    for (uint32_t i = 0; i < pairCount; ++i)
-        m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
-    m_liftTimingValid = false; // derived on demand by vl::LiftAccess::prepare
+    // Issue 135 step 8a: this image's tables, decoded once (found by a quick key, then compared byte for byte)
+    uint64_t lane[4] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+    for (uint32_t i = 0; i + 32u <= codeSize; i += 32u)
+        for (int k = 0; k < 4; ++k)
+        {
+            uint64_t w;
+            std::memcpy(&w, vuCode + i + 8 * k, sizeof(w));
+            lane[k] = (lane[k] ^ w) * 0x100000001B3ull;
+            lane[k] ^= lane[k] >> 29;
+        }
+    const uint64_t key = lane[0] ^ (lane[1] * 3u) ^ (lane[2] * 5u) ^ (lane[3] * 7u);
+    DecodedImage *image = nullptr;
+    for (auto &e : m_decodedImages)
+        if (e->key == key && e->bytes.size() == codeSize && std::memcmp(e->bytes.data(), vuCode, codeSize) == 0)
+        {
+            image = e.get();
+            break;
+        }
+    if (!image)
+    {
+        if (m_decodedImages.size() >= 64u)
+            m_decodedImages.clear(); // bounded: a scene uses a few dozen images
+        m_decodedImages.push_back(std::make_shared<DecodedImage>());
+        image = m_decodedImages.back().get();
+        image->key = key;
+        image->bytes.assign(vuCode, vuCode + codeSize);
+        const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
+        for (uint32_t i = 0; i < pairCount; ++i)
+            image->decoded[i] = decodeInstructionPair(vuCode, i * 8u);
+        image->timingValid = false; // derived on demand by vl::LiftAccess::prepare
+    }
+    m_decodedImage = image;
+    m_decodedCodeCache = image->decoded.data();
+    m_liftTiming = image->timing.data();
 
     m_cachedVuCode = vuCode;
     m_cachedMemory = memory;
@@ -2197,14 +2254,41 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                             : kind == ps2x::native::Kind::Terrain  ? ps2x::native::Scene::nativeTerrain()
                             : kind == ps2x::native::Kind::Prop     ? ps2x::native::Scene::nativeProps()
                                                                    : ps2x::native::Scene::nativeBuildings();
-        ps2x::native::Batch batch;
+        std::shared_ptr<ps2x::native::Batch> pooled = ps2x::native::acquireBatch();   // issue 135: from the pool
+        ps2x::native::Batch &batch = *pooled;
         batch.field = memory->gs().vsyncTick.load(std::memory_order_acquire);
-        const bool decoded = wanted && decoder->decode(vuData, m_state, kind, batch);
+        // Issue 135 step 8b: a run that will be drawn direct is decoded and given its packet values in one walk
+        static const bool onePassOn = [] { const char *e = std::getenv("PS2X_ONE_PASS"); return !(e && *e == '0'); }();
+        const bool onePass = onePassOn && wanted && decoder->decodeDirect && decoder->direct &&
+                             ps2x::native::Scene::drawNative() && ps2x::native::Scene::meshDirect();
+        uint32_t onePassClip = m_state.clip;
+        const bool decoded = wanted && (onePass ? decoder->decodeDirect(vuData, m_state, kind, batch, onePassClip)
+                                                : decoder->decode(vuData, m_state, kind, batch));
         if (wanted)
             (decoded ? ps2x::native::counters().decoded[std::min(int(kind), 4)] : ps2x::native::counters().decodeFailed)++;
         if (decoded)
         {
             batch.kind = kind;
+            // Issue 135 step 1 (default on, PS2X_MESH_DIRECT=0 off): a run whose decoder gives the packet's values is
+            // not executed and no packet is made: the batch goes to the GS with its 4 header qwords, in GIF order as
+            // its XGKICK would, and the run leaves the CLIP register as the program would (as issue 103 step 5 below).
+            if (ps2x::native::Scene::drawNative() && ps2x::native::Scene::meshDirect() && decoder->direct && memory)
+            {
+                uint32_t clip = m_state.clip;
+                if (onePass) clip = onePassClip;
+                if ((onePass || decoder->direct(vuData, m_state, kind, batch, clip)) && !batch.sent.empty() &&
+                    batch.sent.size() == batch.vertices.size())
+                {
+                    m_state.clip = clip;
+                    ps2x::native::prepareSent(batch);   // second half: the GS vertices and triangles, made here
+                    ++ps2x::native::counters().directRuns[std::min(int(kind), 4)];
+                    memory->submitNativeMesh(std::move(pooled));   // (its header is in the batch)
+                    m_nativeBatch.reset();
+                    m_lastRunLifted = false;
+                    return;
+                }
+                batch.sent.clear();
+            }
             // Issue 103 step 5 (PS2X_SKIP_NATIVE_VU1=1): a run the renderer draws from its batch, whose program has a
             // builder, is not executed: the packet built from its inputs goes to the GS (in GIF order, as its XGKICK
             // would) and the run leaves the CLIP register as the program would. The program's other register and
@@ -2218,7 +2302,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 {
                     m_state.clip = clip;
                     ++ps2x::native::counters().skipped[std::min(int(kind), 4)];
-                    auto mesh = std::make_shared<const ps2x::native::Batch>(std::move(batch));
+                    std::shared_ptr<const ps2x::native::Batch> mesh = std::move(pooled);
                     if (memory)
                         memory->submitNativeGifPacket(packet.data(), uint32_t(packet.size()), std::move(mesh));
                     m_nativeBatch.reset();
@@ -2227,7 +2311,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 }
             }
             if (ps2x::native::Scene::drawNative())
-                m_nativeBatch = std::make_shared<const ps2x::native::Batch>(std::move(batch));
+                m_nativeBatch = std::move(pooled);
             else
                 ps2x::native::Scene::instance().add(std::move(batch));
         }

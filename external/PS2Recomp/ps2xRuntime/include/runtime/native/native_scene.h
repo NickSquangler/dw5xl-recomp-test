@@ -3,6 +3,10 @@
 // read from the inputs of the VU1 program that draws them (decoded in phase 0, tools/debug/vu1_da28_check.py).
 // Positions and normals are in the camera's view space (x right, y down, z = depth forward); the frame's
 // projection maps them back to the PS2 screen exactly as the program does.
+#include "runtime/gs/gs_types.h"   // GSVertex (issue 135)
+
+#include <array>
+#include <string>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -29,6 +33,19 @@ namespace ps2x::native
     };
 
     // What a batch is (phase 3 adds the world: the battlefield's ground and its buildings).
+    // Issue 135 step 5a: the renderer's vertex (NativeRenderer::Vertex has this layout)
+    struct DrawVertex
+    {
+        float pos[4];      // GS pixel x, y, depth Z / 2^32, the draw state's index (set by the renderer)
+        uint8_t color[4];
+        float stqf[4];
+        float normal[4];
+        float view[4];
+    };
+    // the frame buffer offset (GS XYOFFSET, 1/16 pixels) and Z format the renderer drew its last indexed mesh with
+    void noteDrawTarget(uint32_t ofx, uint32_t ofy, uint32_t zpsm);
+    uint64_t drawTargetKey(uint32_t ofx, uint32_t ofy, uint32_t zpsm);
+
     enum class Kind : uint8_t
     {
         Character = 0, // the character program (soldiers, officers, horses)
@@ -58,8 +75,75 @@ namespace ps2x::native
         // gives the camera's motion between them. key 0: none.
         float modelToView[3][4] = {};
         uint64_t modelKey = 0;
+        // Issue 133: a ground patch's layout (1 grid strips, 2 grid strips two textures, 3/4 blocks; 0 other kinds),
+        // so the stage ground can take its draw state from a grid patch. Not recorded.
+        uint8_t groundLayout = 0;
         std::vector<Vertex> vertices;
+        // Issue 135 step 1: what the program's packet carries after the 4 header qwords, per vertex ST, RGBAQ, XYZF2 in
+        // that order, as the program computes them (packet words; sent[v] belongs to vertices[v]). Not empty: the run
+        // was not executed and there is no packet: the GS front end gets the header qwords only and makes the
+        // triangles from these (GS::processNativeGIFPacket). Not recorded (a recording keeps the triangles).
+        struct Sent
+        {
+            uint32_t st[2];    // S, T (float bits)
+            uint32_t rgb[3];   // R, G, B words (the GS takes the low byte)
+            uint32_t xyz[3];   // X, Y (12.4, low 16 bits), the Z word (Z in bits 4-27)
+            uint16_t flags;    // XYZF2's last word: bit 15 = no triangle ends here (ADC), bits 4-11 = fog
+        };
+        std::vector<Sent> sent;
+        uint32_t sentQ = 0;       // ST's Q (float bits), one for the run
+        uint32_t sentAlpha = 0;   // RGBAQ's A word, one for the run
+        // Issue 135 step 1, second half (made on the VU1 thread by prepareSent): the GS vertices the packet's values
+        // give, one per mesh vertex (u, v unset: the draw carries the UV register's), and the triangles the packet
+        // draws as indices into them (and into `vertices`). Both empty: not a shape prepareSent handles.
+        std::vector<GSVertex> gsVertices;
+        std::vector<std::array<uint16_t, 3>> gsTriangles;
+        // Issue 135 step 3: a run whose program ran and sent a packet of A+D tags and PACKED ST/RGBAQ/XYZF2 vertex tags
+        // (strips or separate triangles; the ground, building, tree and weapon programs): the VU1 thread reads the
+        // packet into gsVertices/gsTriangles (one vertex per kick, in order: the mesh's vertices) and lists its vertex
+        // tags; the GS front end then applies the A+D tags between them and hands each run of tags with one GS state
+        // on compact. `packet` is the packet as sent (the tags are read from it; the packet path, if the front end
+        // refuses).
+        // Issue 135 step 5a (first part): the renderer's draw vertices, made on the VU1 thread (buildDrawVertices)
+        // for the frame buffer offset and Z format the renderer last drew such a mesh with (drawTarget); the
+        // renderer's intake copies them when its draw has that offset and format, and works them out itself otherwise.
+        // The whole mesh's pixel bounds and whether a triangle uses a vertex behind the eye (segments carry their own).
+        std::vector<DrawVertex> drawVertices;
+        uint64_t drawTarget = 0;
+        int32_t drawLo[2] = {}, drawHi[2] = {};
+        bool drawBad = false;
+        struct Segment
+        {
+            uint32_t prefix = 0, tag = 0;            // offsets in `packet`: the A+D tags before this vertex tag, the tag
+            uint32_t firstVertex = 0, vertices = 0;
+            uint32_t firstTriangle = 0, triangles = 0;
+            int32_t lo[2] = {}, hi[2] = {};          // (step 5a) its triangles' pixel bounds; a vertex of them behind the eye
+            bool bad = false;
+        };
+        std::vector<uint8_t> packet;
+        std::vector<Segment> segments;
     };
+    // Issue 135 step 3: fills gsVertices, gsTriangles, packet and segments from a program's packet; false (and none
+    // of them filled) when the packet is not of that shape or its kicks are not the batch's vertices
+    bool prepareSegments(Batch &batch, const uint8_t *packet, uint32_t sizeBytes);
+    // Issue 135 step 5a: fills drawVertices (and the bounds) from vertices, gsVertices and gsTriangles; leaves them
+    // empty when no target is known yet or the switch is off (PS2X_MESH_VERTS=1 turns it on; default off)
+    void buildDrawVertices(Batch &batch);
+    void forceDrawVertices(int on);   // tests: 1 on, 0 off, -1 as the environment says
+    // Issue 135 (profile: 18 % of the VU1 thread allocating and 7 % of the GS worker freeing): an empty batch from a
+    // pool. Its vectors keep the memory of an earlier batch; when the last reference goes, it returns to the pool
+    // (from whichever thread drops it).
+    std::shared_ptr<Batch> acquireBatch();
+    // DW5XL-DEBUG issue 135 step 3 (PS2X_MESH_CENSUS=1): the shapes of the packets decoded runs' programs send, by
+    // kind (their GIF tags: mode, registers, PRIM, whether a tag's count is the batch's vertex count); the report
+    // is "" unless something new was counted
+    void packetCensus(const Batch &batch, const uint8_t *packet, uint32_t sizeBytes);
+    std::string packetCensusReport();
+    // Issue 135 step 1: the packet a batch with `sent` stands for (header, then ST, RGBAQ, XYZF2 per vertex)
+    void sentPacket(const Batch &batch, std::vector<uint8_t> &packet);
+    // Issue 135 step 1, second half: fills gsVertices and gsTriangles from `sent` when the header's vertex tag is the
+    // shape GS::nativeMeshDirect takes (PACKED ST, RGBAQ, XYZF2, PRIM in the tag, a strip or separate triangles).
+    void prepareSent(Batch &batch);
 
     // A2 step 2: the camera's motion between two frames, from pieces of the world (same modelKey) seen in both:
     // motion = M_now * inverse(M_before), so a view-space point of the earlier frame lands where the same world point
@@ -83,6 +167,13 @@ namespace ps2x::native
         bool (*decode)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out) = nullptr;
         bool (*build)(const uint8_t *vuData, const VU1State &state, Kind kind, const Batch &batch,
                       std::vector<uint8_t> &packet, uint32_t &clip) = nullptr;
+        // Issue 135 step 1 (optional): fills the decoded batch's `sent` values and the CLIP register the run leaves,
+        // from its inputs. With Scene::meshDirect (default on; PS2X_MESH_DIRECT=0 off) such runs are not executed and
+        // no packet is made: the batch goes to the GS with its header qwords. false: as without it.
+        bool (*direct)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &batch, uint32_t &clip) = nullptr;
+        // Issue 135 step 8b (optional): `decode` and `direct` in one walk over the run, with the same results; false
+        // where `decode` would refuse. Used instead of the two when the run is drawn direct (PS2X_ONE_PASS=0: the two).
+        bool (*decodeDirect)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &batch, uint32_t &clip) = nullptr;
     };
     void registerProgramDecoder(const ProgramDecoder &decoder);   // at start, before VU1 runs
     const ProgramDecoder *findProgramDecoder(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
@@ -100,6 +191,25 @@ namespace ps2x::native
         std::atomic<uint64_t> decoded[5] = {};    // runs decoded, by Kind
         std::atomic<uint64_t> decodeFailed{0};    // a recognised program whose inputs did not decode
         std::atomic<uint64_t> skipped[5] = {};    // issue 103 step 5: runs not executed (packet built), by Kind
+        std::atomic<uint64_t> directRuns[5] = {}; // issue 135: runs not executed, sent as values without a packet, by Kind
+        std::atomic<uint64_t> meshDirect{0};      // issue 135: ... whose triangles the GS front end made from the values
+        std::atomic<uint64_t> sentVertices[2] = {}, sentTriangles[2] = {}, sentDistinct[2] = {};   // DW5XL-DEBUG issue 135: prepared meshes' vertices and triangles, [0] strips, [1] separate triangles
+        std::atomic<uint64_t> segmentRuns[5] = {}, segmentShapeNo{0};   // issue 135 step 3: runs whose packet the VU1 thread read, by kind; other shapes
+        std::atomic<uint64_t> meshSegments{0}, meshSegmentsFallback{0}, meshSegmentDraws{0};   // ... taken by the front end, read as a packet after all, draws made
+        std::atomic<uint64_t> meshVertsCopied{0}, meshVertsWorked{0}, meshVertsOtherTarget{0};   // issue 135 step 5a: indexed draws by where their vertices came from
+        // DW5XL-DEBUG issue 135 (fact-finding): uploads by what they overlap: [0] no picture, [1] only pictures that hold
+        // nothing (not valid, not newer than VRAM), [2] a valid picture not newer than VRAM, [3] a picture newer than
+        // VRAM, [4] the queue's own target; [5] uploads that had the queue drawn, [6] the draws drawn then
+        std::atomic<uint64_t> uploadOverlap[7] = {};
+        // DW5XL-DEBUG issue 135 step 9: the renderer's buffers at a flush. flushes; runs whose vertices fit a 4 KB
+        // pool block [0] or got a buffer of their own [1] (the same for indices in [2], [3]); bytes copied: vertices,
+        // indices, states + ground info + shadow casters; buffers created by the flush itself; ns in the run copies
+        // [0] and in the per-flush buffers [1]; step 9b: chunks made [0], uploads into them [1], chunks used again from their start [2]
+        std::atomic<uint64_t> flushCount{0}, flushRuns[4] = {}, flushBytes[3] = {}, flushBuffers{0}, flushNs[2] = {}, flushChunks[3] = {};
+        std::atomic<uint64_t> meshJoined{0};       // issue 135 step 2: batches that took the batch before's state
+        std::atomic<uint64_t> meshJoinWhy[6] = {};  // DW5XL-DEBUG: why not (see gs_native_renderer.cpp)
+        std::atomic<uint64_t> meshJoinMissed{0};   // ... decoded batches that could not (another state or light)
+        std::atomic<uint64_t> meshDirectFallback{0};   // ... for which it made the packet and read it as before
         std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
         std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
@@ -123,6 +233,16 @@ namespace ps2x::native
         std::atomic<uint64_t> shineDraws{0};      // character draws with a shine map (specular highlights)
         std::atomic<uint64_t> pbrDraws{0};        // issue 118: of them, with a .pbr map (SPECULAR PBR)
         std::atomic<uint64_t> parallaxDraws{0};   // issue 126: terrain draws with a height map (GROUND DEPTH)
+        std::atomic<uint64_t> groundMaterialDraws{0};   // issue 131: terrain draws with a world-placed material (GROUND MODERN)
+        // issue 133 (STAGE GROUND FULL): frames the stage ground was drawn in, its chunks and triangles, the game's
+        // ground runs left out, frames whose ground runs were left out with no grid patch to draw ours from
+        std::atomic<uint64_t> stageGroundFrames{0}, stageGroundChunks{0}, stageGroundTriangles{0}, stageGroundLeftOut{0},
+            stageGroundNoTemplate{0};
+        // DW5XL-DEBUG issue 133 (cost): PS2 pixels covered (layer 1, layer 2, skirts) and the host time to build
+        std::atomic<uint64_t> stageGroundArea[3] = {}, stageGroundBuildNs{0}, stageGroundGameArea{0};   // game: the left-out draws
+        // DW5XL-DEBUG issue 133 criterion 5 (PS2X_STAGE_GROUND_COMPARE=1): frames compared, the game's ground pixels,
+        // of them covered by ours, of them with depth within 0.5 %
+        std::atomic<uint64_t> stageGroundCompared{0}, stageGroundGamePixels{0}, stageGroundCovered{0}, stageGroundDepthOk{0};
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
         // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
@@ -147,6 +267,19 @@ namespace ps2x::native
         // projection, or not; and whether a piece of ground was drawn in world coordinates (diagnostic)
         std::atomic<uint64_t> shadowsFromThisFrame{0}, worldFromRecord{0}, worldNotFromRecord{0};
         std::atomic<uint64_t> groundInWorld{0}, groundNotInWorld{0};
+        // Issue 123 step 1: cameras sent at the game's camera rebuild; shadow maps whose last-frame casters were moved
+        // by the motion between two such cameras (used), with no new camera this frame (same), without a usable
+        // camera (none); and, where pieces of ground also gave a motion, whether the two agree (agree, disagree,
+        // agreeLag1: the pieces' motion equals the cameras' motion of the frame before: a camera one frame early);
+        // skipped: a changed camera passed over because another came after it before the frame's first character)
+        std::atomic<uint64_t> cameraPushed{0}, cameraUsed{0}, cameraSame{0}, cameraNone{0}, cameraSkipped{0};
+        std::atomic<uint64_t> cameraAgree{0}, cameraDisagree{0}, cameraAgreeLag1{0};
+        // Issue 123 steps 2-3: the world cache's models built into shapes (and their triangles), and the instances
+        // the ray-traced scenes held: static draws of cached models, and cached placements not drawn (out of the
+        // picture, in range)
+        std::atomic<uint64_t> worldBlasBuilt{0}, worldBlasTriangles{0}, worldDrawnInstances{0}, worldCachedInstances{0};
+        // issue 123 step 3: cached placements (and their triangles) added to the shadow casters (shadow maps)
+        std::atomic<uint64_t> worldCasterPieces{0}, worldCasterTriangles{0};
         // issue 103 (owner: menus at full resolution): pictures of a copy-only buffer taken from its source, and
         // fields shown that way
         std::atomic<uint64_t> shownCopies{0}, shownFromSource{0};
@@ -172,6 +305,8 @@ namespace ps2x::native
         // merged), lights left out over the cap, fire draws replaced by a volume, passes run and their GPU time
         std::atomic<uint64_t> effectDraws[4] = {}, effectLights{0}, effectLightsCapped{0}, fireVolumes{0},
             fireDrawsSkipped{0}, effectLightPasses{0}, gpuLightsNs{0};
+        // issue 122: fires drawn with the pack's flames (NEW FIRE with textures/<serial>/flames/): [1] torch, [2] brazier
+        std::atomic<uint64_t> packFlames[3] = {};
         // issue 114: the game's sky quads left out (SKY NEW), sky passes drawn, of them with the world's rotation
         std::atomic<uint64_t> skyDraws{0}, skyPasses{0}, skyWithRotation{0}, sunPasses{0};
         // issue 121: GPU ns of the sky pass and of its once-per-battle bakes (atmosphere table, cloud panorama), bakes done
@@ -246,6 +381,10 @@ namespace ps2x::native
         // default off): the program's packet is built from the decoded inputs instead
         static bool skipVu1();
         static void setSkipVu1(bool on);
+        // Issue 135 step 1: decoded runs whose decoder has `direct` are not executed and go to the GS as values
+        // without a packet (default on; PS2X_MESH_DIRECT=0: off, the path before issue 135)
+        static bool meshDirect();
+        static void setMeshDirect(bool on);
         // Phase 2: the native renderer lights characters per pixel (the program's formula, at every pixel); default on
         static bool perPixelLighting();
         static void setPerPixelLighting(bool on);
@@ -275,6 +414,12 @@ namespace ps2x::native
         static bool parallax();
         static void setParallax(bool on);
         static float parallaxDepth();
+        // Issue 131: GROUND MODERN (decoded terrain whose texture is in ground_materials.txt drawn with its material)
+        // issue 133: STAGE GROUND FULL (the whole stage's ground from the disc, the game's ground runs left out)
+        static bool stageGroundFull();
+        static void setStageGroundFull(bool on);
+        static bool groundModern();
+        static void setGroundModern(bool on);
         // Issue 112: EFFECT LIGHTS (fire, hit sparks and musou effects light what is around them) and FIRE LOOK
         // (0 GAME: the game's flame pictures, 1 NEW: a ray-marched flame volume in their place)
         static bool effectLights();
@@ -340,6 +485,17 @@ namespace ps2x::native
         };
         static void pushGameFrame(const GameFrame &frame);
         static bool popGameFrame(GameFrame &frame);
+        // Issue 123 step 1: the camera as the game's camera rebuild left it (world -> screen, as GameFrame::screen),
+        // sent through the GS stream at the rebuild, so the renderer has it before the frame's 3D draws (the frame
+        // record above comes only at the frame's end). Not recorded in GS recordings.
+        struct FrameCamera
+        {
+            uint64_t seq = 0;
+            int camera = -1;
+            float screen[16] = {};
+        };
+        static void pushFrameCamera(const FrameCamera &camera);
+        static bool popFrameCamera(FrameCamera &camera);
         static int textureFilter();
         static void setTextureFilter(int maxAnisotropy);
         // Issue 101 M3: ANTI-ALIASING of the native renderer's pictures, over the 3D scene before the HUD (see

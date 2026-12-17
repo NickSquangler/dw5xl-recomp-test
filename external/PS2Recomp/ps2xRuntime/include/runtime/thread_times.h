@@ -36,4 +36,13 @@ std::string format(const std::vector<Busy> &busy, size_t top = 10);
 
 // For the stats loop: the line for the time since the last call ("" on the first call or without data).
 std::string report();
+
+// DW5XL-DEBUG issue 135: a stack sampler for a build without the Windows recorder or debug symbols (Windows only).
+// PS2X_STACK_SAMPLES=<file> starts it at the first call; PS2X_STACK_SAMPLE_THREADS=<names, comma separated> (default
+// "gs-worker,ps2-device"). About every millisecond each named thread is stopped for its return addresses (unwind
+// tables, at most 32 frames). The stats loop calls this once a second: it writes "T <tick>", the samples since the
+// last call ("S <thread> <address>..." innermost first) and now and then the modules ("M <base> <size> <name>").
+// tools/debug/stack_samples.py names the addresses from the linker's map file. It slows the sampled threads a
+// little: never for timing figures.
+void sampleMark(uint64_t tick);
 } // namespace ps2x::threadtimes

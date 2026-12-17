@@ -38,4 +38,32 @@ void appendTraced(std::vector<float> &vs, std::vector<float> &ts, const V *v, si
         for (size_t i = 0; i < n; ++i, pt += 2)
             if (v[i].stqf[2] != 0.0f) { pt[0] = v[i].stqf[0] / v[i].stqf[2] * tw; pt[1] = v[i].stqf[1] / v[i].stqf[2] * th; }
 }
+
+// Issue 135: the same for an indexed draw: its triangles' vertices in triangle order (as the list above would hold)
+template <class V, class Tri>
+void appendTracedIndexed(std::vector<float> &vs, std::vector<float> &ts, const V *v, const Tri *tris, size_t triangles, float state,
+                         bool fst, float tw, float th, size_t indexBase = 0u)
+{
+    const size_t n = triangles * 3u;
+    const size_t v0 = vs.size(), t0 = ts.size();
+    growFor(vs, n * 4u);
+    growFor(ts, n * 2u);
+    vs.resize(v0 + n * 4u);
+    ts.resize(t0 + n * 2u);
+    float *pv = vs.data() + v0, *pt = ts.data() + t0;
+    for (size_t t = 0; t < triangles; ++t)
+        for (size_t k = 0; k < 3u; ++k, pv += 4)
+        {
+            const V &x = v[tris[t][k] - indexBase];
+            pv[0] = x.view[0]; pv[1] = x.view[1]; pv[2] = x.view[2]; pv[3] = state;
+        }
+    if (state == 0.0f) return;
+    for (size_t t = 0; t < triangles; ++t)
+        for (size_t k = 0; k < 3u; ++k, pt += 2)
+        {
+            const V &x = v[tris[t][k] - indexBase];
+            if (fst) { pt[0] = x.stqf[0] / 16.0f; pt[1] = x.stqf[1] / 16.0f; }
+            else if (x.stqf[2] != 0.0f) { pt[0] = x.stqf[0] / x.stqf[2] * tw; pt[1] = x.stqf[1] / x.stqf[2] * th; }
+        }
+}
 }

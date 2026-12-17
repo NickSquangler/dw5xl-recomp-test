@@ -2,10 +2,18 @@
 // program, the weapons program (issue 110 step 3) and the world programs (terrain, buildings, trees and fences) recognised by their code, their inputs read
 // into native::Batch for the fork's renderer. Registered with the runtime per disc (install below).
 #include "dw5xl_native_decoders.h"
+#include "dw5xl_region.h"
+#include "dw5xl_stage_ground.h"
 #include "runtime/ps2_vu1.h"
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#include <emmintrin.h>
+#if defined(__FMA__)
+#include <immintrin.h>
+#endif
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -321,6 +329,7 @@ namespace ps2x::native
             return false;
         out.kind = kind;
         out.camera = s.cam;
+        out.groundLayout = uint8_t(layout);
         out.vertices.clear();
         const uint32_t top = state.top & 0x3FFu;
         const Q head = qw(vuData, top + headerQwords);
@@ -391,6 +400,25 @@ namespace ps2x::native
                 continue;
             for (int r = 0; r < 3; ++r)
                 out.vertices[i].normal[r] = (s.sr[r][0] * nrm[i][0] + s.sr[r][1] * nrm[i][1] + s.sr[r][2] * nrm[i][2]) / (len * s.scale);
+        }
+        if (grid)   // issue 133: the stage from these points; the TEX0 of each pass (header qwords 2 and 7)
+        {
+            std::vector<dw5xl::stage_ground::Sample> samples(modelPos.size());
+            for (size_t i = 0; i < samples.size(); ++i)
+            {
+                samples[i].x = modelPos[i][0];
+                samples[i].height = modelPos[i][1];
+                samples[i].z = modelPos[i][2];
+                for (int c = 0; c < 3; ++c)
+                    samples[i].rgb[c] = uint8_t(std::clamp(out.vertices[i].color[c], 0.0f, 255.0f));
+            }
+            uint64_t tex0[2] = {};
+            for (int k = 0; k < (twoPasses ? 2 : 1); ++k)
+            {
+                const Q t = qw(vuData, top + 2u + 5u * uint32_t(k));
+                tex0[k] = uint32_t(t.i[0]) | uint64_t(uint32_t(t.i[1])) << 32;
+            }
+            dw5xl::stage_ground::observe(samples.data(), samples.size(), tex0, twoPasses ? 2 : 1);
         }
         if (twoPasses)   // layouts 2, 4: the second pass over the same points (the kick sends every strip's first pass, then the second)
         {
@@ -602,16 +630,14 @@ namespace ps2x::native
         }
     } // namespace
 
-    bool buildCharacterPacket(const uint8_t *vuData, const VU1State &state, std::vector<uint8_t> &packet, uint32_t &clip)
+    bool characterSentValues(const uint8_t *vuData, const VU1State &state, CharacterSent &out)
     {
         const uint32_t top = state.top & 0x3FFu;
         const uint32_t count = uint32_t(qw(vuData, top + 3u).i[0]) & 0x7FFFu;
         if (count == 0 || count > 256)
             return false;
-        packet.clear();
-        packet.reserve((4u + 3u * count) * 16u);
-        for (uint32_t k = 0; k < 4; ++k)
-            put(packet, vuData + ((top + k) & 0x3FFu) * 16u);
+        out.vertices.clear();
+        out.vertices.reserve(count);
         const float q = state.vf[2][2], nearW = state.vf[2][3];
         const float k1 = state.vf[25][2], k2 = state.vf[25][3];
         uint32_t alpha;
@@ -646,33 +672,243 @@ namespace ps2x::native
                         nl[r] += l.f[r] * n.f[col];
                 }
             }
-            uint32_t rgba[4];
+            CharacterSent::Vertex sv{};
             for (int ch = 0; ch < 3; ++ch)
             {
                 float col = state.vf[12][ch] * std::max(nl[0], 0.0f) + state.vf[13][ch] * std::max(nl[1], 0.0f) +
                             state.vf[14][ch] * std::max(nl[2], 0.0f) + state.vf[15][ch];
                 col = std::min(col, state.vf[29][ch]);
-                rgba[ch] = uint32_t(ftoi(col, 1.0f));
+                sv.rgb[ch] = uint32_t(ftoi(col, 1.0f));
             }
-            rgba[3] = alpha;
             const float w = c[3];
             const float g[3] = {c[0] - k1 * w, c[1] - k1 * w, k1};
             clipw = ((clipw << 6) | clipFlags(g, k2 * w)) & 0xFFFFFFu;
             const bool culled = !(w - nearW > 0.0f) || (clipw & 0x3CFu) != 0u;
             const float inv = 1.0f / w;
-            uint32_t st[4];
-            std::memcpy(&st[0], &h.f[0], 4);
-            std::memcpy(&st[1], &h.f[1], 4);
-            std::memcpy(&st[2], &q, 4);
-            st[3] = 0;
-            const uint32_t xyz[4] = {uint32_t(ftoi(c[0] * inv, 16.0f)), uint32_t(ftoi(c[1] * inv, 16.0f)),
-                                     uint32_t(ftoi(c[2] * inv, 16.0f)),
-                                     ((culled ? vi15 : uint32_t(h.i[2])) + vi10) & 0xFFFFu};
+            std::memcpy(&sv.st[0], &h.f[0], 4);
+            std::memcpy(&sv.st[1], &h.f[1], 4);
+            sv.xyz[0] = uint32_t(ftoi(c[0] * inv, 16.0f));
+            sv.xyz[1] = uint32_t(ftoi(c[1] * inv, 16.0f));
+            sv.xyz[2] = uint32_t(ftoi(c[2] * inv, 16.0f));
+            sv.flags = uint16_t(((culled ? vi15 : uint32_t(h.i[2])) + vi10) & 0xFFFFu);
+            sv.culled = culled;
+            out.vertices.push_back(sv);
+        }
+        std::memcpy(&out.q, &q, 4);
+        out.alpha = alpha;
+        out.clip = clipw;
+        return true;
+    }
+
+    // Issue 135 step 8b. The arithmetic is decodeCharacterBatch's and characterSentValues', operation for operation
+    // in the same order per value; what changes is where the values come from (a bone's split matrix, light direction
+    // and matrix columns are kept for the run) and that x, y, z (and w) of a sum are worked out side by side (SSE2:
+    // separate multiplies and adds, never fused). Without SSE2 the two functions are called one after the other.
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+    namespace
+    {
+        // a * b + c as the compiler makes it in the two scalar functions: where the build has fused multiply-add
+        // (the compiler contracts "x * y + z" inside an expression), fused here too, in the same places; else
+        // multiply, then add. mesh_direct_test's onePassChecks holds the two to the same bytes in every build.
+        inline __m128 madd(__m128 a, __m128 b, __m128 c)
+        {
+#if defined(__FMA__)
+            return _mm_fmadd_ps(a, b, c);
+#else
+            return _mm_add_ps(_mm_mul_ps(a, b), c);
+#endif
+        }
+        // ftoi() of four floats times a power of two (exact in float, as in double): truncated, saturated
+        inline __m128i ftoi4(__m128 v)
+        {
+            const __m128i i = _mm_cvttps_epi32(v);   // out of range (and NaN): 0x80000000
+            const __m128i over = _mm_castps_si128(_mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f)));
+            return _mm_or_si128(_mm_andnot_si128(over, i), _mm_and_si128(over, _mm_set1_epi32(0x7FFFFFFF)));
+        }
+    }
+    bool characterOnePass(const uint8_t *vuData, const VU1State &state, Batch &out, uint32_t &clipOut)
+    {
+        const uint32_t top = state.top & 0x3FFu;
+        const uint32_t count = uint32_t(qw(vuData, top + 3u).i[0]) & 0x7FFFu;
+        if (count == 0 || count > 256)
+            return false;
+        for (uint32_t k = 0; k < 4; ++k)
+            std::memcpy(&out.header[2 * k], vuData + ((top + k) & 0x3FFu) * 16u, 16);
+        out.vertices.resize(count);
+        out.sent.resize(count);
+        struct Kept
+        {
+            __m128 sr[3];       // the split matrix's columns (x, y, z rows in lanes 0-2)
+            __m128 t;           // its translation
+            __m128 lightView;   // R * the bone-space light direction
+            __m128 m[4];        // the clip matrix's columns
+            __m128 l[3];        // the light rows
+            Camera cam;
+            uint32_t base;
+        };
+        constexpr int kKept = 8;
+        Kept kept[kKept];
+        int keptCount = 0;
+        Kept spare;
+        const auto load = [&](uint32_t address) { return _mm_loadu_ps(reinterpret_cast<const float *>(vuData + (address & 0x3FFu) * 16u)); };
+        const auto find = [&](uint32_t base) -> const Kept * {
+            for (int i = 0; i < keptCount; ++i)
+                if (kept[i].base == base) return &kept[i];
+            const Bone b = bone(vuData, base);
+            if (!b.ok) return nullptr;
+            Kept &k = keptCount < kKept ? kept[keptCount++] : spare;
+            k.base = base;
+            k.cam = b.cam;
+            float lv[4] = {};
+            for (int r = 0; r < 3; ++r)
+                lv[r] = b.sr[r][0] * b.lightLocal[0] + b.sr[r][1] * b.lightLocal[1] + b.sr[r][2] * b.lightLocal[2];
+            k.lightView = _mm_loadu_ps(lv);
+            for (int col = 0; col < 3; ++col) k.sr[col] = _mm_setr_ps(b.sr[0][col], b.sr[1][col], b.sr[2][col], 0.0f);
+            k.t = _mm_setr_ps(b.t[0], b.t[1], b.t[2], 0.0f);
+            for (int col = 0; col < 4; ++col) k.m[col] = load(base + 296u + uint32_t(col));
+            for (int col = 0; col < 3; ++col) k.l[col] = load(base + 16u + uint32_t(col));
+            return &k;
+        };
+        const float q = state.vf[2][2], nearW = state.vf[2][3];
+        const float k1 = state.vf[25][2], k2 = state.vf[25][3];
+        uint32_t alpha;
+        std::memcpy(&alpha, &state.vf[19][3], 4);
+        const uint32_t vi10 = uint32_t(state.vi[10]), vi15 = uint32_t(state.vi[15]);
+        const __m128 v12 = _mm_loadu_ps(state.vf[12]), v13 = _mm_loadu_ps(state.vf[13]), v14 = _mm_loadu_ps(state.vf[14]);
+        const __m128 v15 = _mm_loadu_ps(state.vf[15]), v29 = _mm_loadu_ps(state.vf[29]);
+        const __m128 zero = _mm_setzero_ps(), sixteen = _mm_set1_ps(16.0f);
+        uint32_t clipw = 0;
+        uint32_t p = top + 4u;
+        bool haveCamera = false;
+        __m128 lightSum = zero;
+        for (uint32_t v = 0; v < count; ++v)
+        {
+            const Q h = qw(vuData, p++);
+            const int bones = h.i[3];
+            if (bones < 1 || bones > 3)
+                return false;
+            __m128 pos = zero, normal = zero, c = zero, nlv = zero;
+            for (int k = 0; k < bones; ++k)
+            {
+                const __m128 N = load(p), P = load(p + 1u);
+                uint32_t base;
+                std::memcpy(&base, vuData + (p & 0x3FFu) * 16u + 12u, 4);
+                p += 2u;
+                const Kept *kb = find(base);
+                if (!kb)
+                    return false;
+                if (!haveCamera)
+                {
+                    out.camera = kb->cam;
+                    haveCamera = true;
+                }
+                const __m128 p0 = _mm_shuffle_ps(P, P, 0x00), p1 = _mm_shuffle_ps(P, P, 0x55), p2 = _mm_shuffle_ps(P, P, 0xAA),
+                             p3 = _mm_shuffle_ps(P, P, 0xFF);
+                const __m128 n0 = _mm_shuffle_ps(N, N, 0x00), n1 = _mm_shuffle_ps(N, N, 0x55), n2 = _mm_shuffle_ps(N, N, 0xAA);
+                // pos += sr0 * x + sr1 * y + sr2 * z + t * w;  normal += sr0 * nx + sr1 * ny + sr2 * nz
+                pos = _mm_add_ps(pos, madd(kb->t, p3, madd(kb->sr[2], p2, madd(kb->sr[0], p0, _mm_mul_ps(kb->sr[1], p1)))));
+                normal = _mm_add_ps(normal, madd(kb->sr[2], n2, madd(kb->sr[0], n0, _mm_mul_ps(kb->sr[1], n1))));
+                lightSum = _mm_add_ps(lightSum, kb->lightView);
+                // the clip position and the three lights' N.L, a column at a time
+                c = madd(kb->m[0], p0, c);
+                c = madd(kb->m[1], p1, c);
+                c = madd(kb->m[2], p2, c);
+                c = madd(kb->m[3], p3, c);
+                nlv = madd(kb->l[0], n0, nlv);
+                nlv = madd(kb->l[1], n1, nlv);
+                nlv = madd(kb->l[2], n2, nlv);
+            }
+            Vertex vx{};
+            vx.uv[0] = h.f[0];
+            vx.uv[1] = h.f[1];
+            vx.noKick = (h.i[2] & 0x8000) != 0;
+            alignas(16) float tmp[4];
+            _mm_store_ps(tmp, pos);
+            vx.pos[0] = tmp[0]; vx.pos[1] = tmp[1]; vx.pos[2] = tmp[2];
+            _mm_store_ps(tmp, normal);
+            vx.normal[0] = tmp[0]; vx.normal[1] = tmp[1]; vx.normal[2] = tmp[2];
+            out.vertices[v] = vx;
+            Batch::Sent &sv = out.sent[v];
+            // colour = min(vf12 * max(nl0, 0) + vf13 * max(nl1, 0) + vf14 * max(nl2, 0) + vf15, vf29), truncated
+            const __m128 lit = _mm_max_ps(zero, nlv);   // (std::max(nl, 0): a NaN stays)
+            __m128 col = _mm_add_ps(madd(v14, _mm_shuffle_ps(lit, lit, 0xAA),
+                                         madd(v12, _mm_shuffle_ps(lit, lit, 0x00), _mm_mul_ps(v13, _mm_shuffle_ps(lit, lit, 0x55)))), v15);
+            col = _mm_min_ps(v29, col);                 // (std::min(col, vf29))
+            alignas(16) uint32_t words[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(words), ftoi4(col));
+            sv.rgb[0] = words[0]; sv.rgb[1] = words[1]; sv.rgb[2] = words[2];
+            alignas(16) float cc[4];
+            _mm_store_ps(cc, c);
+            const float w = cc[3];
+            const float g[3] = {cc[0] - k1 * w, cc[1] - k1 * w, k1};
+            clipw = ((clipw << 6) | clipFlags(g, k2 * w)) & 0xFFFFFFu;
+            const bool culled = !(w - nearW > 0.0f) || (clipw & 0x3CFu) != 0u;
+            const float inv = 1.0f / w;
+            std::memcpy(&sv.st[0], &h.f[0], 4);
+            std::memcpy(&sv.st[1], &h.f[1], 4);
+            _mm_store_si128(reinterpret_cast<__m128i *>(words), ftoi4(_mm_mul_ps(_mm_mul_ps(c, _mm_set1_ps(inv)), sixteen)));
+            sv.xyz[0] = words[0]; sv.xyz[1] = words[1]; sv.xyz[2] = words[2];
+            sv.flags = uint16_t(((culled ? vi15 : uint32_t(h.i[2])) + vi10) & 0xFFFFu);
+        }
+        alignas(16) float ls[4];
+        _mm_store_ps(ls, lightSum);
+        const float l = std::sqrt(ls[0] * ls[0] + ls[1] * ls[1] + ls[2] * ls[2]);
+        for (int k = 0; k < 3; ++k)
+        {
+            out.light[k] = l > 1e-6f ? ls[k] / l : 0.0f;
+            out.lightColor[k] = state.vf[12][k];
+            out.ambient[k] = state.vf[15][k];
+            out.maxColor[k] = state.vf[29][k];
+        }
+        std::memcpy(&out.sentQ, &q, 4);
+        out.sentAlpha = alpha;
+        clipOut = clipw;
+        return true;
+    }
+#else
+    bool characterOnePass(const uint8_t *vuData, const VU1State &state, Batch &out, uint32_t &clipOut)
+    {
+        thread_local CharacterSent sent;
+        if (!decodeCharacterBatch(vuData, state, out) || !characterSentValues(vuData, state, sent) ||
+            sent.vertices.size() != out.vertices.size())
+            return false;
+        out.sent.resize(sent.vertices.size());
+        for (size_t i = 0; i < sent.vertices.size(); ++i)
+        {
+            const CharacterSent::Vertex &v = sent.vertices[i];
+            Batch::Sent &s = out.sent[i];
+            s.st[0] = v.st[0]; s.st[1] = v.st[1];
+            s.rgb[0] = v.rgb[0]; s.rgb[1] = v.rgb[1]; s.rgb[2] = v.rgb[2];
+            s.xyz[0] = v.xyz[0]; s.xyz[1] = v.xyz[1]; s.xyz[2] = v.xyz[2];
+            s.flags = v.flags;
+        }
+        out.sentQ = sent.q;
+        out.sentAlpha = sent.alpha;
+        clipOut = sent.clip;
+        return true;
+    }
+#endif
+
+    bool buildCharacterPacket(const uint8_t *vuData, const VU1State &state, std::vector<uint8_t> &packet, uint32_t &clip)
+    {
+        thread_local CharacterSent sent;
+        if (!characterSentValues(vuData, state, sent))
+            return false;
+        const uint32_t top = state.top & 0x3FFu;
+        packet.clear();
+        packet.reserve((4u + 3u * sent.vertices.size()) * 16u);
+        for (uint32_t k = 0; k < 4; ++k)
+            put(packet, vuData + ((top + k) & 0x3FFu) * 16u);
+        for (const CharacterSent::Vertex &v : sent.vertices)
+        {
+            const uint32_t st[4] = {v.st[0], v.st[1], sent.q, 0u};
+            const uint32_t rgba[4] = {v.rgb[0], v.rgb[1], v.rgb[2], sent.alpha};
+            const uint32_t xyz[4] = {v.xyz[0], v.xyz[1], v.xyz[2], v.flags};
             put(packet, st);
             put(packet, rgba);
             put(packet, xyz);
         }
-        clip = clipw;
+        clip = sent.clip;
         return true;
     }
 
@@ -699,6 +935,32 @@ bool buildCharacter(const uint8_t *data, const VU1State &state, Kind, const ps2x
     return ps2x::native::buildCharacterPacket(data, state, packet, clip) &&
            packet.size() == (4u + 3u * batch.vertices.size()) * 16u;
 }
+// Issue 135 step 1: the packet's values for a decoded character run (no packet is made, the program is not run)
+bool directCharacter(const uint8_t *data, const VU1State &state, Kind, ps2x::native::Batch &batch, uint32_t &clip)
+{
+    thread_local ps2x::native::CharacterSent sent;
+    if (!ps2x::native::characterSentValues(data, state, sent) || sent.vertices.size() != batch.vertices.size())
+        return false;
+    batch.sent.resize(sent.vertices.size());
+    for (size_t i = 0; i < sent.vertices.size(); ++i)
+    {
+        const ps2x::native::CharacterSent::Vertex &v = sent.vertices[i];
+        ps2x::native::Batch::Sent &s = batch.sent[i];
+        s.st[0] = v.st[0]; s.st[1] = v.st[1];
+        s.rgb[0] = v.rgb[0]; s.rgb[1] = v.rgb[1]; s.rgb[2] = v.rgb[2];
+        s.xyz[0] = v.xyz[0]; s.xyz[1] = v.xyz[1]; s.xyz[2] = v.xyz[2];
+        s.flags = v.flags;
+    }
+    batch.sentQ = sent.q;
+    batch.sentAlpha = sent.alpha;
+    clip = sent.clip;
+    return true;
+}
+// Issue 135 step 8b: both in one walk
+bool decodeDirectCharacter(const uint8_t *data, const VU1State &state, Kind, ps2x::native::Batch &batch, uint32_t &clip)
+{
+    return ps2x::native::characterOnePass(data, state, batch, clip);
+}
 bool matchWeapon(const uint8_t *code, uint32_t pc, uint64_t generation, Kind &kind)
 {
     if (!ps2x::native::isWeaponProgram(code, pc, generation)) return false;
@@ -713,7 +975,7 @@ bool decodeWeapon(const uint8_t *data, const VU1State &state, Kind, ps2x::native
 
 void install()
 {
-    ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter});
+    ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter, &directCharacter, &decodeDirectCharacter});
     ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch});
     ps2x::native::registerProgramDecoder({&matchWeapon, &decodeWeapon});
     ps2x::native::registerProgramDecoder({&ps2x::native::isGroundPatchProgram, &ps2x::native::decodeGroundPatchBatch});   // issue 129
@@ -722,7 +984,14 @@ void install()
 
 namespace
 {
-void installDecoders(PS2Runtime &) { dw5xl::native_decoders::install(); }
+void installDecoders(PS2Runtime &runtime)
+{
+    dw5xl::native_decoders::install();
+    // issue 133: the stage files' ground grids, read on a thread; US only (the image table's address is the US one)
+    if (dw5xl::region::isUs())
+        dw5xl::stage_ground::startLoading(PS2Runtime::getIoPaths().elfDirectory.string(), runtime.memory().getRDRAM(),
+                                          PS2_RAM_SIZE);
+}
 }
 PS2_REGISTER_GAME_OVERRIDE("DW5XL native decoders", "SLES_538.60", 0u, 0u, &installDecoders)
 PS2_REGISTER_GAME_OVERRIDE("DW5XL native decoders", "SLUS_212.99", 0u, 0u, &installDecoders)

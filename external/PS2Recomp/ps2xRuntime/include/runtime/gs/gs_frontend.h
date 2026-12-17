@@ -170,6 +170,8 @@ public:
     bool clearActiveFramebuffer(uint32_t rgba);
     // Issue 103 step 1: the game's frame record, on the GS worker in stream order (after the frame's packets)
     void endGameFrame(const GSGameFrame &frame);
+    // Issue 123 step 1: the camera at the game's camera rebuild, on the GS worker in stream order
+    void frameCamera(const GSGameFrame &camera);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
     uint64_t nativePackedGIFPacketCount() const { return m_nativePackedGIFPacketCount; }
 
@@ -211,6 +213,11 @@ private:
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
     void fillDrawBatch(GSPrimitiveBatch &batch, int vertexCount) const;   // issue 128 step 2: in place
+    // Issue 135 step 1: a batch that carries its packet's values (Batch::sent): the header's register writes, then
+    // the strip's triangles made from the values, and the GS state left as the packet would leave it. false (nothing
+    // changed): not the shape this handles; the caller makes the packet and reads it as before.
+    bool nativeMeshDirect(struct GSNativeDraw &draw, const uint8_t *header, uint32_t sizeBytes);
+    bool nativeMeshSegments(const std::shared_ptr<const ps2x::native::Batch> &mesh);   // issue 135 step 3
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
 

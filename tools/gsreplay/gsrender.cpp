@@ -24,6 +24,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_frame_queue.h"
+#include "runtime/gs/gs_render_stream.h"
 #include "runtime/gs/vulkan_pipeline_stats.h"
 #include "ps2_runtime.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -228,6 +229,12 @@ int main(int argc, char **argv)
                     ps2x::native::Scene::setSpecularPbr(true);
                     continue;
                 }
+                if (key == "stage_ground")   // issue 133: game|full; a replay knows no stage (recordings carry none), so
+                {                            // FULL changes nothing unless one is set
+                    if (value != "game" && value != "full") throw std::runtime_error("--set stage_ground=game|full");
+                    ps2x::native::Scene::setStageGroundFull(value == "full");
+                    continue;
+                }
                 if (value != "on" && value != "off") throw std::runtime_error("--set " + kv + ": name=on|off");
                 const bool on = value == "on";
                 namespace n = ps2x::native;
@@ -240,7 +247,7 @@ int main(int argc, char **argv)
                 else if (key == "buildings") n::Scene::setNativeBuildings(on);
                 else if (key == "props") n::Scene::setNativeProps(on);
                 else if (key == "world") { n::Scene::setNativeTerrain(on); n::Scene::setNativeBuildings(on); n::Scene::setNativeProps(on); }
-                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|lights|effect_shadows|fire_look|sky|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa");
+                else throw std::runtime_error("--set: shading|specular|shadows|shadow_quality|shadow_angle|bloom|lights|effect_shadows|fire_look|sky|occlusion|bounce|terrain|buildings|props|world, aa=off|smaa|taa, stage_ground=game|full");
             }
             else if (arg == "--filter" && i + 1 < argc)   // issue 101 M2: texture filtering, 0 (as the PS2), 2..16
                 ps2x::native::Scene::setTextureFilter(std::atoi(argv[++i]));
@@ -286,6 +293,12 @@ int main(int argc, char **argv)
         // Issue 103 step 1: as in the game, the frame queue in front of the renderer (only acts on GameFrame
         // records, v4 recordings; PS2X_FRAME_QUEUE=0: none)
         if (native && frameQueueWanted()) backend = makeFrameQueueBackend(std::move(backend));
+        // issue 135 step 7: the renderer on its own thread, as in the game (PS2X_RENDER_THREAD=1)
+        else if (native && renderStreamWanted())
+        {
+            backend = makeRenderStreamBackend(std::move(backend));
+            std::printf("render stream: on\n");
+        }
 
         std::FILE *file = std::fopen(recPath.c_str(), "rb");
         if (!file)
@@ -552,6 +565,9 @@ int main(int argc, char **argv)
                                         (unsigned long long)n.effectLightsCapped.load(), (unsigned long long)n.fireVolumes.load(),
                                         (unsigned long long)n.fireDrawsSkipped.load(), (unsigned long long)n.effectLightPasses.load(),
                                         n.gpuLightsNs.load() / 1e6);
+                        if (n.packFlames[1].load() || n.packFlames[2].load())   // issue 122
+                            std::printf("  pack flames: torch %llu, brazier %llu\n", (unsigned long long)n.packFlames[1].load(),
+                                        (unsigned long long)n.packFlames[2].load());
                         if (n.bloomCaptures.load() || n.bloomPasses.load())   // issue 111
                             std::printf("  bloom: level %d, captures %llu, passes %llu, dropped %llu, gpu %.3f ms\n",
                                         ps2x::native::Scene::bloom(), (unsigned long long)n.bloomCaptures.load(),
@@ -652,6 +668,13 @@ int main(int argc, char **argv)
                 getGameFrame(in, frame);
                 ++gameFrames;
                 if (initialized) backend->EndGameFrame(frame);
+                break;
+            }
+            case Op::FrameCamera:   // issue 123 (v5): the camera at the game's camera rebuild
+            {
+                GSGameFrame camera;
+                getGameFrame(in, camera);
+                if (initialized) backend->FrameCamera(camera);
                 break;
             }
             default: // ReadVram, SnapshotVram: no state change
