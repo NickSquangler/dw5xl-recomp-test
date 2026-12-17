@@ -52,6 +52,9 @@ struct VulkanGsScanoutState
     };
     std::array<RbSlot, 3> slots{};
     uint32_t ringIndex = 0;
+    // Issue 128 step 3: the fence the window thread is waiting on without the device lock (CollectFieldScanouts),
+    // set and cleared under the device lock; the GS worker does not ask it (gs_fence_poll.h)
+    const void *windowWaitsOn = nullptr;
     // A completed readback, mapped under the device lock and copied into lastFrame after it is released
     // (finishVulkanGsPresent), so the GS worker is not kept waiting by the frame copy.
     struct StagedRead

@@ -44,7 +44,8 @@ const char *name(Phase phase)
     static const char *const names[PhaseCount] = {"packet",   "call",       "nativeAdd", "nativeFlush",
                                                   "nativeWriteBack", "texDraw", "pgsRegisters", "pgsUpload",
                                                   "pgsDraw",  "pgsFlush",   "present", "shadowSetup", "nativeDecode",
-                                                  "texUpload"};
+                                                  "texUpload", "presentLock", "presentScanout", "scanoutPicture",
+                                                  "scanoutPgs", "scanoutRing", "ringPoll", "ringWait", "ringConsume"};
     return phase < PhaseCount ? names[phase] : "?";
 }
 
@@ -124,7 +125,7 @@ void AddProbe::switchTo(AddStep next)
 
 std::string addReport()
 {
-    static const char *const names[AddStepCount] = {"setup", "texture", "light", "vertices", "order", "casters", "queue"};
+    static const char *const names[AddStepCount] = {"setup", "texture", "light", "vertices", "order", "census", "casters", "world", "rtCopy", "queue"};
     static std::array<uint64_t, AddStepCount> last{};
     static uint64_t lastCalls = 0;
     static std::chrono::steady_clock::time_point lastAt{};
@@ -179,6 +180,53 @@ std::string report()
         if (!line.empty()) line += " ms per s";
     }
     last = current;
+    lastAt = now;
+    return line;
+}
+// Issue 128 step 0: decode time by batch kind
+namespace
+{
+constexpr unsigned kDecodeKinds = 8;
+std::array<std::atomic<uint64_t>, kDecodeKinds> g_decodeNs{}, g_decodeCount{};
+}
+
+void addDecode(unsigned kind, uint64_t ns)
+{
+    if (kind >= kDecodeKinds) kind = kDecodeKinds - 1u;
+    g_decodeNs[kind].fetch_add(ns, std::memory_order_relaxed);
+    g_decodeCount[kind].fetch_add(1u, std::memory_order_relaxed);
+}
+
+std::string decodeReport()
+{
+    static const char *const names[kDecodeKinds] = {"character", "terrain", "building", "prop", "weapon", "kind5", "kind6", "other"};
+    static std::array<uint64_t, kDecodeKinds> lastNs{}, lastCount{};
+    static std::chrono::steady_clock::time_point lastAt{};
+    const auto now = std::chrono::steady_clock::now();
+    std::string line;
+    std::array<uint64_t, kDecodeKinds> ns{}, count{};
+    for (unsigned i = 0; i < kDecodeKinds; ++i)
+    {
+        ns[i] = g_decodeNs[i].load(std::memory_order_relaxed);
+        count[i] = g_decodeCount[i].load(std::memory_order_relaxed);
+    }
+    if (lastAt != std::chrono::steady_clock::time_point{})
+    {
+        const double wallNs = static_cast<double>(since(lastAt, now));
+        const double perSecond = wallNs > 0 ? 1e9 / wallNs : 0.0;
+        char buf[96];
+        for (unsigned i = 0; i < kDecodeKinds; ++i)
+        {
+            if (count[i] == lastCount[i]) continue;
+            std::snprintf(buf, sizeof(buf), "%s%s=%.1f/%.0f", line.empty() ? "" : " ", names[i],
+                          double(ns[i] - lastNs[i]) / 1e6 * perSecond, double(count[i] - lastCount[i]) * perSecond);
+            line += buf;
+        }
+        if (line.empty()) line = "none";
+        line += " (ms per s / batches per s)";
+    }
+    lastNs = ns;
+    lastCount = count;
     lastAt = now;
     return line;
 }

@@ -2002,7 +2002,11 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
+        // Issue 128 step 2: a native capture's triangle is filled in its place in the capture's array
+        const bool capture = m_nativeCapture && needed == 3;
+        GSPrimitiveBatch local;
+        GSPrimitiveBatch &batch = capture ? m_nativeCapture->triangles.emplace_back() : local;
+        fillDrawBatch(batch, needed);
         updatePreferredDisplaySourceForDraw(batch);
         noteDrawWriteUnlocked(batch.state.context, &batch); // issue 023 steps 2R, 2K; issue 009 v4.2
         // DW5XL-DEBUG issue 023: PS2X_VBL_DRAW_TRACE=1 counts draws into the displayed frame buffer and elsewhere;
@@ -2031,11 +2035,8 @@ void GS::vertexKick(bool drawing)
             GSTrace::setTick(traceTick);
             GSTrace::drawPrimitive(batch, traceTick);
         }
-        if (m_nativeCapture && needed == 3)
-        {
-            m_nativeCapture->triangles.push_back(batch);
+        if (capture)
             m_nativeCapture->meshIndex.push_back({m_nativeIdx[0], m_nativeIdx[1], m_nativeIdx[2]});
-        }
         else
             m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);
@@ -2077,6 +2078,11 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
 {
     GSNativeDraw draw;
     draw.mesh = std::move(mesh);
+    if (draw.mesh)   // issue 128 step 2: at most one triangle per kick
+    {
+        draw.triangles.reserve(draw.mesh->vertices.size());
+        draw.meshIndex.reserve(draw.mesh->vertices.size());
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
         m_nativeCapture = &draw;
@@ -2086,7 +2092,10 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
     g_gifArbiterCurrentPath = 1;
     {
         ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeDecode);   // DW5XL-DEBUG issue 109
+        const auto decodeStart = std::chrono::steady_clock::now();   // DW5XL-DEBUG issue 128 step 0: by kind
         processGIFPacket(data, sizeBytes);
+        ps2x::waittimes::addDecode(draw.mesh ? unsigned(draw.mesh->kind) : 7u,
+                                   uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - decodeStart).count()));
     }
     g_gifArbiterCurrentPath = path;
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -2241,6 +2250,13 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
 GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
 {
     GSPrimitiveBatch batch{};
+    fillDrawBatch(batch, vertexCount);
+    return batch;
+}
+
+// Issue 128 step 2: the batch filled where it is kept (a native capture's array), not built and copied there
+void GS::fillDrawBatch(GSPrimitiveBatch &batch, int vertexCount) const
+{
     batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
     for (int i = 0; i < batch.vertexCount; ++i)
         batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
@@ -2262,7 +2278,6 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     const uint8_t mmag = static_cast<uint8_t>((tex1 >> 5u) & 0x1u);
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
     batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
-    return batch;
 }
 
 void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)

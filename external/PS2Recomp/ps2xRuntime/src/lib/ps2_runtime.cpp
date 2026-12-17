@@ -717,6 +717,17 @@ namespace ps2x_dev
                         std::fprintf(stderr, "[capture] ctrl: capturing fields %llu..%llu\n", static_cast<unsigned long long>(now + 1u),
                                      static_cast<unsigned long long>(now + ps2x::capture_key::length()));
                 }
+                else if (cmd == "savestate")
+                {
+                    // DW5XL-DEBUG issue 128 step 0: a save state from the control file (scripted runs start from it)
+                    std::string path;
+                    std::getline(ls >> std::ws, path);
+                    if (runtime && !path.empty())
+                    {
+                        runtime->requestStateWithPicture(true, path);
+                        std::cerr << "[dev] savestate " << path << " requested at tick " << tick << std::endl;
+                    }
+                }
                 else if (cmd == "tick")
                 {
                     std::string path;
@@ -802,6 +813,9 @@ namespace ps2x_dev
                 const std::string adds = ps2x::waittimes::addReport();
                 if (!adds.empty())
                     std::fprintf(stderr, "[nativeadd] tick=%llu %s\n", static_cast<unsigned long long>(tick), adds.c_str());
+                const std::string decodes = ps2x::waittimes::decodeReport();   // DW5XL-DEBUG issue 128 step 0
+                if (!decodes.empty())
+                    std::fprintf(stderr, "[nativedecode] tick=%llu %s\n", static_cast<unsigned long long>(tick), decodes.c_str());
             }
             {
                 // DW5XL-DEBUG issue 103 (A4): Vulkan pipelines built in this second (only when there were any) and

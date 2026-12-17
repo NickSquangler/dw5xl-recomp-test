@@ -769,7 +769,11 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &c, uint32_t rgba)
 bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, PresentationFrame &out)
 {
     ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::Present);   // DW5XL-DEBUG issue 109
-    auto lock = m_impl->access(true, true); auto &p = *m_impl;
+    auto lock = [&] {   // DW5XL-DEBUG issue 128 step 0: the lock (and the native queue drawn first) timed apart
+        ps2x::waittimes::PhaseScope lockScope(ps2x::waittimes::PresentLock);
+        return m_impl->access(true, true);
+    }();
+    auto &p = *m_impl;
     p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
     p.saveCacheEarly();
     bool gpuScanout = false;
@@ -778,6 +782,7 @@ bool GSVulkanBackend::PresentInto(const GSPresentationRequest &request, Presenta
     p.scanoutState.recycleRetired();
     try
     {
+        ps2x::waittimes::PhaseScope scanoutScope(ps2x::waittimes::PresentScanout);   // DW5XL-DEBUG issue 128 step 0
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
                         p.currentScale.load(std::memory_order_relaxed), p.dirty,
                         p.aaSamples.load(std::memory_order_relaxed) > Impl::minSamplesFor(p.currentScale.load(std::memory_order_relaxed)),
@@ -851,11 +856,16 @@ bool GSVulkanBackend::SubmitFieldScanout(const GSPresentationRequest &request)
 {
     ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::Present);   // DW5XL-DEBUG issue 109
     // GS side, in order with the game's GS work (issue 023): reads the field the PS2 has just finished showing.
-    auto lock = m_impl->access(true, true); auto &p = *m_impl;
+    auto lock = [&] {   // DW5XL-DEBUG issue 128 step 0: the lock (and the native queue drawn first) timed apart
+        ps2x::waittimes::PhaseScope lockScope(ps2x::waittimes::PresentLock);
+        return m_impl->access(true, true);
+    }();
+    auto &p = *m_impl;
     p.applyOutput(p.currentScale.load(std::memory_order_relaxed));   // NEW RENDERER switched: paraLLEl-GS's samples
     p.saveCacheEarly();
     try
     {
+        ps2x::waittimes::PhaseScope scanoutScope(ps2x::waittimes::PresentScanout);   // DW5XL-DEBUG issue 128 step 0
         presentVulkanGs(p.gs, p.device, p.scanoutState, request,
                         p.currentScale.load(std::memory_order_relaxed), p.dirty,
                         p.aaSamples.load(std::memory_order_relaxed) > Impl::minSamplesFor(p.currentScale.load(std::memory_order_relaxed)),
@@ -889,6 +899,7 @@ bool GSVulkanBackend::CollectFieldScanouts(PresentationFrame &out, uint64_t wait
         Vulkan::Fence fence = pendingFieldReadFence(p.scanoutState, waitForField);
         if (fence)
         {
+            p.scanoutState.windowWaitsOn = fence.get();   // issue 128 step 3: the GS worker does not ask it meanwhile
             lock.unlock();
             {
                 ps2x::waittimes::Scope waitScope(ps2x::waittimes::MainFence);   // DW5XL-DEBUG issue 109
@@ -898,6 +909,7 @@ bool GSVulkanBackend::CollectFieldScanouts(PresentationFrame &out, uint64_t wait
                 ps2x::waittimes::Scope waitScope(ps2x::waittimes::GsLock);   // DW5XL-DEBUG issue 109
                 lock.lock();
             }
+            p.scanoutState.windowWaitsOn = nullptr;
             fence.reset();
         }
     }

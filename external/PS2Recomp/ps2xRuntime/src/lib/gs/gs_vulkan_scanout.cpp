@@ -20,6 +20,8 @@
 #include <cstring>
 #include <chrono>
 #include "runtime/wait_times.h"   // DW5XL-DEBUG issue 109
+#include <optional>   // issue 128 step 3
+#include "gs_fence_poll.h"   // issue 128 step 3
 
 
 namespace
@@ -319,6 +321,7 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     if (pictures && *pictures && !(first.enabled && second.enabled && first.framebuffer.FBP != second.framebuffer.FBP) &&
         shownCircuit.framebuffer.DBX == 0 && shownCircuit.framebuffer.DBY == 0)
     {
+        ps2x::waittimes::PhaseScope pictureScope(ps2x::waittimes::ScanoutPicture);   // DW5XL-DEBUG issue 128 step 3
         if (Vulkan::ImageHandle image = (*pictures)(shownCircuit.framebuffer.FBP, shownCircuit.framebuffer.FBW,
                                                     shownCircuit.framebuffer.PSM, shownCircuit.width,
                                                     shownCircuit.height, pictureKx, pictureKy))
@@ -344,9 +347,11 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                 (*vramReader)(c->framebuffer.FBP, c->framebuffer.FBW, c->framebuffer.PSM,
                               c->width + c->framebuffer.DBX, c->height * 2u + c->framebuffer.DBY);   // frame-mode fields read up to twice the lines
     }
+    std::optional<ps2x::waittimes::PhaseScope> pgsScope(std::in_place, ps2x::waittimes::ScanoutPgs);   // DW5XL-DEBUG issue 128 step 3
     if (flushBeforeVsync)
         gs.flush();
     auto output = gs.vsync(info);
+    pgsScope.reset();
     if (!output.image) throw std::runtime_error("ParallelGS GPU scanout returned no image");
     if (!picture) shown = output.image;
     const uint32_t fullWidth = shown->get_width(), fullHeight = shown->get_height();
@@ -393,10 +398,12 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     // 1. Prepare current slot: it is the oldest slot in the ring (submitted 3 frames ago)
     // and must be retired first to maintain chronological presentation order.
     auto &curSlot = state.slots[state.ringIndex];
+    std::optional<ps2x::waittimes::PhaseScope> ringScope(std::in_place, ps2x::waittimes::ScanoutRing);   // DW5XL-DEBUG issue 128 step 3
     if (curSlot.pending)
     {
-        if (curSlot.fence && curSlot.fence->wait_timeout(0))
+        if ([&] { ps2x::waittimes::PhaseScope s(ps2x::waittimes::RingPoll); return gsfence::finishedWithoutWaiting(curSlot.fence.get(), state.windowWaitsOn); }())
         {
+            ps2x::waittimes::PhaseScope s(ps2x::waittimes::RingConsume);   // DW5XL-DEBUG issue 128 step 3
             consumeSlot(device, state, curSlot);
         }
         else
@@ -404,7 +411,9 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
             if (curSlot.fence)
             {
                 const uint64_t before = metricsEnabled ? nowNs() : 0;
+                std::optional<ps2x::waittimes::PhaseScope> waitScope(std::in_place, ps2x::waittimes::RingWait);   // DW5XL-DEBUG issue 128 step 3
                 const bool completed = curSlot.fence->wait_timeout(20'000'000ull);
+                waitScope.reset();
                 if (metricsEnabled)
                 {
                     ++metrics.fullRingWaits;
@@ -415,7 +424,10 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                 }
             }
             if (curSlot.pending)
+            {
+                ps2x::waittimes::PhaseScope s(ps2x::waittimes::RingConsume);   // DW5XL-DEBUG issue 128 step 3
                 consumeSlot(device, state, curSlot);
+            }
         }
     }
 
@@ -434,8 +446,9 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                 }
                 consumeSlot(device, state, nextSlot);
             }
-            else if (nextSlot.fence->wait_timeout(0))
+            else if ([&] { ps2x::waittimes::PhaseScope s(ps2x::waittimes::RingPoll); return gsfence::finishedWithoutWaiting(nextSlot.fence.get(), state.windowWaitsOn); }())
             {
+                ps2x::waittimes::PhaseScope s(ps2x::waittimes::RingConsume);   // DW5XL-DEBUG issue 128 step 3
                 consumeSlot(device, state, nextSlot);
             }
             else
@@ -446,6 +459,7 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
         }
     }
 
+    ringScope.reset();
     // Issue 101 A3.3: a picture shown whole goes to the window on the GPU when it takes pictures that way
     const bool gpuPicture = state.gpuHandoff && (picture || output.high_resolution_scanout);
     if (gpuPicture)

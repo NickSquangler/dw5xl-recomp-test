@@ -65,6 +65,14 @@ enum Phase : unsigned
     ShadowSetup,      // new renderer, once a frame at its first character: casters moved, shadow cascades fitted
     NativeDecode,     // a decoded character's GS packet read again by the GS front end (its triangles for the renderer)
     TexUpload,        // texture replacement: watching uploads and transfers (hashing the uploaded data)
+    PresentLock,      // issue 128 step 0: inside present, taking the renderer (the native renderer's queue drawn first)
+    PresentScanout,   // issue 128 step 0: inside present, paraLLEl-GS's scanout (presentVulkanGs)
+    ScanoutPicture,   // issue 128 step 3: inside the scanout, the native renderer's picture looked up
+    ScanoutPgs,       // issue 128 step 3: inside the scanout, paraLLEl-GS's flush and vsync
+    ScanoutRing,      // issue 128 step 3: inside the scanout, the readback ring (fence waits, finished reads taken)
+    RingPoll,         // issue 128 step 3: inside the ring, fences asked without waiting (wait_timeout(0))
+    RingWait,         // issue 128 step 3: inside the ring, waits for the oldest slot's fence
+    RingConsume,      // issue 128 step 3: inside the ring, finished reads taken (consumeSlot)
     PhaseCount
 };
 
@@ -98,7 +106,10 @@ enum AddStep : unsigned
     AddLight,      // flags, lighting, shine maps
     AddVertices,   // converting the vertices
     AddOrder,      // whether the queue must be drawn first (pages read/written, write-backs, effects, TAA, UI layer)
+    AddCensus,     // issue 128 step 0: issue 123's range census (PS2X_STATS only)
     AddCasters,    // shadow casters: the draw's view positions kept for the next frame's shadow map
+    AddWorld,      // issue 128 step 0: issue 123's world cache intake (static pieces)
+    AddRtCopy,     // issue 128 step 0: the draw copied into the frame's ray-traced scene
     AddQueue,      // appending: pages written, state dedup, joining the last run
     AddStepCount
 };
@@ -125,6 +136,11 @@ private:
 
 // "calls=N/s setup=ms ... perCall=ns" per second since the last call ("" on the first call).
 std::string addReport();
+
+// Issue 128 step 0: the GS front end's decode of native batches (NativeDecode) by batch kind (native::Kind, 0-7):
+// "character=ms/N ..." in ms per second and batches per second since the last call ("" on the first call).
+void addDecode(unsigned kind, uint64_t ns);
+std::string decodeReport();
 
 // For the stats loop: "site=ms ..." in ms per second of wall time since the last call, every site
 // ("" on the first call).

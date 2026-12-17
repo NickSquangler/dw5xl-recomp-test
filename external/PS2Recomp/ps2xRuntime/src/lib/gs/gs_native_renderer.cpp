@@ -2681,6 +2681,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         if (character)
             for (const Vertex &v : dv) m_charactersFar = std::max(m_charactersFar, v.view[2]);
     }
+    probe.at(ps2x::waittimes::AddRtCopy);   // issue 128 step 0
     // DW5XL-DEBUG issue 116: PS2X_RT_SKIP=<kind mask> leaves kinds out of the scene (1 character, 2 terrain, 4 building, 8 prop, 16 weapon)
     static const uint32_t s_rtSkip = [] { const char *e = std::getenv("PS2X_RT_SKIP"); return e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u; }();
     if (mesh && native::Scene::rayTraced(native::Scene::RtAll) && !(s_rtSkip & (1u << uint32_t(mesh->kind))))
