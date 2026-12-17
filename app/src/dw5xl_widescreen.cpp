@@ -125,6 +125,28 @@ constexpr uint16_t kPadL1 = 0x0400u;
 uint8_t *cameraBlock(uint8_t *ram) { return ram + uint32_t(kCameraAngles) - 0x98u; }
 struct SavedCamera { uint8_t bytes[0x30]; bool saved = false; };
 
+// Issue 134: camera 0's block keeps the picture's eye and angles (the orbit's) for the picture's whole 3D part, not
+// only while the matrices are rebuilt: the game picks what it draws from the block too (FUN_00198F60 US: the ground
+// cells to test are the box around the view's far corners, from the rebuilt matrices, and the block's eye; with the
+// game's own eye back in place, looking back towards it left the ground near the player untested: a hole). The game's
+// own values go back when the 2D part starts (FUN_0013ED70), when the picture ends, before the next rebuild, at the
+// pause menu and at the battle's end, so the game's camera logic runs on its own values as before. If something wrote
+// the block meanwhile, its write is kept (counted in g_keptOverwritten).
+struct KeptCamera { SavedCamera game; uint8_t picture[0x30]; bool active = false; };
+KeptCamera g_kept;
+uint64_t g_keptOverwritten = 0;   // DW5XL-DEBUG: PS2X_WIDESCREEN_TRACE reports it
+
+void restoreGameCamera(uint8_t *ram)
+{
+    if (!g_kept.active) return;
+    g_kept.active = false;
+    uint8_t *block = cameraBlock(ram) + 0x20;
+    if (std::memcmp(block, g_kept.picture, sizeof(g_kept.picture)) == 0)
+        std::memcpy(block, g_kept.game.bytes, sizeof(g_kept.game.bytes));
+    else
+        ++g_keptOverwritten;
+}
+
 SavedCamera orbitCamera(uint8_t *ram)
 {
     using Clock = std::chrono::steady_clock;
@@ -217,6 +239,7 @@ void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
     const int cam = int(getRegU32(ctx, 4));
     g_lastCamera = cam;   // issue 101 A2: the camera a picture is drawn with
     if (cam == 1 || cam == 2) g_otherCameraScene = g_scenes;   // issue 115: two players
+    if (cam == 0) restoreGameCamera(ram);   // issue 134: the orbit starts from the game's own camera
     const SavedCamera orbitSaved = cam == 0 && g_scene ? orbitCamera(ram) : SavedCamera{};   // issue 115
     const bool fov = usesFov(cam);
     float angles[2];
@@ -239,7 +262,11 @@ void camera(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         g_yScale = std::sqrt(g_yScale);
     }
     if (fov) std::memcpy(angleData, angles, sizeof(angles));
-    if (orbitSaved.saved) std::memcpy(cameraBlock(ram) + 0x20, orbitSaved.bytes, sizeof(orbitSaved.bytes));   // issue 115
+    if (orbitSaved.saved) {   // issue 115; issue 134: kept until the picture's 3D part is done
+        g_kept.game = orbitSaved;
+        std::memcpy(g_kept.picture, cameraBlock(ram) + 0x20, sizeof(g_kept.picture));
+        g_kept.active = true;
+    }
     if (g_scene && g_sceneAspect != dw5xl::widescreen::Aspect4x3 && cam >= 0 && cam < kCameras)
         widen(ram, cam, kFactors[g_sceneAspect]);
 }
@@ -259,6 +286,7 @@ void afterStateLoad(PS2Runtime *runtime)
 {
     if (runtime->stateLoadCount() == g_stateLoads) return;
     g_stateLoads = runtime->stateLoadCount();
+    g_kept.active = false;   // issue 134: the loaded memory has its own camera
     g_scene = g_hud = false;
     g_copies = 0;
     g_searchCopies = true;
@@ -304,10 +332,12 @@ void scene(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
         std::fprintf(stderr, "[widescreen] aspect=%s xscale=%.3f fov=%d\n", dw5xl::widescreen::kAspectNames[aspect], kFactors[aspect], fov);
     }
     originalScene(ram, ctx, runtime);
+    restoreGameCamera(ram);          // issue 134
     recordGameFrame(ram, runtime);   // issue 101 A2
     if (g_trace) {
-        std::fprintf(stderr, "[widescreen:picture] stage=%d characters=%d angle=%.4f built=%.4f volume=%.4f yscale=%.6f const=%08X,%08X\n", g_stageObjects, g_characters,
-                     g_gameAngle, g_builtAngle, g_volumeAngle, g_yScale, readWord(ram, kMathConstants[0]), readWord(ram, kMathConstants[1]));
+        std::fprintf(stderr, "[widescreen:picture] stage=%d characters=%d angle=%.4f built=%.4f volume=%.4f yscale=%.6f const=%08X,%08X keptOverwritten=%llu\n", g_stageObjects, g_characters,
+                     g_gameAngle, g_builtAngle, g_volumeAngle, g_yScale, readWord(ram, kMathConstants[0]), readWord(ram, kMathConstants[1]),
+                     static_cast<unsigned long long>(g_keptOverwritten));
         g_stageObjects = g_characters = 0;               // characters are chosen before the picture is drawn
     }
 }
@@ -349,6 +379,7 @@ void findLoadedCopies(uint8_t *ram)
 
 void start2d(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
+    restoreGameCamera(ram);   // issue 134: the 3D part is done
     if (getRegU32(ctx, 31) == k2dStartReturn && g_sceneAspect != dw5xl::widescreen::Aspect4x3) {
         g_hud = true;
         g_used = 0;
@@ -374,6 +405,7 @@ void fades(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 // Paused: a full-screen 2D screen with its own map camera, not the battle view. The battle's next picture brings that back.
 void pause(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
+    restoreGameCamera(ram);   // issue 134
     g_scene = g_hud = false;
     ps2_host_input::setGameplayActive(false);   // issue 115: the pause menu frees the mouse
     if (g_trace) std::fprintf(stderr, "[widescreen] pause menu\n");   // DW5XL-DEBUG (issue 058's test)
@@ -382,6 +414,7 @@ void pause(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 
 void battleEnd(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
+    restoreGameCamera(ram);   // issue 134
     if (getRegU32(ctx, 31) == kBattleEndReturn) {
         g_scene = g_hud = false;
         ps2_host_input::setGameplayActive(false);   // issue 115
