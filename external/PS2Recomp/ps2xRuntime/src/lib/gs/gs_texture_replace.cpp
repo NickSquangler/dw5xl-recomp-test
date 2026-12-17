@@ -511,7 +511,7 @@ void GSTextureReplacer::scan()
             // One file per texture: a DDS wins over a PNG of the same name (smaller on the GPU, as PCSX2 packs ship).
             auto [entry, added] = m_files.emplace(n, it->path());
             if (!added && ext == ".dds") entry->second = it->path();
-            if (added && n.shine) ++m_shineFiles;
+            if (added && n.shine) ++m_shineFiles, m_heightFiles += n.height ? 1u : 0u;
         }
         else
             ++skipped;
@@ -536,7 +536,7 @@ std::string GSTextureReplacer::fileName(const TextureName &n)
         std::snprintf(buf, sizeof(buf), "%" PRIx64 "-%08x.png", n.tex0Hash, n.bits);
     if (!n.shine) return buf;
     std::string spec = buf;
-    return spec.insert(spec.size() - 4, n.pbr ? ".pbr" : ".spec");   // a shine map: <name>.spec.png (issue 118: .pbr.png)
+    return spec.insert(spec.size() - 4, n.height ? ".height" : n.pbr ? ".pbr" : ".spec");   // issue 126: .height.png   // a shine map: <name>.spec.png (issue 118: .pbr.png)
 }
 
 bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
@@ -549,7 +549,8 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     const std::string base = file.substr(0, file.find('.'));
     // <name>.spec.<ext>: the texture's shine map (our own suffix, after the PCSX2 name)
     const bool pbr = lower(file).compare(base.size(), 5, ".pbr.") == 0;   // issue 118: its PBR map
-    const bool shine = pbr || lower(file).compare(base.size(), 6, ".spec.") == 0;
+    const bool height = lower(file).compare(base.size(), 8, ".height.") == 0;   // issue 126: its height map
+    const bool shine = pbr || height || lower(file).compare(base.size(), 6, ".spec.") == 0;
     const std::string name = lower(base.substr(0, base.find('_')));
     if (name.find("-mip") != std::string::npos) return false;
     std::vector<std::string> parts;
@@ -601,7 +602,7 @@ bool GSTextureReplacer::parseFileName(const std::string &file, TextureName &out)
     else if (parts.size() == 3 && hex(parts[0], a, 16) && hex(parts[1], b, 16) && parts[2].size() == 8 && hex(parts[2], bits, 8))
         ok = true;
     if (!ok || (region && !regionWidth && !regionHeight)) return false;
-    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight, shine, pbr};   // bit 14: the old TCC (see name())
+    out = {a, b, uint32_t(bits) & ~0x4000u, regionWidth, regionHeight, shine, pbr, height};   // bit 14: the old TCC (see name())
     return true;
 }
 
@@ -953,7 +954,7 @@ namespace
 {
 PackKey packKey(const TextureName &n)
 {
-    return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight, n.pbr ? kPackPbr : n.shine ? kPackShine : kPackTexture};
+    return {n.tex0Hash, n.clutHash, n.bits, n.regionWidth, n.regionHeight, n.height ? kPackHeight : n.pbr ? kPackPbr : n.shine ? kPackShine : kPackTexture};
 }
 }
 
@@ -1177,12 +1178,13 @@ bool GSTextureReplacer::rectMatches(uint64_t tex0, uint64_t clamp, uint32_t x, u
     return false;
 }
 
-bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map, bool pbr) const
+bool GSTextureReplacer::shineFor(const TextureName &texture, TextureName &map, bool pbr, bool height) const
 {
     // this palette's map first, then the image's map for every palette (named without the CLUT hash)
     map = texture;
     map.shine = true;
     map.pbr = pbr;
+    map.height = height;
     if (m_files.count(map)) return true;
     if (!map.clutHash) return false;
     map.clutHash = 0;
@@ -1204,6 +1206,16 @@ Vulkan::ImageHandle GSTextureReplacer::lookupShine(Vulkan::Device &device, uint6
         return fetch(device, map, pending);
     }
     if (!shineFor(n, map)) return {};
+    return fetch(device, map, pending);
+}
+
+Vulkan::ImageHandle GSTextureReplacer::lookupHeight(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp,
+                                                    uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool &pending)
+{
+    pending = false;
+    if (!m_heightFiles || !rectMatches(tex0, clamp, x, y, w, h)) return {};
+    TextureName n, map;
+    if (!name(tex0, texa, n, nullptr, clamp) || !shineFor(n, map, false, true)) return {};
     return fetch(device, map, pending);
 }
 

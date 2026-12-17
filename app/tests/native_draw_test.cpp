@@ -2683,6 +2683,233 @@ void specularChecks()
     fs::remove_all(root, ec);
 }
 
+// Issue 126 (GROUND DEPTH): parallax on a flat decoded terrain quad whose 64x64 texture has a height map: a raised
+// square of 16 texels (map 255, red in the texture), the rest 128 (the surface, grey). One texel is one view unit, the
+// quad 500 units from the eye. Criterion 2: seen at 60 degrees from the vertical, the square's far edge moves on screen to
+// where its top (the relief's height above the plane) projects, +-1 pixel; seen straight down, by less than 0.5 pixel.
+// Criterion 3: lit from the left (45 degrees up), the ground just right of the square gets at least 20 % less light than
+// without parallax, the ground just left of it is not darker. Criterion 1 (the shader path): a texture without a height
+// map draws exactly as with GROUND DEPTH off.
+void parallaxChecks()
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "dw5xl_native_parallax_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path folder = root / "NATIVE-DRAW-TESTELF" / "replacements";
+    fs::create_directories(folder, ec);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", root.string().c_str());
+    _putenv_s("PS2X_TEXTURE_PACK", "0");
+#else
+    setenv("PS2X_TEXTURES", root.string().c_str(), 1);
+    setenv("PS2X_TEXTURE_PACK", "0", 1);
+#endif
+    const uint32_t page = 430u, plainPage = 440u;   // with a height map; without
+    const auto inside = [](uint32_t x, uint32_t y) { return x >= 24u && x < 40u && y >= 24u && y < 40u; };
+    std::vector<uint32_t> img(64 * 64);
+    for (uint32_t y = 0; y < 64; ++y)
+        for (uint32_t x = 0; x < 64; ++x) img[y * 64 + x] = inside(x, y) ? 0x80202080u : 0x80808080u;
+    {
+        auto namer = ps2x::gs::GSTextureReplacer::createForTest();
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        namer->memory().beginTransfer(c);
+        namer->memory().upload(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(img.size() * 4u));
+        ps2x::gs::TextureName n;
+        CHECK(namer->name(specTex0(page), 0, n));
+        n.shine = true;
+        n.height = true;
+        std::vector<uint32_t> map(64 * 64);
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x)
+            {
+                const uint32_t v = inside(x, y) ? 255u : 128u;
+                map[y * 64 + x] = v | (v << 8) | (v << 16) | 0xFF000000u;
+            }
+        CHECK(ps2x::gs::savePngRgba8((folder / ps2x::gs::GSTextureReplacer::fileName(n)).string(), map.data(), 64, 64));
+    }
+    ps2x::native::Scene::setPerPixelLighting(false);
+    ps2x::native::Scene::setShadows(false);
+    ps2x::native::Scene::setAmbientOcclusion(false);
+    ps2x::native::Scene::setGlobalIllumination(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP parallax: %s\n", e.what()); return; }
+    std::vector<uint32_t> plainImg = img;   // other texels: another name, so no height map
+    for (uint32_t &w : plainImg) if (w == 0x80808080u) w = 0x80828080u;
+    for (uint32_t tp : {page, plainPage})
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = tp * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        const auto &src = tp == page ? img : plainImg;
+        b.UploadImage(reinterpret_cast<const uint8_t *>(src.data()), uint32_t(src.size() * 4u));
+    }
+    using V3 = std::array<double, 3>;
+    const auto add = [](V3 a, V3 b2, double k = 1.0) { return V3{a[0] + b2[0] * k, a[1] + b2[1] * k, a[2] + b2[2] * k}; };
+    const auto dot = [](V3 a, V3 b2) { return a[0] * b2[0] + a[1] * b2[1] + a[2] * b2[2]; };
+    const auto cross = [](V3 a, V3 b2) { return V3{a[1] * b2[2] - a[2] * b2[1], a[2] * b2[0] - a[0] * b2[2], a[0] * b2[1] - a[1] * b2[0]}; };
+    const auto unit = [&](V3 a) { const double l = std::sqrt(dot(a, a)); return V3{a[0] / l, a[1] / l, a[2] / l}; };
+    const V3 C{64.0, 48.0, 500.0};   // the quad's centre: on screen at (128, 96)
+    struct Plane { V3 n, e1, e2; };
+    const auto plane = [&](double tiltDegrees) {
+        const V3 v = unit(V3{-C[0], -C[1], -C[2]});   // towards the eye
+        const V3 up{0.0, 1.0, 0.0};
+        const V3 axis = unit(add(up, v, -dot(up, v)));   // about a nearly vertical axis: the tilt moves things sideways
+        const double a = tiltDegrees * 3.14159265358979 / 180.0;
+        Plane p;
+        p.n = add(V3{v[0] * std::cos(a), v[1] * std::cos(a), v[2] * std::cos(a)}, cross(axis, v), std::sin(a));
+        p.e1 = unit(cross(up, p.n));
+        p.e2 = cross(p.n, p.e1);
+        return p;
+    };
+    const auto point = [&](const Plane &p, double u, double v, double h) { return add(add(add(C, p.e1, u - 32.0), p.e2, v - 32.0), p.n, h); };
+    const auto proj = [](V3 P) { return std::array<double, 2>{1000.0 * P[0] / P[2], 1000.0 * P[1] / P[2]}; };
+    const Plane tilted = plane(60.0), down = plane(0.0);
+    const V3 lightLeft = unit(add(V3{down.n[0] * 0.7071, down.n[1] * 0.7071, down.n[2] * 0.7071}, down.e1, -0.7071));
+    const auto drawFrame = [&](uint32_t slot, const Plane &pl, uint32_t texPage, V3 light) {
+        auto m = std::make_shared<ps2x::native::Batch>();
+        m->kind = ps2x::native::Kind::Terrain;
+        m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+        for (int k = 0; k < 3; ++k) { m->light[k] = float(light[size_t(k)]); m->ambient[k] = 1.0f; m->maxColor[k] = 255.0f; }
+        const double corners[4][2] = {{0, 0}, {0, 64}, {64, 0}, {64, 64}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            const V3 P = point(pl, corners[i][0], corners[i][1], 0.0);
+            ps2x::native::Vertex mv{};
+            for (int k = 0; k < 3; ++k) { mv.pos[k] = float(P[size_t(k)]); mv.normal[k] = float(pl.n[size_t(k)]); }
+            m->vertices.push_back(mv);
+            const auto s2 = proj(P);
+            GSVertex &g = gv[size_t(i)];
+            g.x = float(s2[0]) + 2048.0f; g.y = float(s2[1]) + 2048.0f; g.z = uint32_t(8.0e6 / P[2]);
+            g.r = g.g = g.b = g.a = 128;
+            g.q = float(1000.0 / P[2]);
+            g.s = float(corners[i][0] / 64.0) * g.q;
+            g.t = float(corners[i][1] / 64.0) * g.q;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.tme = true;
+            p.state.context.tex0.tbp0 = texPage * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    // the height map is read in the background: draw until it is on the GPU
+    ps2x::native::Scene::setParallax(true);
+    uint64_t found = 0;
+    for (int tries = 0; tries < 300 && !found; ++tries)
+    {
+        const uint64_t before = ps2x::native::counters().parallaxDraws.load();
+        drawFrame(6, tilted, page, V3{0, 0, 0});
+        found = ps2x::native::counters().parallaxDraws.load() - before;
+        if (!found) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(found != 0);
+    const V3 none{0, 0, 0};
+    ps2x::native::Scene::setParallax(false); drawFrame(0, tilted, page, none);
+    ps2x::native::Scene::setParallax(true);  drawFrame(1, tilted, page, none);
+    ps2x::native::Scene::setParallax(false); drawFrame(2, down, page, none);
+    ps2x::native::Scene::setParallax(true);  drawFrame(3, down, page, none);
+    drawFrame(4, down, page, lightLeft);
+    drawFrame(5, tilted, plainPage, lightLeft);
+    ps2x::native::Scene::setParallax(false); drawFrame(6, tilted, plainPage, lightLeft);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t slot, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    const auto isRed = [](uint32_t w) { return int(w & 0xFF) > int((w >> 8) & 0xFF) + 40; };
+    const double D = ps2x::native::Scene::parallaxDepth();
+    // the square's far edge (the one its top moves outward from): measured boundary minus the projected one, averaged
+    // over 13 rows; returns the mean measured and the mean expected boundary
+    const auto edge = [&](uint32_t slot, const Plane &pl, double h, int farEdge, double &measured, double &expected) {
+        const double ue = farEdge > 0 ? 40.0 : 24.0;
+        const auto a = proj(point(pl, ue, 26.0, h)), bb = proj(point(pl, ue, 38.0, h)), c0 = proj(point(pl, 32.0, 32.0, h));
+        const int yc = int(std::lround(proj(point(pl, ue, 32.0, h))[1]));
+        double sumM = 0.0, sumE = 0.0;
+        int rows = 0;
+        for (int y = yc - 6; y <= yc + 6; ++y)
+        {
+            const double yy = y + 0.5;
+            const double xe = a[0] + (bb[0] - a[0]) * (yy - a[1]) / (bb[1] - a[1]);
+            const int dir = xe > c0[0] ? 1 : -1;
+            int x = int(std::lround(c0[0]));
+            if (!isRed(word(slot, x, y))) continue;
+            while (x > 0 && x < 255 && isRed(word(slot, x + dir, y))) x += dir;
+            sumM += dir > 0 ? x + 1 : x;
+            sumE += xe;
+            ++rows;
+        }
+        measured = rows ? sumM / rows : -1e9;
+        expected = rows ? sumE / rows : 1e9;
+        return rows;
+    };
+    // which edge is far: the one the top moves outward from
+    const double shift40 = proj(point(tilted, 40, 32, D))[0] - proj(point(tilted, 40, 32, 0))[0];
+    const double side40 = proj(point(tilted, 40, 32, 0))[0] - proj(point(tilted, 32, 32, 0))[0];
+    const int farEdge = shift40 * side40 > 0 ? 1 : -1;
+    double offM, offE, onM, onE, downOffM, downOffE, downOnM, downOnE;
+    const int r0 = edge(0, tilted, 0.0, farEdge, offM, offE), r1 = edge(1, tilted, D, farEdge, onM, onE);
+    const int r2 = edge(2, down, 0.0, 1, downOffM, downOffE), r3 = edge(3, down, 0.0, 1, downOnM, downOnE);
+    // criterion 3: the ground beside the square, straight down, lit from the left (u: along e1, from the ray's hit)
+    double rightOn = 0, rightOff = 0, leftOn = 0, leftOff = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const V3 d{(x + 0.5) / 1000.0, (y + 0.5) / 1000.0, 1.0};
+            const double t = dot(C, down.n) / dot(d, down.n);
+            const V3 P{d[0] * t, d[1] * t, d[2] * t};
+            const double u = dot(add(P, C, -1.0), down.e1) + 32.0, v = dot(add(P, C, -1.0), down.e2) + 32.0;
+            if (v < 28.0 || v > 36.0) continue;
+            const double on = double((word(4, x, y) >> 8) & 0xFF), off = double((word(2, x, y) >> 8) & 0xFF);
+            if (u > 40.3 && u < 41.3) { rightOn += on; rightOff += off; }
+            if (u > 22.7 && u < 23.7) { leftOn += on; leftOff += off; }
+        }
+    uint32_t plainDiff = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x) plainDiff += word(5, x, y) != word(6, x, y);
+    const double moved = onM - offM, movedExpected = onE - offE;
+    std::printf("parallax: map found %llu; 60 degrees: far edge (u %d) off %.2f (expected %.2f, %d rows), on %.2f (expected %.2f, %d rows), "
+                "moved %.2f px (expected %.2f, relief %.1f units); straight down: moved %.2f px (%d/%d rows); lit from the left: "
+                "right of the square %.2f of the light, left %.2f; no height map: %u pixels differ from OFF\n",
+                (unsigned long long)found, farEdge > 0 ? 40 : 24, offM, offE, r0, onM, onE, r1, moved, movedExpected, D,
+                downOnM - downOffM, r2, r3, rightOff > 0 ? rightOn / rightOff : -1.0, leftOff > 0 ? leftOn / leftOff : -1.0, plainDiff);
+    CHECK(r0 > 8 && r1 > 8 && r2 > 8 && r3 > 8);
+    CHECK(std::fabs(offM - offE) <= 1.0 && std::fabs(onM - onE) <= 1.0);   // each where its geometry puts it
+    CHECK(std::fabs(movedExpected) > 3.0 && std::fabs(moved - movedExpected) <= 1.0);   // criterion 2
+    CHECK(std::fabs(downOnM - downOffM) < 0.5);
+    CHECK(rightOff > 0 && rightOn <= 0.8 * rightOff);   // criterion 3
+    CHECK(leftOff > 0 && leftOn >= 0.99 * leftOff);
+    CHECK(plainDiff == 0u);   // criterion 1 (shader path)
+    ps2x::native::Scene::setParallax(false);
+    ps2x::native::Scene::setPerPixelLighting(true);
+#ifdef _WIN32
+    _putenv_s("PS2X_TEXTURES", "");
+#else
+    unsetenv("PS2X_TEXTURES");
+    unsetenv("PS2X_TEXTURE_PACK");
+#endif
+    fs::remove_all(root, ec);
+}
+
 // Issue 103 (A4): pipelines built during play are counted where they are built. The first draw of a new state builds
 // the renderer's pipelines on the drawing thread (counted for the renderer, timed); the same draw again builds none.
 // With a pipeline cache file (PS2X_PIPELINE_CACHE_DIR), a second device's same draw is counted again, and every build
@@ -3462,6 +3689,7 @@ int main()
         ps2x::gs::NativeRenderer::setTextureCache(true);   // issue 103: shine maps over cached textures
         specularChecks();
         ps2x::gs::NativeRenderer::setTextureCache(false);
+        parallaxChecks();   // issue 126 (a temporary textures folder too)
         spriteAlignChecks(4.0f, true);   // issue 101 (sharper 2D): 1:1 sprites above PS2 resolution
         spriteAlignChecks(3.75f);        // (1440p's 3.75 high-resolution pixels per PS2 pixel)
         spriteAlignChecks(2.0f);         // (the least: paraLLEl-GS's 2x2 sample grid, which the pictures never go below)

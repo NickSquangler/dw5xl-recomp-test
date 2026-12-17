@@ -19,7 +19,7 @@
 
 namespace ps2x::gs {
 // What a pack entry is: a texture's picture, or its shine map (TextureName::shine).
-constexpr uint8_t kPackTexture = 0, kPackShine = 1, kPackPbr = 2;   // kPackPbr: issue 118's .pbr maps
+constexpr uint8_t kPackTexture = 0, kPackShine = 1, kPackPbr = 2, kPackHeight = 3;   // kPackPbr: issue 118's .pbr maps, kPackHeight: issue 126's .height maps
 // The PCSX2 name fields of a texture (gs_texture_replace.h TextureName, without that header's dependencies).
 struct PackKey
 {

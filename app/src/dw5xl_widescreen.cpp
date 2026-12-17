@@ -505,6 +505,7 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("shadow_angle", text))   // issue 110 step 2: game, 45, 60
         ps2x::native::Scene::setShadowAngle(text == "game" ? 0 : text == "60" ? 60 : 45);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
+    if (ps2x::settings::loadText("parallax", text)) ps2x::native::Scene::setParallax(text == "on");   // issue 126: GROUND DEPTH
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
     if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");

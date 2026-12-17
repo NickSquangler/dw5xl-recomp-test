@@ -19,6 +19,7 @@ layout(set = 1, binding = 0) uniform texture2D uHd[];
 #define HD_TEXTURE sampler2D(uHd[nonuniformEXT(ST.pad2[0])], uHdSampler)
 layout(set = 0, binding = 5) uniform sampler uShineSampler;   // shine maps (specular highlights): trilinear
 #define SHINE_MAP sampler2D(uHd[nonuniformEXT(ST.pad2[1] & 0xffffu)], uShineSampler)
+#define HEIGHT_MAP SHINE_MAP   // issue 126 (flag 15): the height map, in the shine map's slot (terrain has no shine map)
 layout(set = 0, binding = 1) uniform sampler2D uShadow;   // phase 2: the characters' shadow map (flags bit 17)
 #define SHADOW_CMP_BINDING 6
 #include "native_shadow_cascades.h"   // issue 106: the shadow block (binding 2) and SHADOW QUALITY's cascades
@@ -56,7 +57,8 @@ struct DrawState
 	                    // texels from the texture cache (issue 103: decoded images in the HD array), 29 the texture
 	                    // cache's image with its mip levels, filtered by the GPU (issue 103 M3); their slot: region_u
 	                    // bits 20-31; 27 a 1:1 sprite (FST, one texel per PS2 pixel): texel-aligned (see main);
-	                    // issue 118: 30 PBR shading (SPECULAR PBR), 31 the shine map is a .pbr map
+	                    // issue 118: 30 PBR shading (SPECULAR PBR), 31 the shine map is a .pbr map; issue 126: 15
+	                    // parallax (GROUND DEPTH; pad2[1]: the height map's index (16 bits), the relief's height x 256)
 	uint alpha_ref;
 	float fix;          // FIX / 128
 	uint fog_color;
@@ -216,6 +218,84 @@ void main()
 	vec2 tq = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * texSize;
 	vec2 tdx = dFdx(tq), tdy = dFdy(tq);
 	vec3 pdx = dFdx(vView), pdy = dFdy(vView);   // issue 118: the surface's change per pixel, for the normal map's frame
+	// Issue 126 (GROUND DEPTH, flag 15): parallax occlusion mapping on decoded terrain. The height map (128 the surface,
+	// 0 depth below it, 255 depth above) is a relief over the flat triangle; the view ray is followed through it from
+	// its top to its bottom and every texture read takes the point where it meets the relief. A point under a rise
+	// towards the sun, and a slope facing away from it, get less of the light (relief: a factor on the colour, 1 on flat
+	// ground). Faded out where the relief's height is less than a pixel wide along the surface (far away).
+	float relief = 1.0;
+	if (flag(15) && flag(0) && dot(vNormal, vNormal) > 1e-12)
+	{
+		vec3 r = normalize(vView);   // from the eye to the point
+		vec3 N = normalize(vNormal);
+		if (dot(N, r) > 0.0) N = -N;   // the side facing the eye
+		float det = dot(pdx, cross(pdy, N));
+		if (abs(det) > 1e-20)
+		{
+			// the texture coordinate's gradient along the surface (texels per view unit): dot(gu, pdx) = tdx.x ...
+			vec3 gu = (cross(pdy, N) * tdx.x + cross(N, pdx) * tdy.x) / det;
+			vec3 gv = (cross(pdy, N) * tdx.y + cross(N, pdx) * tdy.y) / det;
+			float rn = min(dot(r, N), -0.12);   // (grazing rays: the shift is limited)
+			vec3 rt = r - dot(r, N) * N;
+			vec2 perE = vec2(dot(gu, rt), dot(gv, rt)) / rn;   // texture shift per view unit of height
+			float depth = float(ST.pad2[1] >> 16u) / 256.0;
+			float footprint = max(max(length(tdx), length(tdy)), 1e-6);   // texels per pixel
+			// faded out where the relief's height spans less than a pixel along the surface (far away)
+			float fade = smoothstep(0.25, 1.0, depth * max(length(gu), length(gv)) / footprint);
+			if (fade > 0.0)
+			{
+				float D = depth * fade;
+				vec2 mdx = tdx / ST.hd_rect.zw, mdy = tdy / ST.hd_rect.zw;
+				#define ELEVATION(uv) (D * (textureGrad(HEIGHT_MAP, ((uv) - ST.hd_rect.xy) / ST.hd_rect.zw, mdx, mdy).r * 255.0 - 128.0) / 127.0)
+				int n = int(mix(32.0, 8.0, clamp(-dot(r, N), 0.0, 1.0)));
+				float stepE = 2.0 * D / float(n);
+				float ePrev = D, hPrev = ELEVATION(tq + perE * D), eHit = -D;
+				for (int i = 1; i <= n; i++)
+				{
+					float e = D - float(i) * stepE;
+					float h = ELEVATION(tq + perE * e);
+					if (h >= e)
+					{
+						float d0 = ePrev - hPrev, d1 = e - h;   // above the relief, then at or under it
+						eHit = mix(ePrev, e, d0 / max(d0 - d1, 1e-6));
+						break;
+					}
+					ePrev = e;
+					hPrev = h;
+				}
+				tq += perE * eHit;
+				vec3 L = ST.light.xyz;
+				if (dot(L, L) > 1e-12)
+				{
+					L = normalize(L);
+					float ln = dot(L, N);
+					float shade = 1.0;
+					if (ln > 0.02)
+					{
+						vec3 lt = L - ln * N;
+						vec2 perL = vec2(dot(gu, lt), dot(gv, lt)) / ln;   // texture shift per view unit rising towards the sun
+						float occ = 0.0;
+						for (int k = 1; k <= 8; k++)
+						{
+							float e = mix(eHit, D, float(k) / 8.0);
+							occ = max(occ, (ELEVATION(tq + perL * (e - eHit)) - e) / max(0.25 * D, 1e-3));
+						}
+						shade = 1.0 - clamp(occ, 0.0, 1.0);
+					}
+					// the relief's slope bends the normal (central differences one map texel apart)
+					vec2 texel = ST.hd_rect.zw / vec2(textureSize(HEIGHT_MAP, 0));
+					float dhdu = (ELEVATION(tq + vec2(texel.x, 0.0)) - ELEVATION(tq - vec2(texel.x, 0.0))) / (2.0 * texel.x);
+					float dhdv = (ELEVATION(tq + vec2(0.0, texel.y)) - ELEVATION(tq - vec2(0.0, texel.y))) / (2.0 * texel.y);
+					vec3 bent = normalize(N - (dhdu * gu + dhdv * gv));
+					const float a = 0.45;   // the share of the light that does not come from the sun
+					float flatLit = a + (1.0 - a) * max(ln, 0.0);
+					float lit = a + (1.0 - a) * max(dot(bent, L), 0.0) * shade;
+					relief = clamp(lit / max(flatLit, 1e-3), 0.0, 1.5);
+				}
+				#undef ELEVATION
+			}
+		}
+	}
 	// Issue 101 (sharper 2D, flag 27): a sprite whose texels map 1:1 onto PS2 pixels. The GS reads texel floor(u(i))
 	// for PS2 pixel i (u taken at the pixel's corner); here texel floor(u(i)) lies exactly over PS2 pixel i, and each
 	// high-resolution pixel reads the point of it under its own centre c: t = c + floor(u - x), u - x being the same
@@ -280,7 +360,7 @@ void main()
 		// As paraLLEl-GS's ubershader (sample_texture): coordinates in the PS2 texture's texels, clamped to the
 		// texel centres, snapped to 1/16 texel; an HD replacement is sampled at the same place.
 		vec2 size = 1.0 / (ST.texel_scale * 16.0);
-		vec2 t = flag(5) ? vSTQF.xy * (1.0 / 16.0) : vSTQF.xy / vSTQF.z * size;
+		vec2 t = tq;   // (as computed above; issue 126: the point the relief puts there)
 		if (flag(27))
 			t = aligned;
 		const float inside = 1.0 / 1024.0;   // aligned sprites: clamps keep t inside the edge texels, at their edges
@@ -397,6 +477,8 @@ void main()
 			}
 		}
 	}
+	if (flag(15))
+		c.rgb = min(c.rgb * relief, 255.0);   // issue 126: the relief's light and shade
 	if (flag(17) && (!flag(16) || flag(19)))
 		c.rgb *= mix(shadow.params.x, 1.0, shadow_lit());   // corner colours, and the world (19): darkened as the ground is
 	c = floor(c);   // the GS works in whole 8-bit steps

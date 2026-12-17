@@ -336,7 +336,7 @@ struct NativeRenderer::State
     uint32_t mip;         // M2 (texture filtering): MXL (3), fixed level (1, LCM), anisotropic taps log2 (3), K (12)
     uint32_t mipBase[6];  // M2: the game's levels 1-6: TBP (14), TBW (6)
     uint32_t pad[2];      // pad[0]: the HD replacement's index in the group's array (native_draw.frag pad2[0]);
-                          // pad[1]: the shine map's index (16 bits) and the highlight's strength (16 bits, flag 26)
+                          // pad[1]: the shine map's index (16 bits) and the highlight's strength (16 bits, flag 26); issue 126: the height map's index and the relief's height x 256 (flag 15)
     float hdRect[4];      // the texels an HD replacement covers: x, y, width, height (a CLAMP region, else all)
     float light[4];       // phase 2: per-pixel lighting
     float lightColor[4];
@@ -835,12 +835,12 @@ struct NativeRenderer::Impl
     {
         size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
     };
-    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps, pbrMaps;
+    std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps, pbrMaps, heightMaps;
     // clamp: the draw's CLAMP register. Region-clamped draws (menu text, icons, portraits) use replacements named after
     // their region, as PCSX2 names them; rect gets the texels the replacement covers. shine: the texture's shine map
     // (specular highlights) instead of its replacement.
     ImageHandle replacement(GSTextureReplacer *textures, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t rect[4],
-                            bool shine = false, bool wantPbr = false, bool *gotPbr = nullptr)
+                            bool shine = false, bool wantPbr = false, bool *gotPbr = nullptr, bool height = false)
     {
         if (gotPbr) *gotPbr = false;
         if (!textures) return {};
@@ -849,7 +849,7 @@ struct NativeRenderer::Impl
         const GSMemoryShadow &memory = textures->memory();
         const uint64_t version = memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
                                  memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
-        auto &cache = shine ? (wantPbr ? pbrMaps : shineMaps) : replacements;   // issue 118: pbrMaps: .pbr first
+        auto &cache = height ? heightMaps : shine ? (wantPbr ? pbrMaps : shineMaps) : replacements;   // issue 118: pbrMaps: .pbr first; issue 126: heightMaps
         if (cache.size() > 8192) cache.clear();
         const uint64_t regionKey = (uint64_t(rect[0]) << 48) ^ (uint64_t(rect[1]) << 32) ^ (uint64_t(rect[2]) << 16) ^ rect[3];
         Replacement &r = cache[{tex0 ^ (regionKey * 0x9E3779B97F4A7C15ull), texa}];
@@ -859,7 +859,8 @@ struct NativeRenderer::Impl
             return r.image;
         }
         bool pending = false, isPbr = false;
-        ImageHandle hd = shine ? textures->lookupShine(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending, wantPbr, &isPbr)
+        ImageHandle hd = height ? textures->lookupHeight(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending)
+                       : shine ? textures->lookupShine(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending, wantPbr, &isPbr)
                                : textures->lookup(device, tex0, texa, clamp, rect[0], rect[1], rect[2], rect[3], pending);
         if (hd || !pending)   // while one is still loading, ask again
         {
@@ -2284,6 +2285,26 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (strength << 16);
             ++native::counters().shineDraws;
             if (isPbr) ++native::counters().pbrDraws;
+        }
+    }
+    // Issue 126 (GROUND DEPTH): decoded terrain whose texture has a height map (<name>.height.png) gets parallax
+    // occlusion mapping (flag 15; pad[1]: the map's index (16 bits) and the relief's height in 1/256 view units). The
+    // floor's programs light nothing themselves (issue 129: light 0): the relief is shaded by the frame's sun (the
+    // first character's light, as the sky takes it), in the light slot those draws leave unused.
+    if ((flags & 1u) && mesh && mesh->kind == native::Kind::Terrain && !readsPicture && native::Scene::parallax() && textures &&
+        textures->hasHeightMaps())
+    {
+        uint32_t heightRect[4];
+        if (ImageHandle map = m_impl->replacement(textures, tex0Bits(c.tex0), texaBits(s.texa), c.clamp, heightRect, true, false, nullptr, true))
+        {
+            flags |= 1u << 15;
+            if (!(flags & (1u << 20)))   // without an HD replacement the map covers the same texels one would
+                for (int k = 0; k < 4; ++k) st.hdRect[k] = float(heightRect[k]);
+            const uint32_t depth = uint32_t(std::lround(std::min(native::Scene::parallaxDepth(), 255.0f) * 256.0f));
+            st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (std::min(depth, 0xFFFFu) << 16);
+            const bool unlit = mesh->light[0] == 0.0f && mesh->light[1] == 0.0f && mesh->light[2] == 0.0f;
+            for (int k = 0; k < 3; ++k) st.light[k] = unlit ? m_light[k] : mesh->light[k];
+            ++native::counters().parallaxDraws;
         }
     }
     const uint32_t csel = (c.alpha >> 4) & 3u;

@@ -170,6 +170,18 @@ namespace ps2x::native
     }
     int Scene::shadowQuality() { return g_shadowQuality.load(std::memory_order_relaxed); }
     namespace { std::atomic<int> g_bloom{0}; }   // issue 111: OFF until the owner has looked
+    namespace { std::atomic<bool> g_parallax{false}; }   // issue 126: OFF until the owner has looked
+    bool Scene::parallax() { return g_parallax.load(std::memory_order_relaxed); }
+    void Scene::setParallax(bool on) { g_parallax.store(on, std::memory_order_relaxed); }
+    float Scene::parallaxDepth()
+    {
+        static const float depth = [] {   // DW5XL-DEBUG issue 126
+            const char *v = std::getenv("PS2X_PARALLAX_DEPTH");
+            const float d = v && *v ? float(std::atof(v)) : 4.0f;
+            return d > 0.0f && d < 255.0f ? d : 4.0f;
+        }();
+        return depth;
+    }
     int Scene::bloom() { return g_bloom.load(std::memory_order_relaxed); }
     void Scene::setBloom(int level) { g_bloom.store(std::clamp(level, 0, 3), std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_effectLights{false}; std::atomic<int> g_fireLook{0}; }   // issue 112: off until judged

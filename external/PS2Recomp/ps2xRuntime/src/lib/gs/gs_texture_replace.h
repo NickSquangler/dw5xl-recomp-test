@@ -62,10 +62,11 @@ struct TextureName
     uint32_t regionWidth = 0, regionHeight = 0;   // a region-clamped part: its size (0 on an axis without a region)
     bool shine = false;      // the texture's shine map (.spec), not its picture
     bool pbr = false;        // issue 118: with shine, its PBR map (.pbr: roughness, metalness, normal) instead
+    bool height = false;     // issue 126: with shine, its height map (.height: 128 the surface, darker deeper) instead
     bool operator==(const TextureName &o) const
     {
         return tex0Hash == o.tex0Hash && clutHash == o.clutHash && bits == o.bits && regionWidth == o.regionWidth &&
-               regionHeight == o.regionHeight && shine == o.shine && pbr == o.pbr;
+               regionHeight == o.regionHeight && shine == o.shine && pbr == o.pbr && height == o.height;
     }
 };
 struct TextureNameHash
@@ -73,7 +74,7 @@ struct TextureNameHash
     size_t operator()(const TextureName &n) const
     {
         return size_t(n.tex0Hash ^ (n.clutHash * 31u) ^ (uint64_t(n.bits) << 7) ^ (uint64_t(n.regionWidth) << 40) ^
-                      (uint64_t(n.regionHeight) << 52) ^ (n.shine ? 0x5bd1e995u : 0u) ^ (n.pbr ? 0x27d4eb2fu : 0u));
+                      (uint64_t(n.regionHeight) << 52) ^ (n.shine ? 0x5bd1e995u : 0u) ^ (n.pbr ? 0x27d4eb2fu : 0u) ^ (n.height ? 0x165667b1u : 0u));
     }
 };
 
@@ -156,11 +157,15 @@ public:
                                     bool *gotPbr = nullptr);
     bool hasShineMaps() const { return m_shineFiles != 0; }
     // Exposed for tests: which shine map a texture of this name uses (false: none).
-    bool shineFor(const TextureName &texture, TextureName &map, bool pbr = false) const;
+    bool shineFor(const TextureName &texture, TextureName &map, bool pbr = false, bool height = false) const;
+    // Issue 126: the texture's height map (<name>.height.png, parallax on the ground); as lookupShine
+    Vulkan::ImageHandle lookupHeight(Vulkan::Device &device, uint64_t tex0, uint64_t texa, uint64_t clamp, uint32_t x,
+                                     uint32_t y, uint32_t w, uint32_t h, bool &pending);
+    bool hasHeightMaps() const { return m_heightFiles != 0; }
     // For tests: a replacement file known by name (as scan() finds them; not read).
     void addFileForTest(const TextureName &n)
     {
-        if (m_files.emplace(n, std::filesystem::path()).second && n.shine) ++m_shineFiles;
+        if (m_files.emplace(n, std::filesystem::path()).second && n.shine) ++m_shineFiles, m_heightFiles += n.height ? 1u : 0u;
     }
 
     // Issue 108 step 0, the shine census (PS2X_SHINE_CENSUS=<folder>): the images the characters are drawn with,
@@ -230,6 +235,7 @@ private:
     bool m_dump = false;
     std::unordered_map<TextureName, std::filesystem::path, TextureNameHash> m_files;
     size_t m_shineFiles = 0;   // how many of m_files are shine maps (none: lookupShine costs nothing)
+    size_t m_heightFiles = 0;  // issue 126: how many of them are height maps
     // The pack file (all of m_files in one file, ready for the GPU), or null while it is missing/stale (then built by
     // m_packBuilder for the next session).
     std::unique_ptr<TexturePack> m_pack;

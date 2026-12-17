@@ -122,6 +122,7 @@ namespace ps2x::native
         std::atomic<uint64_t> pictureLoads{0}, pictureStores{0};
         std::atomic<uint64_t> shineDraws{0};      // character draws with a shine map (specular highlights)
         std::atomic<uint64_t> pbrDraws{0};        // issue 118: of them, with a .pbr map (SPECULAR PBR)
+        std::atomic<uint64_t> parallaxDraws{0};   // issue 126: terrain draws with a height map (GROUND DEPTH)
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
         // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
@@ -267,6 +268,11 @@ namespace ps2x::native
         // Issue 111: BLOOM 0 OFF, 1 LOW, 2 MEDIUM, 3 HIGH (a glow from the frame's additive light effects)
         static int bloom();
         static void setBloom(int level);
+        // Issue 126: GROUND DEPTH (parallax occlusion mapping on decoded terrain whose texture has a height map);
+        // parallaxDepth: the relief's height in view units (PS2X_PARALLAX_DEPTH, default 4)
+        static bool parallax();
+        static void setParallax(bool on);
+        static float parallaxDepth();
         // Issue 112: EFFECT LIGHTS (fire, hit sparks and musou effects light what is around them) and FIRE LOOK
         // (0 GAME: the game's flame pictures, 1 NEW: a ray-marched flame volume in their place)
         static bool effectLights();

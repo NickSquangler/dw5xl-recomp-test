@@ -1328,6 +1328,116 @@ def cmd_pbr(args) -> int:
     return 0
 
 
+# Issue 126 step 1: height maps for parallax on the ground. 128 = the surface, darker = deeper. From the texture's
+# brightness: high-passed (painted light and shade larger than the radius removed, so a dark patch of dirt is no pit),
+# dark narrow lines (cracks, gaps between stones: a black top-hat) pushed further down, then stretched so the deepest
+# 2 % reach 16 and the highest 2 % 240 at most (128 kept), and softened a little.
+def height_map(texture, radius: float = 8.0, crack: int = 5, crack_gain: float = 1.5, soft: float = 0.7):
+    """height map ('L', the texture's size) from a Pillow image; radius and crack in pixels of that image"""
+    from PIL import Image, ImageChops, ImageFilter
+    lum = texture.convert('RGB').convert('L')
+    detail = ImageChops.subtract(lum, lum.filter(ImageFilter.GaussianBlur(radius)), 1.0, 128)   # 128 = flat
+    k = max(3, crack | 1)
+    closed = lum.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.MinFilter(k))
+    cracks = ImageChops.subtract(closed, lum).point(lambda v: min(255, round(v * crack_gain)))
+    height = ImageChops.subtract(detail, cracks)
+    hist = height.histogram()
+    total = sum(hist) or 1
+
+    def quantile(q: float) -> int:
+        acc = 0
+        for v, c in enumerate(hist):
+            acc += c
+            if acc >= q * total:
+                return v
+        return 255
+    lo, hi = quantile(0.02), quantile(0.98)
+    span = max(128 - lo, hi - 128, 1)
+    scale = 112.0 / span
+    height = height.point(lambda v: max(0, min(255, round(128 + (v - 128) * scale))))
+    if soft > 0:
+        height = height.filter(ImageFilter.GaussianBlur(soft))
+    return height
+
+
+def height_preview(path: str, texture, height) -> None:
+    """colour | height | the texture lit from the top left by the height's slopes"""
+    from PIL import Image, ImageChops, ImageFilter
+    w, h = texture.size
+    s = 256 / max(w, h)
+    tw, th = max(1, int(w * s)), max(1, int(h * s))
+    col = texture.convert('RGB').resize((tw, th))
+    hm = height.resize((tw, th))
+    g = 3
+    nx = hm.filter(ImageFilter.Kernel((3, 3), [g, 0, -g, 2 * g, 0, -2 * g, g, 0, -g], 8, 128))
+    ny = hm.filter(ImageFilter.Kernel((3, 3), [-g, -2 * g, -g, 0, 0, 0, g, 2 * g, g], 8, 128))
+    shade = ImageChops.add(ImageChops.invert(nx), ImageChops.invert(ny), 1.0, -127)
+    light = shade.point(lambda v: min(255, v * 2))
+    lit = ImageChops.multiply(col, Image.merge('RGB', (light, light, light)))
+    sheet = Image.new('RGB', (tw * 3 + 8, th), (32, 32, 32))
+    for i, im in enumerate([col, hm.convert('RGB'), lit]):
+        sheet.paste(im, (i * (tw + 4), 0))
+    sheet.save(path)
+
+
+def ground_census(folder: str, kinds: str) -> list:
+    """image names (hash-tbp, as the census writes them) of ground.tsv rows drawn by one of these kinds, most drawn first"""
+    names = []
+    for line in open(os.path.join(folder, 'ground.tsv'), encoding='utf-8'):
+        if line.startswith('#') or line.startswith('draws'):
+            continue
+        cols = line.rstrip('\n').split('\t')
+        if len(cols) >= 6 and any(k in cols[5] for k in kinds):
+            names.append(cols[3])
+    return names
+
+
+def cmd_height(args) -> int:
+    from PIL import Image
+    folder = args.replacements
+    names = list(args.images)
+    if args.census:
+        names += [n for n in ground_census(args.census, args.kinds) if n not in names]
+    if not names:
+        print('no textures: give image names or --census')
+        return 1
+    if args.preview:
+        os.makedirs(args.preview, exist_ok=True)
+    files = os.listdir(folder)
+    skip = set()
+    skip_file = os.path.join(folder, 'height_skip.txt')   # textures the review turned down (hash per line, # comments)
+    if os.path.exists(skip_file):
+        for line in open(skip_file, encoding='utf-8'):
+            line = line.split('#')[0].strip()
+            if line:
+                skip.add(line)
+    for name in names:
+        hashpart = name.split('-')[0]
+        if hashpart in skip:
+            print(f'{name}: in height_skip.txt: skipped')
+            continue
+        textures = sorted(t for t in files if t.startswith(hashpart + '-') and t.count('-') == 2
+                          and t.lower().endswith(('.dds', '.png')) and t.count('.') == 1)
+        if not textures:
+            print(f'{name}: no HD texture with hash {hashpart}: skipped')
+            continue
+        tex = Image.open(os.path.join(folder, textures[0]))
+        tex.load()
+        size = tex.size
+        if max(tex.size) > args.max_size:
+            k = args.max_size / max(tex.size)
+            tex = tex.convert('RGBA').resize((max(1, round(tex.size[0] * k)), max(1, round(tex.size[1] * k))), Image.LANCZOS)
+        unit = max(tex.size) / 1024.0
+        height = height_map(tex, args.radius * unit, max(3, round(args.crack * unit)), args.crack_gain)
+        out = os.path.join(folder, name + '.height.png')
+        if not args.dry_run:
+            height.save(out)
+        if args.preview:
+            height_preview(os.path.join(args.preview, name + '.height-preview.png'), tex, height)
+        print(f'{name}: from {textures[0]} {size[0]}x{size[1]} (map {tex.size[0]}x{tex.size[1]}) -> {"(dry run)" if args.dry_run else out}')
+    return 0
+
+
 def cmd_materials(_args) -> int:
     print('material  shine  sharp  map red  map alpha  exponent')
     for name, (shine, sharp, _) in MATERIALS.items():
@@ -1367,6 +1477,18 @@ def main(argv=None) -> int:
     b.add_argument('--max-size', type=int, default=2048, help='largest map side (default 2048)')
     b.add_argument('--dry-run', action='store_true', help='previews only, no .pbr.png written')
     b.set_defaults(fn=cmd_pbr)
+    e = sub.add_parser('height', help='issue 126: height maps (.height.png) for parallax on the ground (Pillow)')
+    e.add_argument('replacements', help='<textures>/<serial>/replacements (reads the HD textures)')
+    e.add_argument('images', nargs='*', help='image names as the census writes them (hash-tbp)')
+    e.add_argument('--census', help='a PS2X_SHINE_CENSUS folder: the ground.tsv textures drawn by --kinds')
+    e.add_argument('--kinds', default='t', help='census kinds to take (default t: decoded terrain)')
+    e.add_argument('--preview', help='folder for preview sheets (colour | height | lit)')
+    e.add_argument('--radius', type=float, default=16.0, help='painted shading wider than this (1024-pixel units) is removed (default 16)')
+    e.add_argument('--crack', type=float, default=6.0, help='widest crack pushed down (1024-pixel units, default 6)')
+    e.add_argument('--crack-gain', type=float, default=1.5, help='how much further cracks sink (default 1.5)')
+    e.add_argument('--max-size', type=int, default=1024, help='largest map side (default 1024)')
+    e.add_argument('--dry-run', action='store_true', help='previews only, no .height.png written')
+    e.set_defaults(fn=cmd_height)
     t = sub.add_parser('materials', help='the material table')
     t.set_defaults(fn=cmd_materials)
     args = ap.parse_args(argv)

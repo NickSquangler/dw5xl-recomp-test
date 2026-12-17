@@ -259,5 +259,36 @@ class PbrMapsTest(unittest.TestCase):
         self.assertGreater(nx.getpixel((49, 48)), 128)
 
 
+@unittest.skipUnless(PilImage, 'Pillow is not installed')
+class HeightMapTest(unittest.TestCase):
+    """Issue 126: height_map on a synthetic ground texture: bright stones with dark gaps on the left, flat ground with
+    a large painted dark patch on the right (spec criterion 5: stones above gaps, the patch within 10 % of 128)."""
+
+    def texture(self):
+        rnd = random.Random(126)
+        w, h = 192, 128
+        img = PilImage.new('RGB', (w, h))
+        px = img.load()
+        for y in range(h):
+            for x in range(w):
+                n = rnd.randint(-4, 4)
+                if x < 96:
+                    gap = x % 12 < 2 or y % 12 < 2          # 10 x 10 stones, 2-pixel gaps
+                    v = 60 if gap else 170
+                else:
+                    v = 90 if 120 <= x < 168 and 40 <= y < 88 else 120   # 48 x 48 painted patch
+                px[x, y] = (v + n, v + n, v + n)
+        return img
+
+    def test_stones_gaps_patch(self):
+        h = sm.height_map(self.texture(), radius=6.0, crack=5, crack_gain=1.5)
+        stones = [h.getpixel((x, y)) for y in range(12, 84, 12) for x in range(12, 84, 12)
+                  for x, y in [(x + 6, y + 6)]]
+        gaps = [h.getpixel((x, y)) for y in range(12, 84, 12) for x in range(12, 84, 12) for x, y in [(x, y + 6)]]
+        patch = [h.getpixel((x, y)) for y in range(56, 72) for x in range(136, 152)]
+        self.assertGreater(sum(stones) / len(stones), sum(gaps) / len(gaps) + 40)
+        self.assertLessEqual(abs(sum(patch) / len(patch) - 128), 12.8)
+
+
 if __name__ == '__main__':
     unittest.main()

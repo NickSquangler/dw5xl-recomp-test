@@ -170,6 +170,12 @@ int main(int argc, char **argv)
                     S::setRayTracingMask(value == "on" ? (S::rayTracingMask() | bit) : (S::rayTracingMask() & ~bit));
                     continue;
                 }
+                if (key == "parallax")   // issue 126: GROUND DEPTH on|off (acts on decoded terrain: not on a replay of
+                {                        // plain triangles)
+                    if (value != "on" && value != "off") throw std::runtime_error("--set parallax=on|off");
+                    ps2x::native::Scene::setParallax(value == "on");
+                    continue;
+                }
                 if (key == "sky")   // issue 114: game|new
                 {
                     if (value != "game" && value != "new") throw std::runtime_error("--set sky=game|new");
@@ -532,6 +538,8 @@ int main(int argc, char **argv)
                             std::printf("  specular: %s, shine-mapped draws %llu, with a .pbr map %llu\n",
                                         ps2x::native::Scene::specularPbr() ? "pbr" : "on",
                                         (unsigned long long)n.shineDraws.load(), (unsigned long long)n.pbrDraws.load());
+                        if (n.parallaxDraws.load())   // issue 126
+                            std::printf("  ground depth: draws with a height map %llu\n", (unsigned long long)n.parallaxDraws.load());
                         if (n.skyDraws.load() || n.skyPasses.load())   // issue 114
                             std::printf("  sky: game sky draws left out %llu, sky passes %llu (with the world's rotation %llu), sun passes %llu\n",
                                         (unsigned long long)n.skyDraws.load(), (unsigned long long)n.skyPasses.load(),
