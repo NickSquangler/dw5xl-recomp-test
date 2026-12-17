@@ -188,6 +188,10 @@ void equivalenceChecks()
         for (const GSNativeDraw &part : nat->natives)
         {
             CHECK(part.mesh == nat->natives[0].mesh && part.meshIndex.size() == part.triangles.size());
+            // issue 130 step 1: the renderer skips its per-triangle state check for native draws: every triangle of
+            // a part has the first's state byte for byte and is one triangle
+            for (const GSPrimitiveBatch &t : part.triangles)
+                CHECK(t.vertexCount == 3 && std::memcmp(&t.state, &part.triangles[0].state, sizeof(t.state)) == 0);
             d.triangles.insert(d.triangles.end(), part.triangles.begin(), part.triangles.end());
             d.meshIndex.insert(d.meshIndex.end(), part.meshIndex.begin(), part.meshIndex.end());
         }

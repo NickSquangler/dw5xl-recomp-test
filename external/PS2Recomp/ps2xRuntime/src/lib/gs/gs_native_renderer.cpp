@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "ps2_runtime.h"   // issue 121: the game folder (sky_stages.txt); before Windows headers
+#include "gs_replacement_memo.h"
 #include "gs_native_renderer.h"
 #include "gs_scene_phase.h"
 #include "runtime/wait_times.h"
@@ -836,6 +837,7 @@ struct NativeRenderer::Impl
         size_t operator()(const std::pair<uint64_t, uint64_t> &k) const { return size_t(k.first * 0x9E3779B97F4A7C15ull ^ k.second); }
     };
     std::unordered_map<std::pair<uint64_t, uint64_t>, Replacement, PairHash> replacements, shineMaps, pbrMaps, heightMaps;
+    ReplacementMemo<ImageHandle> replacementMemo;   // issue 130 step 2: the last answer per kind while memory stays
     // clamp: the draw's CLAMP register. Region-clamped draws (menu text, icons, portraits) use replacements named after
     // their region, as PCSX2 names them; rect gets the texels the replacement covers. shine: the texture's shine map
     // (specular highlights) instead of its replacement.
@@ -844,6 +846,16 @@ struct NativeRenderer::Impl
     {
         if (gotPbr) *gotPbr = false;
         if (!textures) return {};
+        // issue 130 step 2: the same registers with no memory change since the last ask of this kind: the same answer
+        using Memo = ReplacementMemo<ImageHandle>;
+        const Memo::Kind kind = height ? Memo::Height : shine ? (wantPbr ? Memo::ShinePbr : Memo::Shine) : Memo::Plain;
+        const uint64_t generation = textures->memory().generation();
+        if (const Memo::Entry *m = replacementMemo.find(kind, textures, generation, tex0, texa, clamp))
+        {
+            std::memcpy(rect, m->rect, sizeof(m->rect));
+            if (gotPbr) *gotPbr = m->pbr;
+            return m->image;
+        }
         const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
         TextureRegion::fromClamp(tex0, clamp).rect(tex0, rect[0], rect[1], rect[2], rect[3]);
         const GSMemoryShadow &memory = textures->memory();
@@ -856,6 +868,7 @@ struct NativeRenderer::Impl
         if (r.version == version)
         {
             if (gotPbr) *gotPbr = r.pbr;
+            replacementMemo.store(kind, textures, generation, tex0, texa, clamp, rect, r.image, r.pbr);
             return r.image;
         }
         bool pending = false, isPbr = false;
@@ -867,6 +880,7 @@ struct NativeRenderer::Impl
             r.version = version;
             r.image = hd;
             r.pbr = isPbr && hd;
+            replacementMemo.store(kind, textures, generation, tex0, texa, clamp, rect, hd, r.pbr);   // (not while loading)
         }
         if (gotPbr) *gotPbr = isPbr && hd;
         return hd;
@@ -1646,7 +1660,7 @@ NativeRenderer::Add NativeRenderer::add(const GSNativeDraw &draw, GSTextureRepla
         ++m_stats.refused;
         return Add::No;
     }
-    return addPrims(draw.mesh.get(), draw.triangles.data(), draw.triangles.size(), draw.meshIndex.data(), textures);
+    return addPrims(draw.mesh.get(), draw.triangles.data(), draw.triangles.size(), draw.meshIndex.data(), textures, draw.oneState);
 }
 
 NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures)
@@ -1654,9 +1668,9 @@ NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch &prim, GSTextureR
     return addPrims(nullptr, &prim, 1, nullptr, textures);
 }
 
-NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures)
+NativeRenderer::Add NativeRenderer::add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures, bool oneState)
 {
-    return addPrims(nullptr, prims, count, nullptr, textures);
+    return addPrims(nullptr, prims, count, nullptr, textures, oneState);
 }
 
 bool NativeRenderer::readsTransferTarget(const GSTransferCommand &command) const
@@ -1701,7 +1715,7 @@ static bool spriteAligned(const GSPrimitiveBatch *prims, size_t count, bool line
 }
 
 NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
-                                             const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures)
+                                             const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState)
 {
     ps2x::waittimes::AddProbe probe;   // DW5XL-DEBUG issue 109: the intake's steps, sampled
     using R = native::Counters::Refusal;
@@ -1732,7 +1746,10 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                a.clamp == b.clamp && a.alpha == b.alpha && a.test == b.test && a.fba == b.fba &&
                a.miptbp1 == b.miptbp1 && a.miptbp2 == b.miptbp2;
     };
-    for (size_t i = 0; i < count; ++i)   // one state for the whole batch
+    // one state for the whole batch; issue 130 step 1: a caller that split its triangles by an exact comparison of
+    // their states (oneState) has only the first's shape to check (the loop below cost per triangle on every draw)
+    if (oneState && prims[0].vertexCount != primVertices) return refuse(R::RefuseShape, __LINE__);
+    for (size_t i = 0; i < (oneState ? 0u : count); ++i)
     {
         const GSPrimitiveBatch &t = prims[i];
         if (t.vertexCount != primVertices) return refuse(R::RefuseShape, __LINE__);
@@ -1785,6 +1802,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const bool character = mesh && mesh->kind == native::Kind::Character;
     // issue 110 step 3: weapons are lit, shaded and receive shadows as the characters carrying them
     const bool characterLike = character || (mesh && mesh->kind == native::Kind::Weapon);
+    probe.at(ps2x::waittimes::AddSetupFrame);   // DW5XL-DEBUG issue 130 step 1
     for (native::Scene::GameFrame record; native::Scene::popGameFrame(record);)   // A2: arrived in stream order
     {
         m_previousGameFrame = m_gameFrame;
@@ -1829,12 +1847,19 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (clearsScene) m_sceneClears = true;
     if (newFrame)
     {
+        // DW5XL-DEBUG issue 130 step 1: the frame start timed whole and by part
+        struct FsTimer
+        {
+            unsigned part;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~FsTimer() { ps2x::waittimes::addFrameStart(part, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count())); }
+        } fsAll{ps2x::waittimes::FsAll};
         auto &n = native::counters();
         (m_recordsThisFrame == 0 ? n.framesWithoutRecord : m_recordsThisFrame == 1 ? n.framesWithOneRecord
                                                                                    : n.framesWithMoreRecords)++;
         m_recordsThisFrame = 0;
         traceFrameEnd();   // DW5XL-DEBUG issue 103 step 4
-        finishCascades();   // issue 109 step 6: the casters back from the helper before they are swapped
+        { FsTimer t{ps2x::waittimes::FsCascades}; finishCascades(); }   // issue 109 step 6: the casters back from the helper before they are swapped
         m_frameField = m_field;
         if (m_collected)
         {
@@ -1884,6 +1909,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     }
     // The ground passes (shadows, occlusion, bounce light) work on what is drawn before the frame's first
     // character: that part of the scene is drawn first, then they run, then the rest of the scene follows.
+    probe.at(ps2x::waittimes::AddSetupChar);   // DW5XL-DEBUG issue 130 step 1
     if (character && !m_frameBuilt)
     {
         // issue 116: traced sun shadows run with the other effects, before the HUD (no ground pass, no maps)

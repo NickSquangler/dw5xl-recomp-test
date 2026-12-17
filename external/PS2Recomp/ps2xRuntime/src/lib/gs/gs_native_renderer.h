@@ -49,7 +49,8 @@ public:
     // Scene pass (issue 101 phase 3): any GS triangle or sprite, as the GS got it.
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
     // Issue 109 step 4b: consecutive plain primitives with the same state, together (one state's checks once).
-    Add add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures);
+    // Issue 130 step 1: oneState = the caller compared every primitive's state byte for byte with the first's.
+    Add add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures, bool oneState = false);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any() || m_fx.alone; }
@@ -127,7 +128,7 @@ private:
     struct State;
     struct Impl;
     Add addPrims(const native::Batch *mesh, const GSPrimitiveBatch *prims, size_t count,
-                 const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures);
+                 const std::array<uint16_t, 3> *meshIndex, GSTextureReplacer *textures, bool oneState = false);
     void buildShadowFrame(const GSContext &c, const native::Batch &mesh, bool shadows, bool ao, bool gi);
     std::unique_ptr<Impl> m_impl;
     std::vector<Draw> m_draws;       // runs of draws that share their pipeline state

@@ -101,8 +101,17 @@ namespace
 {
 std::array<std::atomic<uint64_t>, AddStepCount> g_addNs{};
 std::atomic<uint64_t> g_addCalls{0};
+std::array<std::atomic<uint64_t>, FsCount> g_frameStartNs{};
+std::atomic<uint64_t> g_frameStarts{0};
 thread_local unsigned t_addCounter = 0;
 } // namespace
+
+void addFrameStart(unsigned part, uint64_t ns)
+{
+    if (part >= FsCount) return;
+    g_frameStartNs[part].fetch_add(ns, std::memory_order_relaxed);
+    if (part == FsAll) g_frameStarts.fetch_add(1, std::memory_order_relaxed);
+}
 
 AddProbe::AddProbe() : m_on((t_addCounter++ % kAddSample) == 0)
 {
@@ -125,7 +134,7 @@ void AddProbe::switchTo(AddStep next)
 
 std::string addReport()
 {
-    static const char *const names[AddStepCount] = {"setup", "texture", "light", "vertices", "order", "census", "casters", "world", "rtCopy", "queue"};
+    static const char *const names[AddStepCount] = {"setup", "setupFrame", "setupChar", "texture", "light", "vertices", "order", "census", "casters", "world", "rtCopy", "queue"};
     static std::array<uint64_t, AddStepCount> last{};
     static uint64_t lastCalls = 0;
     static std::chrono::steady_clock::time_point lastAt{};
@@ -152,6 +161,21 @@ std::string addReport()
         std::snprintf(buf, sizeof(buf), " | sum=%.0f ms per s, perCall=%.0f ns (1 call in %u timed)",
                       sumNs / 1e6 * perSecond, calls > lastCalls ? sumNs / double(calls - lastCalls) : 0.0, kAddSample);
         line += buf;
+        // issue 130 step 1: frame starts, timed whole
+        static std::array<uint64_t, FsCount> lastFs{};
+        static uint64_t lastStarts = 0;
+        static const char *const fsNames[FsCount] = {"cascades", "worldCasters", "census", "all"};
+        const uint64_t starts = g_frameStarts.load(std::memory_order_relaxed);
+        std::snprintf(buf, sizeof(buf), " | frameStart n=%.0f/s", double(starts - lastStarts) * perSecond);
+        line += buf;
+        for (unsigned i = 0; i < FsCount; ++i)
+        {
+            const uint64_t v = g_frameStartNs[i].load(std::memory_order_relaxed);
+            std::snprintf(buf, sizeof(buf), " %s=%.1f", fsNames[i], double(v - lastFs[i]) / 1e6 * perSecond);
+            line += buf;
+            lastFs[i] = v;
+        }
+        lastStarts = starts;
     }
     last = current;
     lastCalls = calls;

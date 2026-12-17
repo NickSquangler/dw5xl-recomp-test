@@ -367,11 +367,12 @@ struct GSVulkanBackend::Impl
         using Add = ps2x::gs::NativeRenderer::Add;
         ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
         if (!nativeReady()) return false;
-        Add r = native->add(prims, count, textures.get());
+        // issue 130 step 1: collectPlain compared every state of the run byte for byte with the first's
+        Add r = native->add(prims, count, textures.get(), true);
         for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
         {
             flushNative();
-            r = native->add(prims, count, textures.get());
+            r = native->add(prims, count, textures.get(), true);
         }
         if (r != Add::Ok) return false;   // (one by one then, as before)
         ps2x::native::counters().plain += count;

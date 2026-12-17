@@ -2131,6 +2131,7 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
     while (runEnd < draw.triangles.size() && sameState(draw.triangles[runEnd], draw.triangles[0])) ++runEnd;
     if (runEnd == draw.triangles.size())
     {
+        draw.oneState = true;   // issue 130 step 1
         if (!m_backend->SubmitNative(draw))
             for (const GSPrimitiveBatch &batch : draw.triangles)
                 m_backend->Submit(batch);
@@ -2145,6 +2146,7 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
         part.mesh = draw.mesh;
         part.triangles.assign(draw.triangles.begin() + std::ptrdiff_t(begin), draw.triangles.begin() + std::ptrdiff_t(end));
         part.meshIndex.assign(draw.meshIndex.begin() + std::ptrdiff_t(begin), draw.meshIndex.begin() + std::ptrdiff_t(end));
+        part.oneState = true;   // issue 130 step 1
         if (!m_backend->SubmitNative(part))
             for (const GSPrimitiveBatch &batch : part.triangles)
                 m_backend->Submit(batch);

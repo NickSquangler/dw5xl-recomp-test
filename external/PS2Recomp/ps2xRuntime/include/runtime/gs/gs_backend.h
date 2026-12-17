@@ -21,6 +21,9 @@ struct GSNativeDraw
     std::shared_ptr<const ps2x::native::Batch> mesh;
     std::vector<GSPrimitiveBatch> triangles;
     std::vector<std::array<uint16_t, 3>> meshIndex;
+    // Issue 130 step 1: every triangle has triangles[0]'s state byte for byte (set by the front end's split, issue
+    // 129); the renderer then skips its per-triangle state check. Recordings do not carry it (checked as before).
+    bool oneState = false;
 };
 
 // Issue 103 step 1: the game's frame record as the backend receives it (see native::Scene::GameFrame)

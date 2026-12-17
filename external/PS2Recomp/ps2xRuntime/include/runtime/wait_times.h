@@ -101,7 +101,9 @@ std::string phaseReport();
 // [nativeadd] line scales the sampled time up.
 enum AddStep : unsigned
 {
-    AddSetup,      // checks of the state, frame start, game frame records, shadow frame set-up
+    AddSetup,      // checks of the state (issue 130: up to the game frame records)
+    AddSetupFrame, // issue 130 step 1: game frame records, frame start, the frame's arrays swapped, ground pieces
+    AddSetupChar,  // issue 130 step 1: a frame's first character: shadow frame, effects armed, camera, light
     AddTexture,    // texture: register decoding, picture / HD replacement lookup, the pages it reads, texture cache
     AddLight,      // flags, lighting, shine maps
     AddVertices,   // converting the vertices
@@ -114,6 +116,10 @@ enum AddStep : unsigned
     AddStepCount
 };
 constexpr unsigned kAddSample = 16;
+// DW5XL-DEBUG issue 130 step 1: a frame's start in the intake, every one timed (about 50 a second): the wait for the
+// shadow helper, the world's casters added, the range census, the whole block; on the [nativeadd] line
+enum FrameStartPart : unsigned { FsCascades, FsWorldCasters, FsCensus, FsAll, FsCount };
+void addFrameStart(unsigned part, uint64_t ns);
 
 class AddProbe
 {
