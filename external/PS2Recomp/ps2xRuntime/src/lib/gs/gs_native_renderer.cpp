@@ -2724,19 +2724,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         const float tw = float(1u << c.tex0.tw), th = float(1u << c.tex0.th);
         const bool ground = mesh->kind == native::Kind::Terrain;
         std::vector<float> &vs = ground ? m_rtGround : m_rtVerts, &ts = ground ? m_rtGroundTexels : m_rtTexels;
-        native_rt::growFor(vs, dv.size() * 4u);   // issue 127: doubling, not an exact reserve per draw
-        native_rt::growFor(ts, dv.size() * 2u);
-        for (const Vertex &v : dv)
-        {
-            vs.insert(vs.end(), {v.view[0], v.view[1], v.view[2], state});
-            float u = 0.0f, w = 0.0f;
-            if (state != 0.0f)
-            {
-                if (s.prim.fst) { u = v.stqf[0] / 16.0f; w = v.stqf[1] / 16.0f; }
-                else if (v.stqf[2] != 0.0f) { u = v.stqf[0] / v.stqf[2] * tw; w = v.stqf[1] / v.stqf[2] * th; }
-            }
-            ts.insert(ts.end(), {u, w});
-        }
+        if (dv.size() != 0u)   // issue 128 step 1: grown once per draw, written in place (same values)
+            native_rt::appendTraced(vs, ts, &*dv.begin(), dv.size(), state, s.prim.fst, tw, th);
         ++m_rtBatches;
     }
     probe.at(ps2x::waittimes::AddQueue);
