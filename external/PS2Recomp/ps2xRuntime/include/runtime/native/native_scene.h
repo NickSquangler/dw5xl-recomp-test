@@ -103,6 +103,7 @@ namespace ps2x::native
         std::atomic<uint64_t> packets{0};         // XGKICK packets that reached the GS with a batch
         std::atomic<uint64_t> noTriangles{0};     // ... that drew no triangle
         std::atomic<uint64_t> kickMismatch{0};    // ... whose vertex count differed from the batch's
+        std::atomic<uint64_t> kickSplits{0};      // issue 129: ... drawn as several draws (the GS state changed)
         std::atomic<uint64_t> accepted{0};        // ... drawn natively
         std::atomic<uint64_t> refused{0};         // ... refused by the renderer (then drawn the PS2 way)
         std::atomic<uint64_t> plain{0};           // scene pass: plain GS triangles/sprites drawn natively

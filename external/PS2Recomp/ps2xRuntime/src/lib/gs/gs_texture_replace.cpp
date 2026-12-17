@@ -771,6 +771,10 @@ GSTextureReplacer::~GSTextureReplacer()
         std::fprintf(stderr, "[native:shine] census: %zu images, %llu character draws (%llu not named) -> %s\n",
                      m_census.size(), (unsigned long long)m_censusDraws, (unsigned long long)m_censusUnnamed,
                      (m_censusFolder / "census.tsv").string().c_str());
+    if (censusOn() && !m_groundCensus.empty())
+        std::fprintf(stderr, "[native:shine] ground census: %zu images, %llu terrain draws (%llu not named) -> %s\n",
+                     m_groundCensus.size(), (unsigned long long)m_groundDraws, (unsigned long long)m_groundUnnamed,
+                     (m_censusFolder / "ground.tsv").string().c_str());
 }
 
 // Issue 112: one line of effect_lights.txt: <name> fire|spark|musou r g b strength (false: a comment, empty or bad)
@@ -834,10 +838,10 @@ const GSTextureReplacer::EffectLightEntry *GSTextureReplacer::effectLightFor(uin
     return en.entry;
 }
 
-void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp)
+void GSTextureReplacer::countDraw(bool ground, uint64_t tex0, uint64_t texa, uint64_t clamp, char kind)
 {
     if (m_censusFolder.empty()) return;
-    ++m_censusDraws;
+    ++(ground ? m_groundDraws : m_censusDraws);
     // named again only when the texture's or the palette's memory changed (a hash over the texels per draw is slow)
     const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
     const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
@@ -851,15 +855,16 @@ void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_
     }
     if (!cn.ok)
     {
-        ++m_censusUnnamed;
+        ++(ground ? m_groundUnnamed : m_censusUnnamed);
         return;
     }
     TextureName image = cn.name;
     image.clutHash = 0;
-    CensusImage &ci = m_census[image];
+    CensusImage &ci = (ground ? m_groundCensus : m_census)[image];
     if (ci.draws++ == 0)
     {
         ci.first = cn.name;
+        ci.tex0 = tex0;
         std::vector<uint32_t> rgba;
         TextureName again;
         uint32_t rx, ry, tw, th;
@@ -871,6 +876,7 @@ void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_
             std::fprintf(stderr, "[native:shine] cannot write %s\n", path.string().c_str());
     }
     ci.palettes.insert(cn.name.clutHash);
+    if (kind >= 'a' && kind <= 'z') ci.kinds |= 1u << (kind - 'a');
     const auto now = std::chrono::steady_clock::now();
     if (now - m_censusWritten >= std::chrono::seconds(10))
     {
@@ -882,6 +888,7 @@ void GSTextureReplacer::countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_
 bool GSTextureReplacer::writeCensus() const
 {
     if (m_censusFolder.empty()) return false;
+    if (!m_groundCensus.empty()) writeGroundCensus();
     std::vector<const std::pair<const TextureName, CensusImage> *> order;
     order.reserve(m_census.size());
     for (const auto &e : m_census) order.push_back(&e);
@@ -903,6 +910,40 @@ bool GSTextureReplacer::writeCensus() const
         image.resize(image.size() - 4);   // without ".png": the name a map takes (+ ".spec.png")
         std::fprintf(f, "%llu\t%zu\t%s\t%s\t%s\n", (unsigned long long)e->second.draws, e->second.palettes.size(),
                      has ? "yes" : "no", image.c_str(), fileName(e->second.first).c_str());
+    }
+    std::fclose(f);
+    return true;
+}
+
+bool GSTextureReplacer::writeGroundCensus() const
+{
+    // Issue 126 step 0: as census.tsv, for the decoded terrain's textures; hd: an HD replacement serves the image
+    // (this palette's or every palette's), height: its height map <image>.height.png sits in the census folder or
+    // beside the replacements (step 1 writes them)
+    std::vector<const std::pair<const TextureName, CensusImage> *> order;
+    order.reserve(m_groundCensus.size());
+    for (const auto &e : m_groundCensus) order.push_back(&e);
+    std::sort(order.begin(), order.end(), [](const auto *a, const auto *b) {
+        if (a->second.draws != b->second.draws) return a->second.draws > b->second.draws;
+        return fileName(a->first) < fileName(b->first);
+    });
+    const auto path = m_censusFolder / "ground.tsv";
+    std::FILE *f = std::fopen(path.string().c_str(), "wb");
+    if (!f) return false;
+    std::fprintf(f, "# issue 126 ground census: textures of the world's 3D draws, most drawn first (%llu draws, %llu not named)\n",
+                 (unsigned long long)m_groundDraws, (unsigned long long)m_groundUnnamed);
+    std::fprintf(f, "draws\tpalettes\thd\timage\ttexels\tkinds\ttbp\n");
+    for (const auto *e : order)
+    {
+        const bool hd = m_files.count(e->second.first) != 0 || m_files.count(e->first) != 0;
+        std::string image = fileName(e->first);
+        image.resize(image.size() - 4);
+        std::string kinds;
+        for (int k = 0; k < 26; ++k)
+            if (e->second.kinds & (1u << k)) kinds += char('a' + k);
+        std::fprintf(f, "%llu\t%zu\t%s\t%s\t%s\t%s\t%04llx %02llx\n", (unsigned long long)e->second.draws, e->second.palettes.size(),
+                     hd ? "yes" : "no", image.c_str(), fileName(e->second.first).c_str(), kinds.c_str(),
+                     (unsigned long long)(e->second.tex0 & 0x3FFFu), (unsigned long long)((e->second.tex0 >> 20) & 0x3Fu));
     }
     std::fclose(f);
     return true;

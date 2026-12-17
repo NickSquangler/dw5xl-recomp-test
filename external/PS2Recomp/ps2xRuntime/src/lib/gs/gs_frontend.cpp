@@ -2106,9 +2106,41 @@ void GS::processNativeGIFPacket(const uint8_t *data, uint32_t sizeBytes,
         counters.lastKicks = m_nativeKick;
         counters.lastVertices = draw.mesh ? uint32_t(draw.mesh->vertices.size()) : 0u;
     }
-    if (!matches || !m_backend->SubmitNative(draw))
+    if (!matches)
+    {
         for (const GSPrimitiveBatch &batch : draw.triangles)
             m_backend->Submit(batch);
+        return;
+    }
+    // Issue 129: a kick may change the GS state between its triangles (the ground programs' second pass: another
+    // texture, blended over the first); the renderer takes one state per draw, so each run of triangles with one
+    // state goes as its own draw of the same mesh (the mesh indices say which vertices it uses)
+    const auto sameState = [](const GSPrimitiveBatch &a, const GSPrimitiveBatch &b) {
+        return std::memcmp(&a.state, &b.state, sizeof(a.state)) == 0;   // copies of one state: a false split costs a draw
+    };
+    size_t runEnd = 1;
+    while (runEnd < draw.triangles.size() && sameState(draw.triangles[runEnd], draw.triangles[0])) ++runEnd;
+    if (runEnd == draw.triangles.size())
+    {
+        if (!m_backend->SubmitNative(draw))
+            for (const GSPrimitiveBatch &batch : draw.triangles)
+                m_backend->Submit(batch);
+        return;
+    }
+    ++counters.kickSplits;
+    for (size_t begin = 0; begin < draw.triangles.size();)
+    {
+        size_t end = begin + 1;
+        while (end < draw.triangles.size() && sameState(draw.triangles[end], draw.triangles[begin])) ++end;
+        GSNativeDraw part;
+        part.mesh = draw.mesh;
+        part.triangles.assign(draw.triangles.begin() + std::ptrdiff_t(begin), draw.triangles.begin() + std::ptrdiff_t(end));
+        part.meshIndex.assign(draw.meshIndex.begin() + std::ptrdiff_t(begin), draw.meshIndex.begin() + std::ptrdiff_t(end));
+        if (!m_backend->SubmitNative(part))
+            for (const GSPrimitiveBatch &batch : part.triangles)
+                m_backend->Submit(batch);
+        begin = end;
+    }
 }
 
 void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)

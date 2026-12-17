@@ -306,6 +306,18 @@ int main()
         CHECK(c->writeCensus());
         text = readAll(folder / "census.tsv");
         CHECK(text.find("4\t2\tyes\t" + imageName + "\t") != std::string::npos);
+        // issue 126 step 0: terrain draws go to ground.tsv (draws, palettes, hd, image, texels, kinds: t terrain), not into census.tsv
+        CHECK(!fs::exists(folder / "ground.tsv", ec));
+        c->countGroundDraw(t8, 0, 0);
+        c->countGroundDraw(t8, 0, 0);
+        CHECK(c->writeCensus());
+        text = readAll(folder / "census.tsv");
+        CHECK(text.find("4\t2\tyes\t" + imageName + "\t") != std::string::npos);
+        const std::string ground = readAll(folder / "ground.tsv");
+        CHECK(ground.find("draws\tpalettes\thd\timage\ttexels\tkinds\ttbp\n") != std::string::npos &&
+              ground.find("\tt\t1000 13\n") != std::string::npos);
+        CHECK(ground.find("2\t1\tno\t" + imageName + "\t") != std::string::npos);
+        CHECK(ground.find(secondName) == std::string::npos);
         c.reset();
         fs::remove_all(folder, ec);
     }

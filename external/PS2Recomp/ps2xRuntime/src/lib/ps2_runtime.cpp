@@ -824,7 +824,7 @@ namespace ps2x_dev
                                  "shadowMotion found/none/disagree/singular=%llu/%llu/%llu/%llu shineDraws=%llu pbrDraws=%llu blobShadowsSkipped=%llu "
                                  "collected=%llu split read/display/other=%llu/%llu/%llu stops=%llu calls=%llu "
                                  "picturesAhead=%llu pictureWaits=%llu recordWaits=%llu "
-                                 "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu\n",
+                                 "shadowsThisFrame=%llu world ok/not=%llu/%llu ground world/not=%llu/%llu kickSplits=%llu\n",
                                  int(ps2x::native::Scene::drawNative()),
                                  (unsigned long long)n.decoded[0].load(), (unsigned long long)n.decoded[1].load(),
                                  (unsigned long long)n.decoded[2].load(), (unsigned long long)n.decoded[3].load(),
@@ -850,7 +850,8 @@ namespace ps2x_dev
                                  (unsigned long long)n.picturesAhead.load(), (unsigned long long)n.pictureWaits.load(),
                                  (unsigned long long)n.recordWaits.load(), (unsigned long long)n.shadowsFromThisFrame.load(),
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
-                                 (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load());
+                                 (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load(),
+                                 (unsigned long long)n.kickSplits.load());
                 // Issue 103 step 5: runs not executed because the program's packet was built (PS2X_SKIP_NATIVE_VU1=1)
                 if (ps2x::native::Scene::enabled())
                     std::fprintf(stderr, "[native:skip] on=%d skipped chars=%llu terrain=%llu buildings=%llu props=%llu\n",

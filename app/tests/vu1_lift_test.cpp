@@ -6,6 +6,7 @@
 #include "ps2_runtime.h"
 #include "runtime/ps2_device_queue.h"
 #include "setup/vu1lift/vu1_translator.h"
+#include <algorithm>
 #include <map>
 #include <condition_variable>
 #include <mutex>
@@ -729,24 +730,54 @@ void nativeCheck(const std::string &prefix, int count)
 // they send: screen position (spec: at least 99 % of drawn vertices within 1 px), depth and vertex colour.
 void worldCheck(const std::string &prefix, int count)
 {
-    int runs[4] = {}, refused = 0;
+    // issue 129: an F11 bundle too (as weaponcheck), and the ground-patch programs (counted on their own)
+    const bool bundle = prefix.size() > 7 && prefix.compare(prefix.size() - 7, 7, ".bundle") == 0;
+    std::ifstream bundleFile;
+    if (bundle) bundleFile.open(prefix, std::ios::binary);
+    std::vector<uint8_t> code;
+    int runs[4] = {}, refused = 0, patchRuns = 0, patchRefused = 0;
     long vertices = 0, within = 0, zWithin = 0, colorExact = 0, colorWithin = 0, culled = 0;
+    long patchVertices = 0, patchWithin = 0;
     double worst = 0, zWorst = 0;
     int colorWorst = 0;
     for (int capture = 0; capture < count; ++capture)
     {
-        const std::string stem = prefix + "." + std::to_string(capture);
-        const auto code = loadFile(stem + ".code"), image = loadFile(stem + ".data"), stateBytes = loadFile(stem + ".state");
+        std::vector<uint8_t> image, stateBytes;
+        if (bundle)
+        {
+            char head[32];
+            if (!bundleFile.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+            uint32_t sizes[3];
+            std::memcpy(sizes, head + 20, 12);
+            if (head[17]) { code.resize(sizes[0]); bundleFile.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+            image.resize(sizes[1]);
+            stateBytes.resize(sizes[2]);
+            bundleFile.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+            if (!bundleFile.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        }
+        else
+        {
+            const std::string stem = prefix + "." + std::to_string(capture);
+            code = loadFile(stem + ".code");
+            image = loadFile(stem + ".data");
+            stateBytes = loadFile(stem + ".state");
+        }
         require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
         VU1State initial{};
         std::memcpy(&initial, stateBytes.data(), sizeof(initial));
         ps2x::native::Kind kind{};
+        bool patch = false;
         if (!ps2x::native::isWorldProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind))
-            continue;
-        ps2x::native::Batch batch;
-        if (!ps2x::native::decodeWorldBatch(image.data(), initial, kind, batch))
         {
-            ++refused;
+            if (!ps2x::native::isGroundPatchProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind))
+                continue;
+            patch = true;
+        }
+        ps2x::native::Batch batch;
+        if (!(patch ? ps2x::native::decodeGroundPatchBatch(image.data(), initial, kind, batch)
+                    : ps2x::native::decodeWorldBatch(image.data(), initial, kind, batch)))
+        {
+            ++(patch ? patchRefused : refused);
             continue;
         }
         PS2Runtime rt;
@@ -807,10 +838,15 @@ void worldCheck(const std::string &prefix, int count)
         }
         if (sent.size() != batch.vertices.size())
         {
-            ++refused;
+            if (patch && patchRefused < 3)
+                std::cout << "  ground patch run " << capture << ": " << sent.size() << " sent, " << batch.vertices.size() << " decoded\n";
+            ++(patch ? patchRefused : refused);
             continue;
         }
-        ++runs[int(kind)];
+        if (patch)
+            ++patchRuns;
+        else
+            ++runs[int(kind)];
         const ps2x::native::Camera &c = batch.camera;
         for (size_t i = 0; i < sent.size(); ++i)
         {
@@ -826,6 +862,11 @@ void worldCheck(const std::string &prefix, int count)
             const double zerr = std::fabs(double(c.za) + double(c.zb) / v.pos[2] - double(sent[i].z));
             ++vertices;
             within += err <= 1.0;
+            if (patch)
+            {
+                ++patchVertices;
+                patchWithin += err <= 1.0;
+            }
             zWithin += zerr <= 1.0;
             worst = std::max(worst, err);
             zWorst = std::max(zWorst, zerr);
@@ -843,11 +884,13 @@ void worldCheck(const std::string &prefix, int count)
     }
     std::cout << "world decode: " << runs[1] << " terrain, " << runs[2] << " building and " << runs[3] << " tree/fence runs (" << refused
               << " not decodable), " << culled << " vertices culled or behind the camera\n";
+    std::cout << "ground patches (issue 129): " << patchRuns << " runs (" << patchRefused << " not decodable), " << patchWithin
+              << "/" << patchVertices << " drawn vertices within 1 px\n";
     std::cout << "  position: " << within << "/" << vertices << " drawn vertices within 1 px, worst " << worst << " px\n";
     std::cout << "  depth: " << zWithin << "/" << vertices << " within 1, worst " << zWorst << "\n";
     std::cout << "  colour from the decoded lighting: " << colorExact << "/" << vertices << " exact, " << colorWithin
               << " within 1 (worst " << colorWorst << ")\n";
-    const bool pass = runs[1] + runs[2] + runs[3] > 0 && within * 100 >= vertices * 99;
+    const bool pass = runs[1] + runs[2] + runs[3] + patchRuns > 0 && within * 100 >= vertices * 99;
     std::cout << (pass ? "PASS" : "FAIL") << " (spec: at least 99 % of drawn vertices within 1 px)\n";
     require(pass, "world decode matches the programs");
 }
@@ -1653,6 +1696,142 @@ bool replayCaptured(const std::string &stem)
     return same;
 }
 
+// Issue 129 step 0: every VU1 program of a capture (an F11 .bundle or one file per run), grouped by entry and a hash
+// of its code (FNV-1a over 0x300 bytes from the entry): runs, vertices sent, which decoder knows it (character,
+// weapon, terrain, building, prop, none) and the TEX0 values (TBP0, PSM) its own GIF output sets; each program's code
+// image is written once to <outdir>/prog-<pc>-<hash>.code (game data: local only) for reading its microcode.
+void programCensus(const std::string &prefix, int count, const std::string &outdir)
+{
+    const bool bundle = prefix.size() > 7 && prefix.compare(prefix.size() - 7, 7, ".bundle") == 0;
+    std::ifstream bundleFile;
+    if (bundle) bundleFile.open(prefix, std::ios::binary);
+    std::vector<uint8_t> code;
+    struct Program { uint32_t pc = 0; uint64_t hash = 0; std::string known; long runs = 0, vertices = 0, gifBytes = 0; std::map<uint64_t, long> tex0; };
+    std::map<std::pair<uint32_t, uint64_t>, Program> programs;
+    int total = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        std::vector<uint8_t> image, stateBytes;
+        if (bundle)
+        {
+            char head[32];
+            if (!bundleFile.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+            uint32_t sizes[3];
+            std::memcpy(sizes, head + 20, 12);
+            if (head[17]) { code.resize(sizes[0]); bundleFile.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+            image.resize(sizes[1]);
+            stateBytes.resize(sizes[2]);
+            bundleFile.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+            if (!bundleFile.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        }
+        else
+        {
+            const std::string stem = prefix + "." + std::to_string(capture);
+            try { code = loadFile(stem + ".code"); image = loadFile(stem + ".data"); stateBytes = loadFile(stem + ".state"); }
+            catch (const std::exception &) { break; }
+        }
+        require(code.size() == 16384 && image.size() == 16384 && stateBytes.size() == sizeof(VU1State), "capture files");
+        VU1State initial{};
+        std::memcpy(&initial, stateBytes.data(), sizeof(initial));
+        ++total;
+        const uint32_t pc = initial.pc & 0x3FF8u;
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t i = 0; i < 0x300u && pc * 8u / 8u + i < 16384u; ++i)
+            h = (h ^ code[(pc + i) & 0x3FFFu]) * 1099511628211ull;
+        Program &pr = programs[{initial.pc, h}];
+        if (pr.runs++ == 0)
+        {
+            pr.pc = initial.pc;
+            pr.hash = h;
+            ps2x::native::Kind kind{};
+            const uint64_t gen = uint64_t(capture) + 1u;
+            pr.known = ps2x::native::isCharacterProgram(code.data(), initial.pc, gen) ? "character"
+                       : ps2x::native::isWeaponProgram(code.data(), initial.pc, gen) ? "weapon"
+                       : ps2x::native::isWorldProgram(code.data(), initial.pc, gen, kind)
+                           ? (kind == ps2x::native::Kind::Terrain ? "terrain" : kind == ps2x::native::Kind::Building ? "building" : "prop")
+                           : "-";
+            char name[96];
+            std::snprintf(name, sizeof(name), "/prog-%04x-%016llx.code", initial.pc, (unsigned long long)h);
+            std::ofstream(outdir + name, std::ios::binary).write(reinterpret_cast<const char *>(code.data()), 16384);
+        }
+        PS2Runtime rt;
+        require(rt.memory().initialize(), "memory init");
+        std::memcpy(rt.memory().getVU1Code(), code.data(), 16384);
+        uint8_t *data = rt.memory().getVU1Data();
+        std::memcpy(data, image.data(), 16384);
+        std::vector<uint8_t> gif;
+        auto &vu = rt.vu1();
+        vu.state() = initial;
+        vl::LiftAccess::captureGifForTest(vu, &gif);
+        vu.execute(rt.memory().getVU1Code(), 16384, data, 16384, rt.gs(), &rt.memory(), initial.pc, initial.top, initial.itop, 100000);
+        vl::LiftAccess::captureGifForTest(vu, nullptr);
+        pr.gifBytes += long(gif.size());
+        size_t off = 0;
+        while (off + 4 <= gif.size())
+        {
+            uint32_t size = 0;
+            std::memcpy(&size, gif.data() + off, 4);
+            off += 4;
+            const uint8_t *pk = gif.data() + off;
+            size_t p = 0;
+            while (p + 16 <= size)
+            {
+                uint64_t lo = 0, hi = 0;
+                std::memcpy(&lo, pk + p, 8);
+                std::memcpy(&hi, pk + p + 8, 8);
+                p += 16;
+                const uint32_t nloop = uint32_t(lo & 0x7FFF), nreg = uint32_t((lo >> 60) & 15) ? uint32_t((lo >> 60) & 15) : 16u;
+                const uint32_t flg = uint32_t((lo >> 58) & 3);
+                if (flg != 0)
+                {
+                    p += flg == 1 ? ((nloop * nreg + 1) / 2) * 16 : nloop * 16;
+                    if ((lo >> 15) & 1) break;
+                    continue;
+                }
+                for (uint32_t l = 0; l < nloop; ++l)
+                    for (uint32_t r = 0; r < nreg; ++r, p += 16)
+                    {
+                        if (p + 16 > size) break;
+                        const uint32_t reg = uint32_t((hi >> (4 * r)) & 15);
+                        uint64_t d0 = 0, d1 = 0;
+                        std::memcpy(&d0, pk + p, 8);
+                        std::memcpy(&d1, pk + p + 8, 8);
+                        if (reg == 4 || reg == 0xC || reg == 5 || reg == 0xD)
+                            ++pr.vertices;
+                        else if (reg == 6 || reg == 7)
+                            ++pr.tex0[d0 & ((1ull << 34) - 1)];   // TBP0, TBW, PSM, TW, TH (CBP etc. left out)
+                        else if (reg == 0xE && ((d1 & 0xFF) == 0x06 || (d1 & 0xFF) == 0x07))
+                            ++pr.tex0[d0 & ((1ull << 34) - 1)];
+                    }
+                if ((lo >> 15) & 1) break;
+            }
+            off += size;
+        }
+    }
+    std::vector<const Program *> order;
+    for (const auto &e : programs) order.push_back(&e.second);
+    std::sort(order.begin(), order.end(), [](const Program *a, const Program *b) { return a->vertices > b->vertices; });
+    std::cout << "programs: " << programs.size() << " in " << total << " runs\n";
+    std::cout << "  pc    hash              decoder    runs  vertices  gif KB  textures (TBP0 PSM TWxTH: times set)\n";
+    for (const Program *pr : order)
+    {
+        char line[160];
+        std::snprintf(line, sizeof(line), "  %04x  %016llx  %-9s %5ld  %8ld  %6ld ", pr->pc, (unsigned long long)pr->hash,
+                      pr->known.c_str(), pr->runs, pr->vertices, pr->gifBytes / 1024);
+        std::cout << line;
+        int shown = 0;
+        for (const auto &t : pr->tex0)
+        {
+            if (shown++ == 8) { std::cout << " ..."; break; }
+            const uint64_t v = t.first;
+            std::snprintf(line, sizeof(line), " %04llx %02llx %ux%u:%ld", (unsigned long long)(v & 0x3FFF),
+                          (unsigned long long)((v >> 20) & 0x3F), 1u << ((v >> 26) & 15), 1u << ((v >> 30) & 15), t.second);
+            std::cout << line;
+        }
+        std::cout << "\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1679,6 +1858,11 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "worldcheck")
         {
             worldCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 5 && std::string(argv[1]) == "programs")
+        {
+            programCensus(argv[2], std::atoi(argv[3]), argv[4]);
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "weaponcheck")

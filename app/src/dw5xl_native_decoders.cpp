@@ -7,6 +7,7 @@
 #include "ps2_runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -226,6 +227,194 @@ namespace ps2x::native
         {
             out.light[r] = lit ? (s.sr[r][0] * L[0] + s.sr[r][1] * L[1] + s.sr[r][2] * L[2]) / s.scale : 0.0f;
             out.lightColor[r] = lit ? state.vf[8][r] : 0.0f;
+            out.ambient[r] = state.vf[11][r];
+            out.maxColor[r] = 255.0f;
+        }
+        return !out.vertices.empty();
+    }
+
+    // Issue 129: the ground-patch programs. Read from the US disc's microcode (F11 capture of Zhao Yun's first stage,
+    // tools/debug/vu_disasm.py; notes/issues/129-ground-patch-decode/work.md).
+    // Layout 1 (entry 0x0800, code up to 0x0E18, "grid strips"): at TOP 5 header qwords sent as they are (GIF tag,
+    // TEX1, TEX0, MIPTBP1, CLAMP), then top+5: x the strip count, y the grid spacing d. Per strip: its GIF tag (x: the
+    // vertex count, masked 0x7FFF), a start point (x, -, z, w), then per vertex two qwords: (s, height, t, -) and the
+    // colour (r, g, b, a). Vertex i lies at (x0 + floor(i / 2) * d, height, z0 + (i & 1) * d): the strip zigzags along
+    // x over two grid rows. Position: the clip matrix vf1-vf4 (as the terrain); colour = floor(colour * vf11), no light.
+    // Layout 2 (entry 0x2400, code up to 0x29B8, "grid strips, two textures"): the same grid drawn twice, blended
+    // (cracked earth over dirt): 10 header qwords (the two passes' GIF tag + TEX1/TEX0/MIPTBP1/CLAMP), top+10: x the
+    // strip count, y d, z where the second pass's output starts; per strip two GIF tags (one per pass), the start
+    // point, then per vertex three qwords: (s, height, t, -), (s2, t2, -, -), the colour. The program sends every
+    // strip's first pass, then every strip's second pass (same points, same colours).
+    // Layout 3 (entry 0x0800, code up to 0x0B88, "blocks"): 5 header qwords, top+5: x the block count; per block a GIF
+    // tag (x: the vertex count n), then n positions (x, y, z; w is the next word of the VIF V3 stream), n colours, n
+    // texture coordinates. Layout 4 (entry 0x2400, code up to 0x2878, "blocks, two textures"): 10 header qwords,
+    // top+10 as layout 2's, per block a tag, n positions, n colours, then two sets of n texture coordinates; sent as
+    // layout 2's (every block's first pass, then the second).
+    namespace
+    {
+        struct GroundPatchProgram { uint32_t entry, end; uint64_t hash; int layout; };
+        constexpr GroundPatchProgram kGroundPatch[] = {
+            {0x0800, 0x0E18, 0x1bf4bd09c0cf258aull, 1},   // a1063c6d: grid strips, one texture
+            {0x2400, 0x29B8, 0x885a475ef0c0d95full, 2},   // e8cc8cd6: grid strips, two textures
+            {0x0800, 0x0B88, 0x2b478955037b5cdbull, 3},   // 826d8677: blocks, one texture
+            {0x2400, 0x2878, 0xf0052a01a02ed8afull, 4},   // 67151f49: blocks, two textures
+        };
+        thread_local int t_groundLayout = 0;   // the layout isGroundPatchProgram matched last (decode follows on the same thread)
+
+        // Normals of a triangle strip (model space, y down: the up side has a negative y): the face normals of the
+        // triangles a vertex belongs to, summed, so a vertex on a slope leans with it.
+        void stripNormals(const std::vector<Vertex> &v, size_t first, size_t count, std::vector<std::array<float, 3>> &n)
+        {
+            for (size_t i = first + 2; i < first + count; ++i)
+            {
+                const float *a = v[i - 2].pos, *b = v[i - 1].pos, *c = v[i].pos;
+                const float e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+                float f[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+                if (f[1] > 0.0f)
+                    for (float &x : f) x = -x;   // a strip's winding alternates: every face up
+                for (size_t k = i - 2; k <= i; ++k)
+                    for (int j = 0; j < 3; ++j) n[k][size_t(j)] += f[j];
+            }
+        }
+    } // namespace
+
+    bool isGroundPatchProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind)
+    {
+        if ((pc != 0x0800 && pc != 0x2400) || !vuCode)
+            return false;
+        struct Cache { uint64_t generation = ~0ull; const uint8_t *code = nullptr; int match = -1; };
+        thread_local Cache s_cache[2];
+        Cache &c = s_cache[pc == 0x2400 ? 1 : 0];
+        if (codeGeneration != c.generation || vuCode != c.code)
+        {
+            c.generation = codeGeneration;
+            c.code = vuCode;
+            c.match = -1;
+            for (int i = 0; i < int(sizeof(kGroundPatch) / sizeof(kGroundPatch[0])); ++i)
+                if (kGroundPatch[i].entry == pc &&
+                    fnv(vuCode + kGroundPatch[i].entry, kGroundPatch[i].end - kGroundPatch[i].entry) == kGroundPatch[i].hash)
+                {
+                    c.match = i;
+                    break;
+                }
+        }
+        if (c.match < 0)
+            return false;
+        kind = Kind::Terrain;
+        t_groundLayout = kGroundPatch[c.match].layout;
+        return true;
+    }
+
+    bool decodeGroundPatchBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out)
+    {
+        const int layout = t_groundLayout;
+        if (layout < 1 || layout > 4)
+            return false;
+        const bool twoPasses = layout == 2 || layout == 4, grid = layout <= 2;
+        const uint32_t headerQwords = twoPasses ? 10u : 5u;
+        float m[4][4]; // the clip matrix: vf1-vf4 are its columns
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                m[r][c] = state.vf[1 + c][r];
+        const Split s = splitClip(m);
+        if (!s.ok)
+            return false;
+        out.kind = kind;
+        out.camera = s.cam;
+        out.vertices.clear();
+        const uint32_t top = state.top & 0x3FFu;
+        const Q head = qw(vuData, top + headerQwords);
+        const int32_t strips = head.i[0];
+        const float d = head.f[1];
+        if (strips < 1 || strips > 64 || (grid && !std::isfinite(d)))
+            return false;
+        std::vector<std::array<float, 3>> modelPos;
+        uint32_t p = top + headerQwords + 1u;
+        std::vector<size_t> stripStart;
+        for (int32_t k = 0; k < strips; ++k)
+        {
+            const uint32_t n = uint32_t(qw(vuData, p).i[0]) & 0x7FFFu;
+            if (n > 1024u || (twoPasses ? 2u : 1u) * (out.vertices.size() + n) > 4096u)
+                return false;
+            stripStart.push_back(out.vertices.size());
+            if (grid)
+            {
+                // layouts 1, 2: tag(s), start point, then per vertex (s, height, t, -) [, (s2, t2, -, -)], colour
+                const uint32_t tags = twoPasses ? 2u : 1u, stride = twoPasses ? 3u : 2u;
+                const Q start = qw(vuData, p + tags);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const uint32_t v = p + tags + 1u + stride * i;
+                    const Q a = qw(vuData, v), col = qw(vuData, v + stride - 1u);
+                    modelPos.push_back({start.f[0] + float(i / 2u) * d, a.f[1], start.f[2] + float(i & 1u) * d});
+                    Vertex vx{};
+                    for (int c = 0; c < 4; ++c) vx.color[c] = col.f[c];
+                    vx.uv[0] = a.f[0];
+                    vx.uv[1] = a.f[2];
+                    out.vertices.push_back(vx);
+                }
+                p += tags + 1u + stride * n;
+            }
+            else
+            {
+                // layouts 3, 4: a tag, then n positions (x, y, z), n colours, n texture coordinates [, n more]
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    const Q pos = qw(vuData, p + 1u + i), col = qw(vuData, p + 1u + n + i), uv = qw(vuData, p + 1u + 2u * n + i);
+                    modelPos.push_back({pos.f[0], pos.f[1], pos.f[2]});
+                    Vertex vx{};
+                    for (int c = 0; c < 4; ++c) vx.color[c] = col.f[c];
+                    vx.uv[0] = uv.f[0];
+                    vx.uv[1] = uv.f[1];
+                    out.vertices.push_back(vx);
+                }
+                p += 1u + (twoPasses ? 4u : 3u) * n;
+            }
+        }
+        for (size_t i = 0; i < out.vertices.size(); ++i)
+            for (int r = 0; r < 3; ++r)
+                out.vertices[i].pos[r] = s.sr[r][0] * modelPos[i][0] + s.sr[r][1] * modelPos[i][1] + s.sr[r][2] * modelPos[i][2] + s.t[r];
+        // normals from the grid, in model space, turned into view space (the rotation of the clip matrix)
+        std::vector<Vertex> model(out.vertices.size());
+        for (size_t i = 0; i < model.size(); ++i)
+            for (int r = 0; r < 3; ++r) model[i].pos[r] = modelPos[i][size_t(r)];
+        std::vector<std::array<float, 3>> nrm(model.size(), {0.0f, 0.0f, 0.0f});
+        for (size_t k = 0; k < stripStart.size(); ++k)
+        {
+            const size_t end = k + 1 < stripStart.size() ? stripStart[k + 1] : model.size();
+            stripNormals(model, stripStart[k], end - stripStart[k], nrm);
+        }
+        for (size_t i = 0; i < model.size(); ++i)
+        {
+            const float len = std::sqrt(nrm[i][0] * nrm[i][0] + nrm[i][1] * nrm[i][1] + nrm[i][2] * nrm[i][2]);
+            if (!(len > 0.0f))
+                continue;
+            for (int r = 0; r < 3; ++r)
+                out.vertices[i].normal[r] = (s.sr[r][0] * nrm[i][0] + s.sr[r][1] * nrm[i][1] + s.sr[r][2] * nrm[i][2]) / (len * s.scale);
+        }
+        if (twoPasses)   // layouts 2, 4: the second pass over the same points (the kick sends every strip's first pass, then the second)
+        {
+            const size_t first = out.vertices.size();
+            for (size_t i = 0; i < first; ++i) out.vertices.push_back(out.vertices[i]);
+        }
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 3; ++k) out.modelToView[r][k] = s.sr[r][k];
+            out.modelToView[r][3] = s.t[r];
+        }
+        uint64_t key = 0xcbf29ce484222325ull;   // the first vertices' model positions (A2 step 2)
+        for (size_t i = 0; i < std::min<size_t>(modelPos.size(), 4u); ++i)
+            for (int k = 0; k < 3; ++k)
+            {
+                uint32_t bits;
+                std::memcpy(&bits, &modelPos[i][size_t(k)], 4);
+                key = (key ^ bits) * 0x100000001b3ull;
+            }
+        out.modelKey = (key ^ 0x129ull) * 0x100000001b3ull | 1u;
+        for (int r = 0; r < 3; ++r)
+        {
+            out.light[r] = 0.0f;   // unlit: colour = floor(vertex colour * vf11)
+            out.lightColor[r] = 0.0f;
             out.ambient[r] = state.vf[11][r];
             out.maxColor[r] = 255.0f;
         }
@@ -527,6 +716,7 @@ void install()
     ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter});
     ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch});
     ps2x::native::registerProgramDecoder({&matchWeapon, &decodeWeapon});
+    ps2x::native::registerProgramDecoder({&ps2x::native::isGroundPatchProgram, &ps2x::native::decodeGroundPatchBatch});   // issue 129
 }
 } // namespace dw5xl::native_decoders
 

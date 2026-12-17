@@ -28,6 +28,14 @@ namespace ps2x::native
     // Issue 110 step 3: decodes one run of the weapons program (see dw5xl_native_decoders.cpp). false: not decodable.
     bool decodeWeaponBatch(const uint8_t *vuData, const VU1State &state, Batch &out);
 
+    // Issue 129: the ground-patch programs (the battlefield floor: cracked earth, dirt), recognised by their code; the
+    // layouts are described at the decoder. Cached per code image.
+    bool isGroundPatchProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
+
+    // Issue 129: decodes one run of a ground-patch program (kind Terrain: model-space grid points turned into view
+    // space by the clip matrix vf1-vf4, colour = floor(vertex colour * vf11), no light; normals from the grid).
+    bool decodeGroundPatchBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out);
+
     // Issue 103 step 5: the packet the character program sends for a run, built from its inputs as the program
     // computes it (the 4 header quadwords as they are, then per vertex ST (u, v, vf2.z), RGBAQ (three lights, clamped
     // to vf29, alpha vf19.w), XYZF2 (clip position / w in 12.4, the w word: the vertex's flag word + vi10, or vi15 +

@@ -2238,6 +2238,16 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Issue 108 step 0: the shine census (PS2X_SHINE_CENSUS) counts the textures characters are drawn with
     if ((flags & 1u) && character && !readsPicture && textures && textures->censusOn())
         textures->countCharacterDraw(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
+    // Issue 126 step 0: and the world's into ground.tsv: decoded terrain, buildings, props, and plain 3D triangles
+    // (STQ, not sprites: what no decoder took)
+    if ((flags & 1u) && !character && !characterLike && !readsPicture && textures && textures->censusOn())
+    {
+        const char kind = !mesh ? (!s.prim.fst && s.prim.type != GS_PRIM_SPRITE ? 's' : 0)
+                          : mesh->kind == native::Kind::Terrain  ? 't'
+                          : mesh->kind == native::Kind::Building ? 'b'
+                          : mesh->kind == native::Kind::Prop     ? 'p' : 0;
+        if (kind) textures->countGroundDraw(tex0Bits(c.tex0), texaBits(s.texa), c.clamp, kind);
+    }
     // Specular highlights: a character's texture with a shine map (textures/<serial>/replacements/<name>.spec.png)
     // gets a highlight from the program's light (flag 26; the map's index and the strength in pad[1])
     if ((flags & 1u) && (flags & (1u << 16)) && character && !readsPicture && native::Scene::specular() && textures &&

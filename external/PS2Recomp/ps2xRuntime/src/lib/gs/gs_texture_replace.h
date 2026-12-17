@@ -168,7 +168,12 @@ public:
     // every 10 seconds and at exit (most drawn first); each image's texels (the first palette seen) go once to
     // <folder>/<its name>.png, which tools/shine_maps.py reads to propose its shine map.
     bool censusOn() const { return !m_censusFolder.empty(); }
-    void countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp);
+    void countCharacterDraw(uint64_t tex0, uint64_t texa, uint64_t clamp) { countDraw(false, tex0, texa, clamp); }
+    // Issue 126 step 0: the world's textures in the same folder: ground.tsv (draws, palettes, whether an HD
+    // replacement serves the image, image, texels, who drew it: kinds, one letter each: t decoded terrain, b building,
+    // p prop (trees, fences), s plain 3D triangles in screen space; issue 129: tbp, the first draw's TEX0 TBP0 and PSM in
+    // hex) and the texels as for the characters.
+    void countGroundDraw(uint64_t tex0, uint64_t texa, uint64_t clamp, char kind = 't') { countDraw(true, tex0, texa, clamp, kind); }
     bool writeCensus() const;
     void setCensusFolderForTest(std::filesystem::path folder) { m_censusFolder = std::move(folder); }
 
@@ -273,6 +278,8 @@ private:
         uint64_t draws = 0;
         std::unordered_set<uint64_t> palettes;
         TextureName first;   // the first palette's name (its texels were saved under it)
+        uint32_t kinds = 0;  // issue 126: who drew it (bit per letter a-z)
+        uint64_t tex0 = 0;   // issue 129: the first draw's TEX0 (its VRAM address ties it to a VU1 program's output)
     };
     struct CensusName
     {
@@ -291,6 +298,10 @@ private:
     std::unordered_map<TextureName, CensusImage, TextureNameHash> m_census;
     std::unordered_map<std::array<uint64_t, 3>, CensusName, CensusKeyHash> m_censusNames;   // TEX0, TEXA, CLAMP
     uint64_t m_censusDraws = 0, m_censusUnnamed = 0;
+    std::unordered_map<TextureName, CensusImage, TextureNameHash> m_groundCensus;   // issue 126
+    uint64_t m_groundDraws = 0, m_groundUnnamed = 0;
+    void countDraw(bool ground, uint64_t tex0, uint64_t texa, uint64_t clamp, char kind = 0);
+    bool writeGroundCensus() const;
     std::chrono::steady_clock::time_point m_censusWritten{};
 
     // Issue 112: the effect-light list and the draws' names (as the census keeps them)
