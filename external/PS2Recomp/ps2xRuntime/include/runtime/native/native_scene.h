@@ -90,7 +90,7 @@ namespace ps2x::native
     // Issue 102 step 0: names of Counters::Refusal, for the census line
     inline const char *const kRefusalNames[] = {"empty", "mesh-shape", "vertex-count", "prim-mix", "frame-format",
                                                 "aa1-pabe-dither-clamp", "date", "z-format", "blend", "texture-format",
-                                                "clut-csm2", "texture-size", "mesh-data"};
+                                                "clut-csm2", "texture-size", "mesh-data", "pipeline"};
     // Issue 103 A2: names of Counters::WriteBack (who asked for a high-resolution picture to be written back to VRAM)
     inline const char *const kWriteBackNames[] = {"texture", "gs-draw", "transfer-read", "local-copy", "upload",
                                                   "display", "cpu-read", "resize", "target", "other"};
@@ -207,7 +207,9 @@ namespace ps2x::native
         enum Refusal : uint32_t
         {
             RefuseEmpty, RefuseMesh, RefuseShape, RefusePrim, RefuseFrameFormat, RefuseAaPabeDither, RefuseDate,
-            RefuseZFormat, RefuseBlend, RefuseTexFormat, RefuseClutCsm2, RefuseTexSize, RefuseMeshData, RefuseCount
+            RefuseZFormat, RefuseBlend, RefuseTexFormat, RefuseClutCsm2, RefuseTexSize, RefuseMeshData,
+            RefusePipeline,   // issue 132: the draw's pipelines still compiling off the GS worker
+            RefuseCount
         };
         std::atomic<uint64_t> refusedBy[RefuseCount] = {};
         std::atomic<uint64_t> transfers[3] = {};        // host to local (uploads), local to host (read-backs), local to local

@@ -16,6 +16,7 @@
 #include <array>
 #include <bitset>
 #include <memory>
+#include <string>
 #include <deque>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +49,8 @@ public:
     Add add(const GSNativeDraw &draw, GSTextureReplacer *textures);
     // Scene pass (issue 101 phase 3): any GS triangle or sprite, as the GS got it.
     Add add(const GSPrimitiveBatch &prim, GSTextureReplacer *textures);
+    // Issue 132: the file of draw states met (beside the pipeline cache), read at the first draw and appended to.
+    void setPipelineKeyFile(const std::string &path);
     // Issue 109 step 4b: consecutive plain primitives with the same state, together (one state's checks once).
     // Issue 130 step 1: oneState = the caller compared every primitive's state byte for byte with the first's.
     Add add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures, bool oneState = false);

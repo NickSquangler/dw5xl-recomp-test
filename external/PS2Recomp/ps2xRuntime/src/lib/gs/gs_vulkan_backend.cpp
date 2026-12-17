@@ -434,7 +434,12 @@ struct GSVulkanBackend::Impl
     {
         if (!ps2x::native::Scene::drawNative()) return false;
         ensureTextures();
-        if (!native) native = std::make_unique<ps2x::gs::NativeRenderer>(device);
+        if (!native)
+        {
+            native = std::make_unique<ps2x::gs::NativeRenderer>(device);
+            // issue 132: the draw states met, kept with the pipeline cache (where it is kept)
+            if (cacheLoaded) native->setPipelineKeyFile(ps2x::vulkan_cache::path("vulkan-pipelines-keys.txt"));
+        }
         return true;
     }
     void nativeStats()

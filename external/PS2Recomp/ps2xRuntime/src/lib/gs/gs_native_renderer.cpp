@@ -2,6 +2,7 @@
 // DW5XL fork, issue 101: see gs_native_renderer.h.
 #include "ps2_runtime.h"   // issue 121: the game folder (sky_stages.txt); before Windows headers
 #include "gs_replacement_memo.h"
+#include "gs_pipeline_gate.h"   // issue 132
 #include "gs_native_renderer.h"
 #include "gs_scene_phase.h"
 #include "runtime/wait_times.h"
@@ -18,6 +19,9 @@
 #include "command_buffer.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
+#include <thread>
 #include <array>
 #include <atomic>
 #include <climits>
@@ -307,6 +311,87 @@ BlendSetup blendSetup(uint64_t alpha)
     return r;
 }
 
+// Issue 132: what of a draw decides the draw program's pipelines: the static state its passes set (the render pass
+// is always RGBA8 + D32 and the program one), packed in 64 bits; the blend factors only where blending is on (the
+// passes set fixed ones otherwise, so the pipelines do not depend on the draw before). With Z or not is the group's
+// (known when it is drawn): both are built.
+struct PipeKey
+{
+    bool blend = false, writeColor = true, alphaPass = false, depthTest = false, depthWrite = false, passPart = true, ct32 = false;
+    VkBlendFactor src = VK_BLEND_FACTOR_ONE, dst = VK_BLEND_FACTOR_ZERO;
+    VkBlendOp op = VK_BLEND_OP_ADD;
+    VkCompareOp depthCompare = VK_COMPARE_OP_ALWAYS;
+    uint8_t failMode = 0;
+
+    static constexpr uint64_t kTag = uint64_t(0x84) << 56;   // (0: no key)
+    uint64_t pack() const
+    {
+        uint64_t k = kTag | uint64_t(blend) | uint64_t(writeColor) << 1 | uint64_t(alphaPass) << 15 | uint64_t(depthTest) << 16 |
+                     uint64_t(depthWrite) << 17 | uint64_t(passPart) << 18 | uint64_t(ct32) << 19 |
+                     uint64_t(uint32_t(depthCompare) & 7u) << 20 | uint64_t(failMode & 3u) << 23;
+        if (blend) k |= uint64_t(uint32_t(src) & 31u) << 2 | uint64_t(uint32_t(dst) & 31u) << 7 | uint64_t(uint32_t(op) & 7u) << 12;
+        return k;
+    }
+    static bool unpack(uint64_t k, PipeKey &p)
+    {
+        if ((k & (uint64_t(0xFF) << 56)) != kTag || (k & ~((uint64_t(0xFF) << 56) | 0x1FFFFFFull)) != 0) return false;
+        p.blend = k & 1u; p.writeColor = (k >> 1) & 1u; p.alphaPass = (k >> 15) & 1u; p.depthTest = (k >> 16) & 1u;
+        p.depthWrite = (k >> 17) & 1u; p.passPart = (k >> 18) & 1u; p.ct32 = (k >> 19) & 1u;
+        p.depthCompare = VkCompareOp((k >> 20) & 7u); p.failMode = uint8_t((k >> 23) & 3u);
+        p.src = p.blend ? VkBlendFactor((k >> 2) & 31u) : VK_BLEND_FACTOR_ONE;
+        p.dst = p.blend ? VkBlendFactor((k >> 7) & 31u) : VK_BLEND_FACTOR_ZERO;
+        p.op = p.blend ? VkBlendOp((k >> 12) & 7u) : VK_BLEND_OP_ADD;
+        return p.src <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA && p.dst <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA && p.op <= VK_BLEND_OP_MAX;
+    }
+};
+
+// The parts of a draw (what passes the alpha test, then what fails it: FB_ONLY colour and alpha without Z, ZB_ONLY
+// Z alone, RGB_ONLY colour alone), each with one or two passes (colour, then alpha where blending keeps it out of
+// the first). fn(fail, writeRgb, writeAlpha, writeZ, second).
+template <class Fn>
+void forEachDrawPass(const PipeKey &k, Fn &&fn)
+{
+    const auto part = [&](bool fail, bool writeRgb, bool writeAlpha, bool writeZ) {
+        for (uint32_t passIndex = 1; passIndex <= ((k.alphaPass && writeAlpha) ? 2u : 1u); ++passIndex)
+            fn(fail, writeRgb, writeAlpha, writeZ, passIndex == 2u);
+    };
+    if (k.passPart) part(false, true, true, k.depthWrite);
+    if (k.failMode == 1u) part(true, true, true, false);
+    else if (k.failMode == 2u) part(true, false, false, k.depthWrite);
+    else if (k.failMode == 3u) part(true, true, false, false);
+}
+
+// One pass's pipeline state; false: it writes nothing (not drawn).
+bool setDrawPassState(CommandBuffer &cmd, const PipeKey &k, bool depth, bool writeRgb, bool writeAlpha, bool writeZ, bool second)
+{
+    const bool colour = writeRgb && k.writeColor;
+    cmd.set_depth_test(depth && (k.depthTest || (writeZ && !second)), depth && writeZ && !second);
+    cmd.set_depth_compare(second && writeZ ? VK_COMPARE_OP_GREATER_OR_EQUAL : k.depthCompare);
+    const bool blend = !second && k.blend && colour;
+    cmd.set_blend_enable(blend);
+    if (blend)
+    {
+        cmd.set_blend_factors(k.src, VK_BLEND_FACTOR_ZERO, k.dst, VK_BLEND_FACTOR_ONE);
+        cmd.set_blend_op(k.op, VK_BLEND_OP_ADD);
+    }
+    else   // issue 132: fixed (unused) factors: the pipeline does not depend on the draw before
+    {
+        cmd.set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE);
+        cmd.set_blend_op(VK_BLEND_OP_ADD, VK_BLEND_OP_ADD);
+    }
+    uint32_t mask = 0;
+    if (second)
+        mask = VK_COLOR_COMPONENT_A_BIT;
+    else
+    {
+        if (colour) mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+        if (!k.blend && writeAlpha && k.ct32) mask |= VK_COLOR_COMPONENT_A_BIT;   // unblended: alpha with colour
+    }
+    if (!mask && !(writeZ && !second)) return false;   // nothing to write
+    cmd.set_color_write_mask(mask);
+    return true;
+}
+
 uint64_t tex0Bits(const GSTex0Reg &t)
 {
     return t.tbp0 | (uint64_t(t.tbw) << 14) | (uint64_t(t.psm) << 20) | (uint64_t(t.tw) << 26) | (uint64_t(t.th) << 30) |
@@ -363,6 +448,15 @@ struct NativeRenderer::Draw
     uint8_t failMode = 0;         // what failing pixels still write: 0 nothing (KEEP), 1 FB_ONLY, 2 ZB_ONLY, 3 RGB_ONLY
     int32_t scissor[4];           // x0, y0, x1, y1 inclusive
     bool jitter = false;          // issue 101 M3 step 2: a 3D draw into a TAA buffer, shifted by the frame's jitter
+
+    PipeKey pipeKey(bool ct32) const   // issue 132
+    {
+        PipeKey k;
+        k.blend = blend.blend; k.writeColor = blend.writeColor; k.src = blend.src; k.dst = blend.dst; k.op = blend.op;
+        k.alphaPass = alphaPass; k.depthTest = depthTest; k.depthWrite = depthWrite; k.depthCompare = depthCompare;
+        k.passPart = passPart; k.failMode = failMode; k.ct32 = ct32;
+        return k;
+    }
 
     bool sameRun(const Draw &o) const
     {
@@ -886,6 +980,135 @@ struct NativeRenderer::Impl
         return hd;
     }
 
+    // Issue 132: the draw program's pipelines built off the GS worker (gs_pipeline_gate.h). A key's first time: its
+    // pipelines (with Z and without) are set on an empty command buffer over 1x1 stand-in images of the group's
+    // formats (a compatible render pass), asked of the driver without compiling, and those it would have to compile
+    // go to the gate's threads. The keys go to the keys file (pipeKeyFile; empty: none) for the next start.
+    std::unique_ptr<ps2x::gs::PipelineGate> pipeGate;
+    std::string pipeKeyFile;
+    bool pipeWarmed = false;
+    ImageHandle pipeColor, pipeDepth;
+    static bool pipeTrace()   // DW5XL-DEBUG: [pipegate] lines (PS2X_STATS or PS2X_PIPELINE_TRACE=1)
+    {
+        static const bool on = [] {
+            const char *a = std::getenv("PS2X_STATS"), *b = std::getenv("PS2X_PIPELINE_TRACE");
+            return (a && *a && *a != '0') || (b && *b == '1');
+        }();
+        return on;
+    }
+    static bool pipeTraceMissing()   // DW5XL-DEBUG: PS2X_PIPELINE_TRACE=2
+    {
+        static const bool on = [] { const char *e = std::getenv("PS2X_PIPELINE_TRACE"); return e && *e == '2'; }();
+        return on;
+    }
+    bool pipelinesReady(uint64_t key)
+    {
+        bool justNow = false;
+        if (pipeGate && pipeGate->ready(key, &justNow))
+        {
+            if (justNow && pipeTrace())
+            {
+                const auto st = pipeGate->stats();
+                std::fprintf(stderr, "[pipegate] key %016llx ready; built %llu of %llu, %.0f ms on the threads (longest %.0f), keys waiting %llu\n",
+                             (unsigned long long)key, (unsigned long long)st.built, (unsigned long long)st.queued, double(st.buildNs) / 1e6,
+                             double(st.maxNs) / 1e6, (unsigned long long)st.waiting);
+            }
+            return true;
+        }
+        if (!pipeWarmed)   // step 3: the keys met before, prepared at the first draw
+        {
+            pipeWarmed = true;
+            if (!pipeKeyFile.empty())
+            {
+                const std::vector<uint64_t> keys = ps2x::gs::PipelineGate::readKeys(pipeKeyFile);
+                size_t prepared = 0;
+                for (uint64_t k : keys)
+                    if (!(pipeGate && pipeGate->known(k)) && preparePipelines(k, false)) ++prepared;
+                if (pipeTrace())
+                {
+                    const auto st = pipeGate ? pipeGate->stats() : ps2x::gs::PipelineGate::Stats{};
+                    std::fprintf(stderr, "[pipegate] warm-up: %zu keys from %s, %llu ready at once, %llu pipelines to build\n",
+                                 prepared, pipeKeyFile.c_str(), (unsigned long long)st.readyAtOnce, (unsigned long long)st.queued);
+                }
+            }
+            if (pipeGate && pipeGate->ready(key)) return true;
+        }
+        if (pipeGate && pipeGate->known(key)) return false;   // still building
+        preparePipelines(key, true);
+        return pipeGate && pipeGate->ready(key);
+    }
+    bool preparePipelines(uint64_t key, bool remember)
+    {
+        PipeKey k;
+        if (!PipeKey::unpack(key, k)) return false;
+        if (!pipeGate)
+        {
+            const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+            pipeGate = std::make_unique<ps2x::gs::PipelineGate>(std::clamp(cores / 4u, 1u, 4u));
+        }
+        if (!pipeColor)
+        {
+            ImageCreateInfo info = ImageCreateInfo::render_target(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            pipeColor = device.create_image(info);
+            info = ImageCreateInfo::render_target(1, 1, VK_FORMAT_D32_SFLOAT);
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = ImageLayout::General;
+            pipeDepth = device.create_image(info);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<ps2x::gs::PipelineGate::Build> builds;
+        CommandBufferHandle cmd = device.request_command_buffer();
+        RenderPassInfo rp;
+        rp.num_color_attachments = 1;
+        rp.color_attachments[0] = &pipeColor->get_view();
+        rp.depth_stencil = &pipeDepth->get_view();
+        rp.render_area = {{0, 0}, {1, 1}};
+        cmd->begin_render_pass(rp);
+        // as the group's draws set it (flush)
+        cmd->set_opaque_state();
+        cmd->set_specialization_constant_mask(0);
+        cmd->set_program(draw);
+        cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, pos));
+        cmd->set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, color));
+        cmd->set_vertex_attrib(2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, stqf));
+        cmd->set_vertex_attrib(3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, normal));
+        cmd->set_vertex_attrib(4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, view));
+        cmd->set_cull_mode(VK_CULL_MODE_NONE);
+        cmd->allocate_vertex_data(0, sizeof(Vertex), sizeof(Vertex));   // (the stride)
+        Device *dev = &device;
+        unsigned asked = 0;
+        for (bool depth : {false, true})
+            forEachDrawPass(k, [&](bool, bool writeRgb, bool writeAlpha, bool writeZ, bool second) {
+                if (!setDrawPassState(*cmd, k, depth, writeRgb, writeAlpha, writeZ, second)) return;
+                DeferredPipelineCompile compile;
+                cmd->extract_pipeline_state(compile);
+                ++asked;
+                if (pipeTraceMissing())
+                    std::fprintf(stderr, "[pipegate] prepare key %016llx depth %d rgb %d a %d z %d second %d hash %016llx\n", (unsigned long long)key,
+                                 int(depth), int(writeRgb), int(writeAlpha), int(writeZ), int(second), (unsigned long long)compile.hash);
+                if (compile.program->get_pipeline(compile.hash).pipeline != VK_NULL_HANDLE) return;
+                for (const auto &b : builds) if (b.hash == compile.hash) return;
+                // the driver's cache (no compile; on a miss nothing is built)
+                if (CommandBuffer::build_graphics_pipeline(dev, compile, CommandBuffer::CompileMode::FailOnCompileRequired).pipeline != VK_NULL_HANDLE)
+                    return;
+                builds.push_back({compile.hash, [dev, compile] {
+                    CommandBuffer::build_graphics_pipeline(dev, compile, CommandBuffer::CompileMode::AsyncThread);
+                }});
+            });
+        cmd->end_render_pass();
+        device.submit(cmd);
+        const size_t queued = builds.size();
+        pipeGate->begin(key, std::move(builds));
+        if (remember) ps2x::gs::PipelineGate::appendKey(pipeKeyFile, key);
+        if (pipeTrace())
+            std::fprintf(stderr, "[pipegate] key %016llx: %u pipelines, %zu to build (%.2f ms here)\n", (unsigned long long)key,
+                         asked, queued, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return true;
+    }
+
     // Issue 101 M3: SMAA over a picture (Granite's three passes: edges from luma, blending weights, neighbourhood
     // blending), at the picture's own resolution. The result goes to the picture's copy image, then back into the
     // picture; alpha and every pixel without blending weights keep their exact values (native_smaa_blend.frag).
@@ -979,6 +1202,8 @@ struct NativeRenderer::Impl
 NativeRenderer::NativeRenderer(Vulkan::Device &device)
     : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)),
       m_bloom(std::make_unique<NativeBloom>(device)), m_denoise(std::make_unique<NativeDenoise>(device)) {}
+void NativeRenderer::setPipelineKeyFile(const std::string &path) { m_impl->pipeKeyFile = path; }
+
 NativeRenderer::~NativeRenderer()
 {
     if (!m_viewReadbacks.empty()) collectViewStats(true);   // DW5XL-DEBUG issue 105: the last frames' counters
@@ -2024,6 +2249,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     d.depthCompare = !zUsed ? VK_COMPARE_OP_ALWAYS : ztst == 2u ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
     d.passPart = !(ate && atst == 0u);
     d.failMode = ate ? uint8_t(afail) : uint8_t(0);
+    // issue 132: the draw program's pipelines for this state not built yet (compiling off this thread): paraLLEl-GS
+    if (!m_impl->pipelinesReady(d.pipeKey(fpsm == kCT32).pack())) return refuse(R::RefusePipeline, __LINE__);
     d.scissor[0] = c.scissor.x0; d.scissor[1] = c.scissor.y0;
     d.scissor[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
     d.scissor[3] = c.scissor.y1;
@@ -4455,40 +4682,10 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_storage_buffer(0, 7, *impl.reflect);
             ++m_stats.runs;
             const bool depth = t.zbp != ~0u;
-            // One part of the run: colour (blended or not), then alpha where blending keeps it out of the first
-            // pass. fail: the pixels that fail the alpha test (they still write what AFAIL keeps).
-            const auto part = [&](DrawPush push, bool fail, bool writeRgb, bool writeAlpha, bool writeZ) {
-                const bool colour = writeRgb && d.blend.writeColor;
-                for (uint32_t passIndex = 1; passIndex <= ((d.alphaPass && writeAlpha) ? 2u : 1u); ++passIndex)
-                {
-                    const bool second = passIndex == 2u;
-                    push.pass = ((d.blend.blend && !second) ? 1u : 0u) | (fail ? 2u : 0u);
-                    cmd.push_constants(&push, 0, sizeof(push));
-                    cmd.set_depth_test(depth && (d.depthTest || (writeZ && !second)), depth && writeZ && !second);
-                    cmd.set_depth_compare(second && writeZ ? VK_COMPARE_OP_GREATER_OR_EQUAL : d.depthCompare);
-                    uint32_t mask = 0;
-                    if (second)
-                    {
-                        cmd.set_blend_enable(false);
-                        mask = VK_COLOR_COMPONENT_A_BIT;
-                    }
-                    else
-                    {
-                        cmd.set_blend_enable(d.blend.blend && colour);
-                        if (d.blend.blend && colour)
-                        {
-                            cmd.set_blend_factors(d.blend.src, VK_BLEND_FACTOR_ZERO, d.blend.dst, VK_BLEND_FACTOR_ONE);
-                            cmd.set_blend_op(d.blend.op, VK_BLEND_OP_ADD);
-                        }
-                        if (colour) mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
-                        if (!d.blend.blend && writeAlpha && t.fpsm == kCT32) mask |= VK_COLOR_COMPONENT_A_BIT;   // unblended: alpha with colour
-                    }
-                    if (!mask && !(writeZ && !second)) continue;   // nothing to write
-                    cmd.set_color_write_mask(mask);
-                    cmd.draw(d.count);
-                    ++m_stats.drawCalls;
-                }
-            };
+            // The run's passes: colour (blended or not), then alpha where blending keeps it out of the first pass.
+            // fail: the pixels that fail the alpha test (they still write what AFAIL keeps). Issue 132: the state
+            // set as the pipeline warm-up sets it (setDrawPassState).
+            const PipeKey key = d.pipeKey(t.fpsm == kCT32);
             {
                 // A high-resolution pixel X covers PS2 x in [X/k, (X+1)/k): its centre is the point X/k + 0.5/k,
                 // which for k = the sample grid is exactly a paraLLEl-GS sample's point.
@@ -4511,12 +4708,23 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
                 if (X0 >= X1 || Y0 >= Y1) continue;
                 cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
-                // What passes the alpha test first (it writes Z), then what fails it: FB_ONLY colour and alpha
-                // without Z, ZB_ONLY Z alone, RGB_ONLY colour alone.
-                if (d.passPart) part(push, false, true, true, d.depthWrite);
-                if (d.failMode == 1u) part(push, true, true, true, false);
-                else if (d.failMode == 2u) part(push, true, false, false, d.depthWrite);
-                else if (d.failMode == 3u) part(push, true, true, false, false);
+                // What passes the alpha test first (it writes Z), then what fails it (forEachDrawPass)
+                forEachDrawPass(key, [&](bool fail, bool writeRgb, bool writeAlpha, bool writeZ, bool second) {
+                    push.pass = ((d.blend.blend && !second) ? 1u : 0u) | (fail ? 2u : 0u);
+                    cmd.push_constants(&push, 0, sizeof(push));
+                    if (!setDrawPassState(cmd, key, depth, writeRgb, writeAlpha, writeZ, second)) return;
+                    if (Impl::pipeTraceMissing())   // DW5XL-DEBUG issue 132: a pipeline the warm-up did not build
+                    {
+                        DeferredPipelineCompile compile;
+                        cmd.extract_pipeline_state(compile);
+                        if (compile.program->get_pipeline(compile.hash).pipeline == VK_NULL_HANDLE)
+                            std::fprintf(stderr, "[pipegate] missing at draw: key %016llx depth %d fail %d rgb %d a %d z %d second %d hash %016llx\n",
+                                         (unsigned long long)key.pack(), int(depth), int(fail), int(writeRgb), int(writeAlpha), int(writeZ),
+                                         int(second), (unsigned long long)compile.hash);
+                    }
+                    cmd.draw(d.count);
+                    ++m_stats.drawCalls;
+                });
             }
         }
         cmd.end_render_pass();
