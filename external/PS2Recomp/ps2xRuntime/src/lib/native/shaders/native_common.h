@@ -25,6 +25,7 @@ layout(push_constant) uniform Registers
 	uint x_log2, y_log2;
 	float kx, ky;
 	uint hires_w, hires_h;
+	float z_a, z_b;    // issue 142 (one depth): the picture holds (Z - z_a) / z_b, Z 0 as 0; z_b 0: Z / 2^32
 } registers;
 
 // paraLLEl-GS's sub-pixel position of sample s (NativeRenderer::samplePosition, the ubershader's get_tile_info).

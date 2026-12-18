@@ -521,7 +521,8 @@ void install(PS2Runtime &runtime)
     g_runtime = &runtime;
     std::string text;
     if (ps2x::settings::loadText("sharpen", text)) runtime.setPresentSharpen(text == "on");
-    if (ps2x::settings::loadText("upscaler", text)) runtime.setPresentUpscaler(text != "off");   // NIS unless turned off
+    runtime.setPresentUpscaler(false);   // owner 2026-12-17: the UPSCALER row is gone, the upscaler is off (dw5xl.ini upscaler= is no longer read)
+    //   // NIS unless turned off
     if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
     if (ps2x::settings::loadText("smooth_lighting", text)) ps2x::native::Scene::setPerPixelLighting(text != "off");
     if (ps2x::settings::loadText("specular", text))
@@ -554,17 +555,24 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("shadow_angle", text))   // issue 110 step 2: game, 45, 60
         ps2x::native::Scene::setShadowAngle(text == "game" ? 0 : text == "60" ? 60 : 45);
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
-    if (ps2x::settings::loadText("parallax", text)) ps2x::native::Scene::setParallax(text == "on");   // issue 126: GROUND DEPTH
+    if (ps2x::settings::loadText("ground", text))   // issue 131: GROUND game|modern (replaces issue 126's parallax=on|off)
+    {
+        ps2x::native::Scene::setGroundModern(text == "modern");
+        ps2x::native::Scene::setParallax(false);   // (issue 126's per-texture depth is not part of MODERN)
+    }
+    else
+        ps2x::native::Scene::setGroundModern(true);   // owner 2026-12-17: the floor materials are the default (no settings row)
     if (ps2x::settings::loadText("stage_ground", text)) ps2x::native::Scene::setStageGroundFull(text == "full");   // issue 133
+    else ps2x::native::Scene::setStageGroundFull(true);   // owner 2026-12-17: no row; the floor materials need the full stage ground
     // issue 136 M2: STAGE OBJECTS GAME / FULL (dw5xl.ini stage_objects=game|full, default game; DW5XL-DEBUG
     // PS2X_STAGE_OBJECTS=game|full overrides it for test runs)
     if (ps2x::settings::loadText("stage_objects", text)) ps2x::native::Scene::setStageObjectsFull(text == "full");
     if (const char *e = std::getenv("PS2X_STAGE_OBJECTS"); e && *e)
         ps2x::native::Scene::setStageObjectsFull(std::string(e) == "full");
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
-    if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
-    if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");
-    if (ps2x::settings::loadText("native_props", text)) ps2x::native::Scene::setNativeProps(text != "off");
+    ps2x::native::Scene::setNativeTerrain(true);   // owner 2026-12-17: WORLD is always on (no row; the native_* keys are no longer read)
+    ps2x::native::Scene::setNativeBuildings(true);
+    ps2x::native::Scene::setNativeProps(true);
     if (ps2x::settings::loadText("resolution", text))   // issue 101 M1: native, 1080p, 1440p, 4k, ps2
         ps2x::native::Scene::setResolution(text == "1080p" ? 1 : text == "1440p" ? 2 : text == "4k" ? 3 : text == "ps2" ? 4 : 0);
     if (ps2x::settings::loadText("texture_filter", text))   // issue 101 M2: off, 2x, 4x, 8x, 16x

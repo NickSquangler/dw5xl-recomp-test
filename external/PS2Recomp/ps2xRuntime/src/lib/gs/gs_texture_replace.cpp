@@ -1,3 +1,4 @@
+#include <sstream>
 // SPDX-License-Identifier: GPL-3.0-only
 // DW5XL: texture dumping and replacement with PCSX2's texture names (see gs_texture_replace.h).
 // ps2_runtime.h first: on Windows the renderer headers bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro would
@@ -13,6 +14,7 @@
 #include "gs_texture_dds.h"
 #include "gs_texture_mips.h"
 #include "gs_texture_png.h"
+#include "runtime/native/native_stage_ground.h"
 
 #define XXH_INLINE_ALL
 #include "third_party/xxhash.h"
@@ -878,7 +880,44 @@ bool GSTextureReplacer::parseGroundLine(const std::string &line, TextureName &na
     return true;
 }
 
-void GSTextureReplacer::parseMaterialText(const std::string &text, float &size, float &depth)
+bool GSTextureReplacer::parseGroundStageLine(const std::string &line, int &entry, int &number, std::string &material, float &scale,
+                                             float *tint)
+{
+    std::istringstream text(line.substr(0, line.find('#')));
+    std::vector<std::string> w;
+    for (std::string t; text >> t;) w.push_back(t);
+    scale = 1.0f;
+    if (tint) tint[0] = tint[1] = tint[2] = -1.0f;
+    const auto number_ = [](const std::string &t, float &v) {
+        char *end = nullptr;
+        v = std::strtof(t.c_str(), &end);
+        return end != t.c_str() && !*end;
+    };
+    float e = 0.0f, n = 0.0f;
+    if (w.size() < 4 || lower(w[0]) != "stage" || !number_(w[1], e) || !number_(w[2], n) || e < 0.0f || n < 0.0f || n > 127.0f ||
+        e != std::floor(e) || n != std::floor(n))
+        return false;
+    entry = int(e);
+    number = int(n);
+    material = w[3];
+    size_t i = 4;
+    if (i < w.size() && lower(w[i]) != "tint")
+    {
+        if (!number_(w[i], scale) || !(scale > 0.0f)) return false;
+        ++i;
+    }
+    if (i < w.size())
+    {
+        float c[3];
+        if (lower(w[i]) != "tint" || w.size() != i + 4) return false;
+        for (int k = 0; k < 3; ++k)
+            if (!number_(w[i + 1 + size_t(k)], c[k]) || c[k] < 0.0f || c[k] > 255.0f) return false;
+        if (tint) std::memcpy(tint, c, sizeof(c));
+    }
+    return true;
+}
+
+void GSTextureReplacer::parseMaterialText(const std::string &text, float &size, float &depth, bool *regular, float *relief)
 {
     size_t start = 0;
     while (start < text.size())
@@ -891,7 +930,10 @@ void GSTextureReplacer::parseMaterialText(const std::string &text, float &size, 
         {
             if (lower(key) == "size" && v > 0.0f) size = v;
             if (lower(key) == "depth" && v >= 0.0f && v < 128.0f) depth = v;
+            if (relief && lower(key) == "relief" && v >= 0.0f && v < 256.0f) *relief = v;   // issue 138
         }
+        char word[32] = {};
+        if (regular && std::sscanf(line.c_str(), "%31s %31s", key, word) == 2 && lower(key) == "tiling") *regular = lower(word) == "regular";
         start = end + 1;
     }
 }
@@ -933,7 +975,9 @@ bool GSTextureReplacer::loadGroundMaterials(const std::filesystem::path &file, c
         TextureName name;
         std::string material;
         GroundEntry entry;
-        if (!parseGroundLine(line, name, material, entry.scale, entry.layer))
+        int stageEntry = -1, stageNumber = -1;
+        const bool stageLine = parseGroundStageLine(line, stageEntry, stageNumber, material, entry.scale, entry.tint);
+        if (!stageLine && !parseGroundLine(line, name, material, entry.scale, entry.layer))
         {
             const size_t first = line.find_first_not_of(" \t\r");
             if (first != std::string::npos && line[first] != '#') ++bad;
@@ -948,11 +992,15 @@ bool GSTextureReplacer::loadGroundMaterials(const std::filesystem::path &file, c
             float size = 200.0f, depth = 3.0f;
             std::ifstream text(folder / "material.txt");
             const std::string body((std::istreambuf_iterator<char>(text)), std::istreambuf_iterator<char>());
-            parseMaterialText(body, size, depth);
+            bool regular = false;
+            float relief = -1.0f;
+            parseMaterialText(body, size, depth, &regular, &relief);
             int index = -1;
             if (loadPngRgba8((folder / "albedo.png").string(), albedo, w, h) &&
                 loadPngRgba8((folder / "normal.png").string(), normal, nw, nh) && w == nw && h == nh)
                 index = addGroundMaterial(material, size, depth, std::move(albedo), std::move(normal), uint32_t(w), uint32_t(h));
+            if (index >= 0) m_groundMaterials[size_t(index)].regular = regular;
+            if (index >= 0) m_groundMaterials[size_t(index)].relief = relief >= 0.0f ? relief : depth;
             if (index < 0)
             {
                 ++missing;
@@ -963,17 +1011,44 @@ bool GSTextureReplacer::loadGroundMaterials(const std::filesystem::path &file, c
         }
         if (it->second < 0) continue;
         entry.material = it->second;
-        m_groundEntries.emplace_back(name, entry);
+        if (stageLine)
+            m_groundStage.push_back({stageEntry, stageNumber, entry});
+        else
+            m_groundEntries.emplace_back(name, entry);
     }
-    std::fprintf(stderr, "[native:ground] %s: %zu ground textures, %zu materials%s%s\n", file.string().c_str(),
-                 m_groundEntries.size(), m_groundMaterials.size(), bad ? " (some lines not understood)" : "",
-                 missing ? " (some materials missing)" : "");
-    return !m_groundEntries.empty();
+    std::fprintf(stderr, "[native:ground] %s: %zu stage floor textures, %zu named ground textures, %zu materials%s%s\n",
+                 file.string().c_str(), m_groundStage.size(), m_groundEntries.size(), m_groundMaterials.size(),
+                 bad ? " (some lines not understood)" : "", missing ? " (some materials missing)" : "");
+    return hasGroundMaterials();
 }
 
 const GSTextureReplacer::GroundEntry *GSTextureReplacer::groundFor(uint64_t tex0, uint64_t texa, uint64_t clamp)
 {
-    if (m_groundEntries.empty()) return nullptr;
+    if (!m_groundStage.empty())
+    {
+        // The stage's floor textures by the stage file's numbers: bound when the game's stage changes, found by the
+        // draw's texture address and format (TEX0's TBP0, TBW, PSM, TW, TH: the low 34 bits).
+        constexpr uint64_t addressBits = (1ull << 34) - 1u;
+        const uint64_t generation = native::stageGroundGeneration();
+        if (generation != m_groundGeneration)
+        {
+            m_groundGeneration = generation;
+            m_groundBound.clear();
+            m_groundNames.clear();
+            m_groundFallback.clear();
+            if (const auto stage = native::stageGround())
+            {
+                for (const GroundStageLine &l : m_groundStage)
+                    if (l.entry == stage->entry && size_t(l.number) < stage->textureTex0.size() && stage->textureTex0[size_t(l.number)])
+                        m_groundBound.emplace_back(stage->textureTex0[size_t(l.number)] & addressBits, &l.ground);
+                std::fprintf(stderr, "[native:ground] stage %d: %zu of its %zu floor textures have a material\n", stage->entry,
+                             m_groundBound.size(), stage->textureTex0.size());
+            }
+        }
+        for (const auto &[bits, entry] : m_groundBound)
+            if (bits == (tex0 & addressBits)) return entry;
+    }
+    if (m_groundEntries.empty()) return groundFallback(tex0, texa, clamp);
     const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
     const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
                              m_memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
@@ -993,7 +1068,56 @@ const GSTextureReplacer::GroundEntry *GSTextureReplacer::groundFor(uint64_t tex0
                     break;
                 }
     }
-    return gn.entry;
+    return gn.entry ? gn.entry : groundFallback(tex0, texa, clamp);
+}
+
+int GSTextureReplacer::groundKnown(uint64_t tex0, uint64_t texa, uint64_t clamp) const
+{
+    constexpr uint64_t addressBits = (1ull << 34) - 1u;
+    for (const auto &[bits, entry] : m_groundBound)
+        if (bits == (tex0 & addressBits)) return 1;
+    const auto it = m_groundFallback.find({tex0, texa, clamp});
+    return it != m_groundFallback.end() && it->second.ok ? 2 : 0;
+}
+
+const GSTextureReplacer::GroundEntry *GSTextureReplacer::groundFallback(uint64_t tex0, uint64_t texa, uint64_t clamp)
+{
+    if (m_groundBound.empty()) return nullptr;   // (no stage known, or none of its textures has a material)
+    const uint32_t psm = uint32_t((tex0 >> 20) & 0x3Fu), w = 1u << ((tex0 >> 26) & 0xFu), h = 1u << ((tex0 >> 30) & 0xFu);
+    const uint64_t version = m_memory.version(psm, uint32_t(tex0 & 0x3FFFu), uint32_t((tex0 >> 14) & 0x3Fu), w, h) +
+                             m_memory.version(uint32_t((tex0 >> 51) & 0xFu), uint32_t((tex0 >> 37) & 0x3FFFu), 1, 16, 16);
+    if (m_groundFallback.size() > 1024) m_groundFallback.clear();
+    GroundFallback &f = m_groundFallback[{tex0, texa, clamp}];
+    if (f.version == version) return f.ok ? &f.entry : nullptr;
+    f.version = version;
+    f.ok = false;
+    TextureName n;
+    std::vector<uint32_t> rgba;
+    if (!this->name(tex0, texa, n, &rgba, clamp) || rgba.empty()) return nullptr;
+    double sum[3] = {};
+    for (const uint32_t p : rgba)
+        for (int k = 0; k < 3; ++k) sum[k] += double((p >> (8 * k)) & 0xFFu);
+    float mean[3];
+    for (int k = 0; k < 3; ++k) mean[k] = float(sum[k] / double(rgba.size()));
+    const GroundEntry *best = nullptr;
+    float bestDistance = 0.0f;
+    for (const auto &[bits, entry] : m_groundBound)
+    {
+        if (entry->tint[0] < 0.0f) continue;
+        float d = 0.0f;
+        for (int k = 0; k < 3; ++k) d += (entry->tint[k] - mean[k]) * (entry->tint[k] - mean[k]);
+        if (!best || d < bestDistance) { best = entry; bestDistance = d; }
+    }
+    if (!best) best = m_groundBound.front().second;
+    f.entry = *best;
+    f.entry.layer = false;
+    for (int k = 0; k < 3; ++k) f.entry.tint[k] = mean[k];
+    f.ok = true;
+    std::fprintf(stderr, "[native:ground] floor texture at %04x (%ux%u) is not in the stage's list: material %s, tint %.0f %.0f %.0f\n",
+                 unsigned(tex0 & 0x3FFFu), unsigned(w), unsigned(h),
+                 size_t(f.entry.material) < m_groundMaterials.size() ? m_groundMaterials[size_t(f.entry.material)].name.c_str() : "?",
+                 double(mean[0]), double(mean[1]), double(mean[2]));
+    return &f.entry;
 }
 
 const GSTextureReplacer::GroundMaterial *GSTextureReplacer::groundMaterial(Vulkan::Device &device, int index)

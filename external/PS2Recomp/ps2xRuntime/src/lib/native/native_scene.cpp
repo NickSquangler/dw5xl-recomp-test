@@ -181,6 +181,19 @@ namespace ps2x::native
     bool Scene::stageGroundFull() { return g_stageGroundFull.load(std::memory_order_relaxed); }
     void Scene::setStageGroundFull(bool on) { g_stageGroundFull.store(on, std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_groundModern{false}; }   // issue 131: GAME by default
+    namespace { std::atomic<int> g_oneDepth{-1}; }
+    bool Scene::oneDepth()
+    {
+        int v = g_oneDepth.load(std::memory_order_relaxed);
+        if (v < 0)
+        {
+            const char *e = std::getenv("PS2X_ONE_DEPTH");
+            v = e && *e == '1' ? 1 : 0;
+            g_oneDepth.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+    void Scene::setOneDepth(bool on) { g_oneDepth.store(on ? 1 : 0, std::memory_order_relaxed); }
     bool Scene::groundModern() { return g_groundModern.load(std::memory_order_relaxed); }
     void Scene::setGroundModern(bool on) { g_groundModern.store(on, std::memory_order_relaxed); }
     bool Scene::parallax() { return g_parallax.load(std::memory_order_relaxed); }

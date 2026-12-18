@@ -30,23 +30,23 @@ enum Page { PageMenu, PageGraphics, PageDisplay, PageGameplay, PageRenderer };
 constexpr int kPageRows = 12, kMenuChoices = 4;
 // A page lists its rows up to DEFAULT; the rest repeats DEFAULT and is not shown.
 // RENDERER: the fork's native renderer (issue 101)
-constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowSmaa, RowBloom, RowSky, RowParallax, RowStageGround, RowFilter, RowUpscaler, RowFov, RowDrawDistance, RowDefault},
+constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowAntiAliasing, RowSmaa, RowBloom, RowSky, RowFilter, RowFov, RowDrawDistance, RowDefault, RowDefault, RowDefault, RowDefault},   // UPSCALER too (owner 2026-12-17)   // owner 2026-12-17: GROUND and STAGE GROUND are no rows any more (dw5xl.ini ground= / stage_ground= still read)
                                                  {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
                                                  {RowC1Speed, RowRunSpeed, RowCamera, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
-                                                 {RowNewRenderer, RowLighting, RowSpecular, RowShadows, RowShadowAngle, RowOcclusion, RowBounce, RowWorld, RowEffectLights, RowRayTracing, RowDefault, RowDefault}};
+                                                 {RowNewRenderer, RowLighting, RowSpecular, RowShadows, RowShadowAngle, RowOcclusion, RowBounce, RowEffectLights, RowRayTracing, RowDefault, RowDefault, RowDefault}};   // WORLD is no row: always on with NEW RENDERER (owner 2026-12-17)
 constexpr int pageRows(int page)
 {
     int n = 0;
     while (n < kPageRows && kPages[page - 1][n] != RowDefault) ++n;
     return n + 1;
 }
-static_assert(pageRows(PageGraphics) == 12 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 4 &&
-              pageRows(PageRenderer) == 11);
+static_assert(pageRows(PageGraphics) == 9 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 4 &&
+              pageRows(PageRenderer) == 10);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
                 c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 1, lighting = 0, shadows = 2, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0, drawDistance = 0,
-                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0, rayTracing = 1, camera = 0, parallax = 1, stageGround = 0; };   // STAGE GROUND GAME until the owner has looked (issue 133)   // GROUND DEPTH OFF until the owner has looked (issue 126)   // CAMERA FREE (issue 124, owner 2026-12-16)   // SKY GAME until the owner has looked (issue 114)
+                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0, rayTracing = 1, camera = 0, parallax = 1, stageGround = 0; };   // owner 2026-12-17: the floor materials are the default (parallax 1 = MODERN)   // GROUND GAME until the owner has looked (issue 131; parallax: 0 GAME, 1 MODERN)   // STAGE GROUND GAME until the owner has looked (issue 133)   // GROUND DEPTH OFF until the owner has looked (issue 126)   // CAMERA FREE (issue 124, owner 2026-12-16)   // SKY GAME until the owner has looked (issue 114)
    // RAY TRACING OFF (index 1) until the owner has looked (issue 116)
    // EFFECT LIGHTS OFF until the owner has looked (issue 112)
    // BLOOM OFF until the owner has looked (issue 111)   // SHADOW ANGLE index: 0 GAME, 1 45 (default), 2 60   // SMOOTHING (index = Scene::antiAliasing: OFF, SMAA, TAA) OFF until the owner chooses

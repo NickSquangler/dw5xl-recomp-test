@@ -16,6 +16,12 @@ layout(push_constant) uniform Registers
 	uint vram_words;
 } registers;
 
+// Issue 142 (one depth): the draw's depth mapping (the last field of native_draw.frag's DrawState): the depth
+// picture holds aPos.z * scale + bias = 1 / view depth for a draw whose layer's camera is known (GS Z is linear in
+// 1 / depth), else aPos.z itself (scale 1, bias 0).
+struct DrawState { uint words[20]; vec4 rest[5]; vec4 depth_map; };
+layout(std430, set = 0, binding = 4) readonly buffer States { DrawState s[]; } states;
+
 layout(location = 0) noperspective out vec4 vColor;
 layout(location = 1) noperspective out vec4 vSTQF;
 layout(location = 2) out vec3 vNormal;
@@ -29,7 +35,8 @@ layout(location = 6) noperspective out vec4 vViewQ;
 void main()
 {
 	vec2 p = (aPos.xy + registers.offset) * registers.scale - 1.0;
-	gl_Position = vec4(p, aPos.z, 1.0);
+	vec4 dm = states.s[uint(aPos.w)].depth_map;
+	gl_Position = vec4(p, aPos.z * dm.x + dm.y, 1.0);
 	vColor = aColor;
 	vSTQF = aSTQF;
 	vNormal = aNormal.xyz;

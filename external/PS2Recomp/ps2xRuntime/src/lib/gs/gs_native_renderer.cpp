@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <map>
 #include <vector>
 #include <sstream>
 #include <fstream>
@@ -40,6 +41,7 @@ namespace
 {
 #include "../native/native_shaders.inc"
 #include "../native/native_rt_shaders.inc"   // issue 116: the ray-traced passes (Vulkan 1.2)
+#include "../native/native_ground_shaders.inc"    // issue 138: the fine near ground
 #include "../native/native_objects_shaders.inc"   // issue 136 M2: the stage objects' placement pass
 // Issue 101 M3: SMAA's precomputed tables (Jimenez et al., MIT; Granite/tools/smaa)
 #include "smaa/AreaTex.h"
@@ -72,8 +74,9 @@ struct VramPush
     uint32_t xLog2, yLog2;          // issue 101 M1: paraLLEl-GS's sample grid
     float kx, ky;                   // high-resolution pixels per PS2 pixel
     uint32_t hiresW, hiresH;        // the high-resolution image
+    float zA, zB;                   // issue 142 (one depth): the picture's depth is (Z - zA) / zB; zB 0: Z / 2^32
 };
-static_assert(sizeof(VramPush) == 76, "VramPush must match native_common.h");
+static_assert(sizeof(VramPush) == 84, "VramPush must match native_common.h");
 
 // Issue 103 step 3: the texture cache's decode pass (native_texdecode.comp Registers).
 struct DecodePush
@@ -149,6 +152,8 @@ ResourceLayout vertexLayout()
     ResourceLayout l{};
     l.input_mask = 0x1Fu;
     l.push_constant_size = sizeof(DrawPush);
+    l.sets[0].storage_buffer_mask = 0x10u;   // issue 142: the draw states (the depth mapping)
+    for (int i = 0; i < 9; ++i) l.sets[0].meta[i].array_size = 1;
     return l;
 }
 // The ground shadow pass's push constants (native_shadow_apply.comp Registers).
@@ -450,6 +455,7 @@ struct NativeRenderer::State
     float lightColor[4];
     float ambient[4];
     float maxColor[4];
+    float depthMap[4];    // issue 142: native_draw.vert: depth = Z / 2^32 * [0] + [1]
 };
 static_assert(sizeof(NativeRenderer::Vertex) == 68, "vertex layout");
 // Issue 131: a floor draw's material for the fragment shader (native_draw.frag GroundInfo)
@@ -459,10 +465,14 @@ struct NativeRenderer::GroundInfo
     float mean[4];        // the material's average colour (0..1) and height
     uint32_t albedo, normal;
     float invSize, depth;
-    uint32_t flags;       // bit 0: an overlay layer
+    uint32_t flags;       // bit 0: an overlay layer; bit 1: tint set
+    float tint[3];        // the game picture's average colour (0..1): the floor's colour is the material's, tinted to it
+    uint32_t under;       // issue 137, flags bit 3 (a border quad): the m_grounds entry of the material under it
     float pad[3];
+    static void sizeCheck() { static_assert(sizeof(GroundInfo) == 112, "native_draw.frag GroundInfo"); }
 };
-// (96 bytes, as the shader reads it: 3 + 1 vec4, 2 uints, 2 floats, 1 uint, 3 floats)
+// (112 bytes, as the shader reads it: 3 + 1 vec4, 2 uints, 2 floats, 1 uint, 3 floats, 1 uint, 3 floats)
+
 namespace
 {
 // the inverse of a model-to-view transform [A | t] (rows): view -> model (false: A does not invert)
@@ -547,6 +557,10 @@ struct NativeRenderer::Impl
         skyPano = device.create_image(info);
     }
     Program *texDecode = nullptr;   // issue 103 step 3
+    Program *groundJobs = nullptr;  // issue 138 (native_ground.comp)
+    Program *groundRelief = nullptr; // (with a material's height map)
+    Vulkan::BufferHandle outVertices, outIndices;   // issue 138: the GPU-made vertices and indices, kept between flushes
+    VkDeviceSize outVerticesSize = 0, outIndicesSize = 0;
     Program *objects = nullptr;     // issue 136 M2 (native_objects.comp)
     uint64_t objectsId = 0;         // the stage objects whose models are uploaded (StageObjects::id)
     BufferHandle objectsVertices, objectsIndices;
@@ -937,8 +951,10 @@ struct NativeRenderer::Impl
         vp.xLog2 = pass.sampling_rate_x_log2; vp.yLog2 = pass.sampling_rate_y_log2;
         vp.kx = s.kx; vp.ky = s.ky;
         vp.hiresW = s.W; vp.hiresH = s.H;
+        if (native::Scene::oneDepth() && depthCam[1] > 0.0f) { vp.zA = depthCam[0]; vp.zB = depthCam[1]; }   // issue 142
         return vp;
     }
+    float depthCam[2] = {0.0f, 0.0f};   // issue 142: the last decoded mesh's za, zb (its layer's camera); zb 0: none yet
     // VRAM -> the picture (each high-resolution pixel takes the sample nearest to it)
     void loadSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s)
     {
@@ -1037,6 +1053,15 @@ struct NativeRenderer::Impl
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
         const ResourceLayout dl = decodeLayout();
         texDecode = device.request_program(device.request_shader(k_native_texdecode_comp, sizeof(k_native_texdecode_comp), &dl));
+        ResourceLayout gl{};   // issue 138: jobs, output vertices, output indices
+        gl.sets[0].storage_buffer_mask = 0x7u;
+        gl.bindless_set_mask = 0;
+        groundJobs = device.request_program(device.request_shader(k_native_ground_comp, sizeof(k_native_ground_comp), &gl));
+        ResourceLayout grl = gl;   // + the height map
+        grl.sets[0].sampled_image_mask = 8u;
+        grl.sets[0].fp_mask = 8u;
+        for (int i = 0; i < 4; ++i) grl.sets[0].meta[i].array_size = 1;
+        groundRelief = device.request_program(device.request_shader(k_native_ground_relief_comp, sizeof(k_native_ground_relief_comp), &grl));
         const ResourceLayout ol = objectsLayout();
         objects = device.request_program(device.request_shader(k_native_objects_comp, sizeof(k_native_objects_comp), &ol));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
@@ -2034,6 +2059,12 @@ void markPages(std::bitset<512> &pages, uint32_t base, uint32_t bw, uint32_t psm
 // DW5XL-DEBUG issue 103 step 4: the census of draws that read back what was drawn (see the header).
 namespace
 {
+// Issue 142 (one depth): a pass that reads the depth picture as Z = za + zb / depth is handed za 0, zb 2^32 (the
+// picture holds 1 / depth, read as Z / 2^32)
+void pictureDepthCamera(float &za, float &zb, bool known)
+{
+    if (native::Scene::oneDepth() && known) { za = 0.0f; zb = 4294967296.0f; }
+}
 int pictureReadTraceLevel()   // 1: draws that read back; 2: every draw too ([picread:draw])
 {
     static const int level = [] { const char *v = std::getenv("PS2X_PICTURE_READ_TRACE"); return v && *v ? std::atoi(v) : 0; }();
@@ -2078,14 +2109,17 @@ void NativeRenderer::traceDraw(const GSContext &c, const GSDrawState &s, const n
                 u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
             }
     const GSVertex &first = prims[0].vertices[0];
-    if (pictureReadTraceLevel() >= 2)
+    // DW5XL-DEBUG PS2X_PICTURE_READ_TRACE_EVERY=N: the per-draw lines of every Nth frame only (issue 142's census)
+    static const uint64_t every = [] { const char *v = std::getenv("PS2X_PICTURE_READ_TRACE_EVERY"); return v && std::atoi(v) > 0 ? uint64_t(std::atoi(v)) : 1ull; }();
+    if (pictureReadTraceLevel() >= 2 && m_traceFrame % every == 0u)
         std::fprintf(stderr, "[picread:draw] frame=%llu draw=%u kind=%d prim=%s n=%zu tme=%d tex=%u/%u/%02x fb=%u/%02x test=%llx z=%u "
-                     "abe=%d alpha=%llx rect=%d,%d-%d,%d\n",
+                     "abe=%d alpha=%llx rect=%d,%d-%d,%d fst=%d vz=%u za=%.2f zb=%.1f layout=%d zbp=%u\n",
                      (unsigned long long)m_traceFrame, index, mesh ? int(mesh->kind) : -1, primName(s.prim.type), count,
                      int(s.prim.tme), c.tex0.tbp0, c.tex0.tbw, unsigned(c.tex0.psm & 0x3Fu), c.frame.fbp * 32u, fpsm,
                      (unsigned long long)c.test, writesZ ? c.zbuf.zbp * 32u : 0u, int(s.prim.abe),
                      (unsigned long long)(c.alpha & 0xFFull) | ((unsigned long long)((c.alpha >> 32) & 0xFFu) << 8),
-                     rect[0], rect[1], rect[2], rect[3]);
+                     rect[0], rect[1], rect[2], rect[3], int(s.prim.fst), unsigned(first.z), mesh ? mesh->camera.za : 0.0f,
+                     mesh ? mesh->camera.zb : 0.0f, mesh ? int(mesh->groundLayout) : -1, c.zbuf.zbp * 32u);
     if (s.prim.tme)
     {
         // which buffers drawn before does the texture lie on? (Z before colour: a Z read is the rarer, decisive case)
@@ -2337,6 +2371,11 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     static_assert(sizeof(Vertex) == sizeof(native::DrawVertex) && offsetof(Vertex, color) == offsetof(native::DrawVertex, color) &&
                   offsetof(Vertex, stqf) == offsetof(native::DrawVertex, stqf) && offsetof(Vertex, normal) == offsetof(native::DrawVertex, normal) &&
                   offsetof(Vertex, view) == offsetof(native::DrawVertex, view), "issue 135 step 5a: one vertex layout");
+    // DW5XL-DEBUG PS2X_WORLD_KEY=1 (issue 131: what draws ground that is no floor mesh): prop meshes are not drawn,
+    // building meshes are drawn without their texture; what keeps its texture is the floor or no decoded mesh
+    static const bool worldKey = std::getenv("PS2X_WORLD_KEY") != nullptr;
+    if (worldKey && mesh && mesh->kind == native::Kind::Prop) return Add::Ok;
+    const bool keyUntextured = worldKey && mesh && mesh->kind == native::Kind::Building;
     const size_t vbase = compactVertices ? vtxFirst : 0u;   // issue 135 step 3: the mesh vertex its first vertex is
     // Issue 135: the compact form (prims null): every triangle has *compactState, triangle i's vertex k is
     // compactVertices[meshIndex[i][k]]; STQ triangles of a mesh only (the caller's part)
@@ -2396,6 +2435,19 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     if (date) return refuse(R::RefuseDate, __LINE__);
     const bool zUsed = zte && ztst != 1u;
     const bool zWrite = !c.zbuf.zmask;
+    // Issue 142 (one depth): the game's depth reset between its layers (sprites that write one Z above 0 everywhere,
+    // Z test always, colour unchanged: blend (x - x) * C + Cd) is not drawn: the far layer keeps its depth.
+    if (native::Scene::oneDepth() && m_impl->depthCam[1] > 0.0f && sprite && !mesh && zWrite && s.prim.abe &&
+        ((test >> 16) & 1u) && ((test >> 17) & 3u) == 1u && (c.alpha & 3u) == ((c.alpha >> 2) & 3u) && ((c.alpha >> 6) & 3u) == 1u)
+    {
+        bool reset = prims[0].vertices[1].z > 0.0f;
+        for (size_t i = 1; i < count && reset; ++i) reset = prims[i].vertices[1].z == prims[0].vertices[1].z;
+        if (reset)
+        {
+            ++native::counters().depthResetsSkipped;
+            return Add::Ok;
+        }
+    }
     if ((zUsed || zWrite) && zpsm != kZ32 && zpsm != kZ24 && zpsm != kZ16 && zpsm != kZ16S) return refuse(R::RefuseZFormat, __LINE__);
     if (zte && ztst == 0u) return Add::Ok; // never passes: nothing to draw
     // Issue 103 (owner 2026-12-15: "if dynamic shadows are on, that shadow circle shouldn't be drawn"): the game's own
@@ -2787,7 +2839,25 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     d.scissor[2] = std::min<int32_t>(c.scissor.x1, int32_t(c.frame.fbw) * 64 - 1);
     d.scissor[3] = c.scissor.y1;
 
-    if (s.prim.tme)
+    // Issue 131: draws that are no decoded mesh but use a floor texture (DW5XL-DEBUG: counted; PS2X_WORLD_KEY=2: none drawn)
+    if (!mesh && s.prim.tme && textures && native::Scene::groundModern() && textures->hasGroundMaterials())
+        if (const int known = textures->groundKnown(tex0Bits(c.tex0), texaBits(s.texa), c.clamp))
+        {
+            static uint64_t n[3], tris[3], fst[3];
+            static const bool skip = [] { const char *e = std::getenv("PS2X_WORLD_KEY"); return e && std::atoi(e) == 2; }();
+            ++n[known];
+            tris[known] += count;
+            if (s.prim.fst) ++fst[known];
+            if ((n[1] + n[2]) % 20000 == 1)
+                std::fprintf(stderr, "[ground:plain] draws with a floor texture and no mesh: numbered %llu (%llu triangles, fst %llu), fallback %llu (%llu triangles, fst %llu); this one tbp=%04x prim=%d abe=%d\n",
+                             (unsigned long long)n[1], (unsigned long long)tris[1], (unsigned long long)fst[1], (unsigned long long)n[2],
+                             (unsigned long long)tris[2], (unsigned long long)fst[2], unsigned(c.tex0.tbp0), int(s.prim.type), int(s.prim.abe));
+            // owner 2026-12-17: with the full stage ground drawn, the game's own ground pieces that come as plain
+            // triangles (clipped at the screen's edge by the game, so no decoded mesh) lie over it with the game's
+            // texture: left out, as the decoded patches are
+            if (skip || (known == 1 && native::Scene::stageGroundFull())) return Add::Ok;
+        }
+    if (s.prim.tme && !keyUntextured)
     {
         const uint32_t psm = c.tex0.psm & 0x3Fu;
         const bool pal = psm == 0x13 || psm == 0x14 || psm == 0x1B || psm == 0x24 || psm == 0x2C;
@@ -3054,6 +3124,84 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     // Issue 131 (GROUND MODERN): decoded floor whose texture is in ground_materials.txt draws its material, placed by
     // the point's position in the stage (each ground run's model space is the stage's: its transform inverted), with
     // issue 126's relief; flag 15 with pad[1] bit 31 and the draw's index in m_grounds.
+    // DW5XL-DEBUG (PS2X_GROUND_TRACE=1): why floor draws get or do not get a material, every 200000 terrain draws.
+    static const bool groundTrace = std::getenv("PS2X_GROUND_TRACE") != nullptr;
+    if (groundTrace && mesh && mesh->kind != native::Kind::Character && mesh->kind != native::Kind::Weapon && !mesh->vertices.empty())
+    {
+        // every world kind by texture: draws, vertices, how many lie flat (height range under 8 % of the width)
+        struct KindCount { uint64_t draws = 0, vertices = 0, flat = 0, flatVertices = 0; };
+        static std::map<std::array<uint64_t, 4>, KindCount> byKind;
+        static uint64_t seen = 0;
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (const native::Vertex &v : mesh->vertices)
+            for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], v.pos[k]); hi[k] = std::max(hi[k], v.pos[k]); }
+        const bool flat = (hi[1] - lo[1]) < 0.08f * std::max(hi[0] - lo[0], hi[2] - lo[2]);
+        KindCount &kc = byKind[{uint64_t(mesh->kind), (flags & 1u) ? tex0Bits(c.tex0) & 0x3FFFu : 0xFFFFull, uint64_t(s.prim.abe ? 1 : 0), uint64_t(readsPicture ? 1 : 0)}];
+        ++kc.draws;
+        kc.vertices += mesh->vertices.size();
+        if (flat) { ++kc.flat; kc.flatVertices += mesh->vertices.size(); }
+        if (++seen % 400000 == 0)
+            for (const auto &[key, k] : byKind)
+                if (k.vertices > 20000)
+                    std::fprintf(stderr, "[ground:trace:kind] kind=%llu tbp=%04llx blend=%llu readsPicture=%llu draws=%llu vertices=%llu flatDraws=%llu flatVertices=%llu\n",
+                                 (unsigned long long)key[0], (unsigned long long)key[1], (unsigned long long)key[2], (unsigned long long)key[3],
+                                 (unsigned long long)k.draws, (unsigned long long)k.vertices, (unsigned long long)k.flat, (unsigned long long)k.flatVertices);
+    }
+    if (groundTrace && mesh && mesh->kind == native::Kind::Terrain)
+    {
+        static uint64_t n[6];
+        ++n[0];
+        if (flags & 1u) ++n[1];
+        if (readsPicture) ++n[2];
+        if (native::Scene::groundModern()) ++n[3];
+        if (textures && textures->hasGroundMaterials()) ++n[4];
+        if ((flags & 1u) && textures && textures->groundFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp)) ++n[5];
+        // per texture and ground layout: draws, triangles' worth of vertices, listed or not
+        // issue 137 step 1: tris = strip triangles; noNormal = a corner without a normal; off30 = corner normal more than
+        // 30 degrees from the triangle's own direction; tilt30/tilt60 = the triangle that far from level
+        struct TexCount { uint64_t draws = 0, vertices = 0, tris = 0, noNormal = 0, off30 = 0, tilt30 = 0, tilt60 = 0; bool listed = false; };
+        static std::map<std::pair<uint64_t, int>, TexCount> byTex;
+        {
+            TexCount &tc = byTex[{tex0Bits(c.tex0), int(mesh->groundLayout)}];
+            ++tc.draws;
+            tc.vertices += mesh->vertices.size();
+            for (size_t i = 2; i < mesh->vertices.size(); ++i)
+            {
+                const native::Vertex &a = mesh->vertices[i - 2], &b2 = mesh->vertices[i - 1], &c2 = mesh->vertices[i];
+                if (c2.noKick) continue;
+                const float e1[3] = {b2.pos[0] - a.pos[0], b2.pos[1] - a.pos[1], b2.pos[2] - a.pos[2]};
+                const float e2[3] = {c2.pos[0] - a.pos[0], c2.pos[1] - a.pos[1], c2.pos[2] - a.pos[2]};
+                const float g[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+                const float gl = std::sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+                if (gl < 1e-9f) continue;
+                ++tc.tris;
+                const float nl2 = std::sqrt(c2.normal[0] * c2.normal[0] + c2.normal[1] * c2.normal[1] + c2.normal[2] * c2.normal[2]);
+                if (nl2 < 1e-6f) ++tc.noNormal;
+                else if (std::fabs(g[0] * c2.normal[0] + g[1] * c2.normal[1] + g[2] * c2.normal[2]) / (gl * nl2) < 0.866f) ++tc.off30;
+                // (positions are in view space: the tilt against the stage's up, the view matrix's second column)
+                const float up[3] = {mesh->modelToView[0][1], mesh->modelToView[1][1], mesh->modelToView[2][1]};
+                const float ul = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+                const float cosTilt = ul > 1e-9f ? std::fabs(g[0] * up[0] + g[1] * up[1] + g[2] * up[2]) / (gl * ul) : 1.0f;
+                if (cosTilt < 0.866f) ++tc.tilt30;
+                if (cosTilt < 0.5f) ++tc.tilt60;
+            }
+            tc.listed = (flags & 1u) && textures && textures->groundFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp);
+        }
+        if (n[0] % 200000 == 0)
+            for (const auto &[key, tc] : byTex)
+                std::fprintf(stderr, "[ground:trace:tex] tex0=%016llx tbp=%04x layout=%d draws=%llu vertices=%llu listed=%d tris=%llu noNormal=%llu off30=%llu tilt30=%llu tilt60=%llu\n", (unsigned long long)key.first,
+                             unsigned(key.first & 0x3FFFu), key.second, (unsigned long long)tc.draws, (unsigned long long)tc.vertices, tc.listed ? 1 : 0, (unsigned long long)tc.tris, (unsigned long long)tc.noNormal,
+                             (unsigned long long)tc.off30, (unsigned long long)tc.tilt30, (unsigned long long)tc.tilt60);
+        if (n[0] % 200000 == 1)
+        {
+            TextureName tn;
+            const bool named = textures && textures->name(tex0Bits(c.tex0), texaBits(s.texa), tn, nullptr, c.clamp);
+            std::fprintf(stderr, "[ground:trace] terrain=%llu textured=%llu readsPicture=%llu modern=%llu listFile=%llu listed=%llu; this draw named=%d %016llx-%016llx-%08x region %ux%u\n",
+                         (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3],
+                         (unsigned long long)n[4], (unsigned long long)n[5], named ? 1 : 0, (unsigned long long)tn.tex0Hash,
+                         (unsigned long long)tn.clutHash, unsigned(tn.bits), unsigned(tn.regionWidth), unsigned(tn.regionHeight));
+        }
+    }
     if ((flags & 1u) && mesh && mesh->kind == native::Kind::Terrain && !readsPicture && native::Scene::groundModern() &&
         textures && textures->hasGroundMaterials())
         if (const GSTextureReplacer::GroundEntry *ge = textures->groundFor(tex0Bits(c.tex0), texaBits(s.texa), c.clamp))
@@ -3065,9 +3213,52 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     std::memcpy(g.mean, gm->mean, sizeof(g.mean));
                     g.albedo = m_impl->hdSlot(gm->albedo);
                     g.normal = m_impl->hdSlot(gm->normal);
-                    g.invSize = 1.0f / (gm->size * ge->scale);
-                    g.depth = gm->depth;
-                    g.flags = ge->layer ? 1u : 0u;
+                    // DW5XL-DEBUG PS2X_GROUND_SIZE=<factor>: every material's repeat size times this (tuning)
+                    static const float sizeFactor = [] { const char *e = std::getenv("PS2X_GROUND_SIZE"); const float v = e ? float(std::atof(e)) : 1.0f; return v > 0.0f ? v : 1.0f; }();
+                    g.invSize = 1.0f / (gm->size * ge->scale * sizeFactor);
+                    // owner 2026-12-17: no relief march for now (the surface must first be steady);
+                    // DW5XL-DEBUG PS2X_GROUND_DEPTH=<factor> brings the materials' depth back (1: as material.txt)
+                    static const float depthFactor = [] { const char *e = std::getenv("PS2X_GROUND_DEPTH"); return e ? float(std::atof(e)) : 0.0f; }();
+                    g.depth = gm->depth * depthFactor;
+                    g.flags = (ge->layer ? 1u : 0u) | (gm->regular ? 4u : 0u);   // 4: a pattern, repeated as it is
+                    if (ge->tint[0] >= 0.0f)
+                    {
+                        g.flags |= 2u;
+                        for (int k = 0; k < 3; ++k) g.tint[k] = ge->tint[k] / 255.0f;
+                    }
+                    // Issue 141: a cell of the full stage ground next to another material mixes that material in by
+                    // its corners' shares (the vertex alpha) and both materials' heights: the other material's
+                    // record goes first, this one points at it (flags bit 3; the draw's own alpha is then opaque).
+                    // The builder asked groundMixable before; should the other be missing all the same, the
+                    // material mixes with itself (the alpha is a share, never the draw's).
+                    if (mesh->groundUnderTex0)
+                    {
+                        GroundInfo u = g;
+                        if (const GSTextureReplacer::GroundEntry *ue = textures->groundFor(mesh->groundUnderTex0, texaBits(s.texa), c.clamp))
+                            if (const GSTextureReplacer::GroundMaterial *um = textures->groundMaterial(m_impl->device, ue->material))
+                            {
+                                std::memcpy(u.mean, um->mean, sizeof(u.mean));
+                                u.albedo = m_impl->hdSlot(um->albedo);
+                                u.normal = m_impl->hdSlot(um->normal);
+                                u.invSize = 1.0f / (um->size * ue->scale * sizeFactor);
+                                u.flags = um->regular ? 4u : 0u;
+                                if (ue->tint[0] >= 0.0f)
+                                {
+                                    u.flags |= 2u;
+                                    for (int k = 0; k < 3; ++k) u.tint[k] = ue->tint[k] / 255.0f;
+                                }
+                            }
+                        // DW5XL-DEBUG PS2X_GROUND_KEY=2: the other material's share painted magenta
+                        static const bool mixKey = [] { const char *e = std::getenv("PS2X_GROUND_KEY"); return e && *e == '2'; }();
+                        if (mixKey) { u.flags |= 2u; u.tint[0] = 1.0f; u.tint[1] = 0.0f; u.tint[2] = 1.0f; }
+                        m_grounds.push_back(u);
+                        g.under = uint32_t(m_grounds.size() - 1u);
+                        g.flags |= 8u;
+                    }
+                    // DW5XL-DEBUG PS2X_GROUND_KEY=1: floor drawn with a material is painted green (what is not is the game's)
+                    // (=2, issue 141: see above)
+                    static const int groundKey = [] { const char *e = std::getenv("PS2X_GROUND_KEY"); return e ? (*e == '2' ? 2 : 1) : 0; }();
+                    if (groundKey == 1) { g.flags |= 2u; g.tint[0] = 0.0f; g.tint[1] = 1.0f; g.tint[2] = 0.0f; }
                     if (m_grounds.empty() || std::memcmp(&m_grounds.back(), &g, sizeof(g)) != 0) m_grounds.push_back(g);
                     flags |= 1u << 15;
                     st.pad[1] = 0x80000000u | uint32_t(m_grounds.size() - 1u);
@@ -3140,6 +3331,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     const float ofx = c.xyoffset.ofx / 16.0f;
     const float ofy = nativeScale(m_scaleY) > 1.0f ? std::floor(c.xyoffset.ofy / 16.0f) : c.xyoffset.ofy / 16.0f;
     const double zmax = zpsm == kZ24 ? 16777215.0 : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0 : 4294967295.0;
+    // issue 142 (one depth): a mesh point beyond its layer's far plane keeps its depth (its GS Z below 0) instead of
+    // lying on the far plane
+    const double zmin = mesh && native::Scene::oneDepth() ? -zmax : 0.0;
     const bool ps2 = !mesh || usePs2Positions();
     dv.reserve(count * (quad ? 6u : 3u));
     int32_t lo[2] = {INT32_MAX, INT32_MAX}, hi[2] = {INT32_MIN, INT32_MIN};
@@ -3230,7 +3424,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             v.view[0] = mv.pos[0]; v.view[1] = mv.pos[1]; v.view[2] = mv.pos[2]; v.view[3] = 1.0f;
             if (worldLight)
                 for (int ch = 0; ch < 3; ++ch) v.color[ch] = uint8_t(std::lround(std::clamp(mv.color[ch], 0.0f, 255.0f)));
-            z = std::clamp(z, 0.0, zmax);
+            z = std::clamp(z, zmin, zmax);
             v.pos[0] = float(x);
             v.pos[1] = float(y);
             v.pos[2] = float(z / 4294967296.0);
@@ -3381,7 +3575,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                 if (worldLight)
                     for (int ch = 0; ch < 3; ++ch) v.color[ch] = uint8_t(std::lround(std::clamp(mv.color[ch], 0.0f, 255.0f)));
             }
-            z = std::clamp(z, 0.0, zmax);
+            z = std::clamp(z, zmin, zmax);
             v.pos[0] = float(x);
             v.pos[1] = float(y);
             v.pos[2] = float(z / 4294967296.0);
@@ -3756,6 +3950,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             native_rt::appendTraced(vs, ts, &*dv.begin(), dv.size(), state, s.prim.fst, tw, th);
         ++m_rtBatches;
     }
+    if (mesh && mesh->traceOnly) return Add::Ok;   // issue 138: the fine near ground's plain triangles: traced only
     probe.at(ps2x::waittimes::AddQueue);
     traceDraw(c, s, mesh, prims, count, texPages, readsPicture, rect, d.blend.writeColor || d.alphaPass, zWrite, fpsm, zpsm);   // DW5XL-DEBUG 103
     // Issue 101 M3: 3D (a decoded mesh, or triangles with perspective texture coordinates) changing the colour
@@ -3813,6 +4008,23 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             markPages(m_writtenPages, c.frame.fbp * 32u, c.frame.fbw, fpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
         if (zWrite)
             markPages(m_writtenPages, c.zbuf.zbp * 32u, c.frame.fbw, zpsm, uint32_t(rect[0]), uint32_t(rect[1]), rw, rh);
+    }
+    // Issue 142 (one depth): the draw's depth becomes 1 / view depth = (Z - za) / zb with its layer's camera: a
+    // decoded mesh's own (which names its layer's camera for the plain draws after it), else the last mesh's. A
+    // plain draw with Z 0 everywhere (the clears, the sky) stays 0: farther than everything.
+    st.depthMap[0] = 1.0f; st.depthMap[1] = st.depthMap[2] = st.depthMap[3] = 0.0f;
+    if (native::Scene::oneDepth())
+    {
+        float *cam = m_impl->depthCam;
+        if (mesh && mesh->camera.zb > 0.0f) { cam[0] = mesh->camera.za; cam[1] = mesh->camera.zb; }
+        bool zero = !mesh;
+        for (size_t i = 0; i < count && zero; ++i)
+            for (uint32_t q = 0; q < prims[i].vertexCount && zero; ++q) zero = prims[i].vertices[q].z == 0.0f;
+        if (cam[1] > 0.0f && !zero)
+        {
+            st.depthMap[0] = 4294967296.0f / cam[1];
+            st.depthMap[1] = -cam[0] / cam[1];
+        }
     }
     // the draw's state: consecutive equal ones share an entry
     if (m_states.empty() || std::memcmp(&m_states.back(), &st, sizeof(st)) != 0) m_states.push_back(st);
@@ -3934,6 +4146,111 @@ NativeRenderer::Add NativeRenderer::addObjects(const std::shared_ptr<const nativ
     d.icount = indices;
     m_objects.objects = objects;
     m_objects.jobs.insert(m_objects.jobs.end(), jobs.begin(), jobs.end());
+    m_objects.vertices += vertices;
+    m_objects.indices += indices;
+    m_stats.triangles += indices / 3u;
+    return Add::Ok;
+}
+
+// Issue 138: the fine near ground's cells of one draw state. Set up by a stand-in triangle as the stage objects are;
+// its vertices and triangles are the jobs' (made at the flush by native_ground.comp, into the objects' output buffers).
+// Issue 141: can a floor draw of texture `own` mix the material of `other` in: both have a floor material whose
+// pictures are loaded (asked by the stage ground's builder before it makes a cell's alpha its share).
+bool NativeRenderer::groundMixable(GSTextureReplacer *textures, uint64_t own, uint64_t ownClamp, uint64_t other, uint64_t otherClamp,
+                                   const GSTexaReg &texa)
+{
+    if (!m_impl || !textures || !native::Scene::groundModern() || !textures->hasGroundMaterials()) return false;
+    for (const auto &[tex0, clamp] : {std::pair<uint64_t, uint64_t>{own, ownClamp}, std::pair<uint64_t, uint64_t>{other, otherClamp}})
+    {
+        const GSTextureReplacer::GroundEntry *e = textures->groundFor(tex0, texaBits(texa), clamp);
+        if (!e || !textures->groundMaterial(m_impl->device, e->material)) return false;
+    }
+    return true;
+}
+
+NativeRenderer::Add NativeRenderer::addGround(const native::Batch &look, const GSDrawState &state,
+                                              const native::StageGroundRegs &base,
+                                              std::vector<native::GroundJob> &jobs, uint32_t vertices, uint32_t indices,
+                                              GSTextureReplacer *textures)
+{
+    if (jobs.empty() || !vertices || !indices) return Add::Ok;
+    const GSContext &c = state.context;
+    const native::Camera &cam = look.camera;
+    if (!(cam.fx != 0.0f) || !(cam.fy != 0.0f)) return Add::Ok;
+    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+    const float x0 = float(c.scissor.x0) + ofx, y0 = float(c.scissor.y0) + ofy;
+    const float w = float(c.scissor.x1) - float(c.scissor.x0) + 1.0f, h = float(c.scissor.y1) - float(c.scissor.y0) + 1.0f;
+    const float px[3] = {x0, x0 + 2.0f * w + 2.0f, x0}, py[3] = {y0, y0, y0 + 2.0f * h + 2.0f};
+    thread_local native::Batch standIn;
+    standIn = look;
+    standIn.traceOnly = false;
+    standIn.vertices.assign(3, native::Vertex{});
+    GSPrimitiveBatch tri;
+    tri.vertexCount = 3;
+    tri.state = state;
+    const float depth = 1000.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        native::Vertex &mv = standIn.vertices[size_t(k)];
+        mv.pos[0] = (px[k] - cam.cx) * depth / cam.fx;
+        mv.pos[1] = (py[k] - cam.cy) * depth / cam.fy;
+        mv.pos[2] = depth;
+        mv.color[0] = mv.color[1] = mv.color[2] = mv.color[3] = 128.0f;
+        GSVertex &g = tri.vertices[size_t(k)];
+        g.x = px[k]; g.y = py[k];
+        g.z = double(cam.za) + double(cam.zb) / depth;
+        g.r = g.g = g.b = g.a = 128; g.q = 1.0f / depth; g.fog = 255;
+    }
+    static const std::array<uint16_t, 3> index = {0, 1, 2};
+    const size_t before = m_draws.size();
+    m_standIn = true;
+    const Add r = addPrims(&standIn, &tri, 1, &index, textures, true);
+    m_standIn = false;
+    if (m_join) m_join->valid = false;
+    if (r != Add::Ok || m_draws.size() == before) return r;
+    Draw &d = m_draws.back();
+    const float stateIndex = m_vertices[d.first].pos[3];
+    uint32_t stateBits;
+    std::memcpy(&stateBits, &stateIndex, 4);
+    const float oy = nativeScale(m_scaleY) > 1.0f ? std::floor(ofy) : ofy;
+    const uint32_t zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
+    const float zmax = zpsm == kZ24 ? 16777215.0f : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0f : 4294967295.0f;
+    // M2: the relief comes from the material of the cells' first layer
+    // (DW5XL-DEBUG PS2X_GROUND_RELIEF=<factor> of material.txt's depth, default 1; 0: the fine ground without relief)
+    static const float reliefFactor = [] { const char *e = std::getenv("PS2X_GROUND_RELIEF"); return e ? float(std::atof(e)) : 1.0f; }();
+    static const float sizeFactor = [] { const char *e = std::getenv("PS2X_GROUND_SIZE"); const float v = e ? float(std::atof(e)) : 1.0f; return v > 0.0f ? v : 1.0f; }();
+    GroundSegment seg;
+    float disp[4] = {};
+    if (reliefFactor > 0.0f && native::Scene::groundModern() && textures && textures->hasGroundMaterials())
+        if (const GSTextureReplacer::GroundEntry *ge = textures->groundFor(base.tex0, texaBits(state.texa), base.clamp))
+            if (const GSTextureReplacer::GroundMaterial *gm = textures->groundMaterial(m_impl->device, ge->material))
+                if (const float relief = gm->relief >= 0.0f ? gm->relief : gm->depth; gm->albedo && relief > 0.0f)
+                {
+                    seg.height = gm->albedo;
+                    disp[0] = relief * reliefFactor;
+                    disp[1] = gm->mean[3];
+                    disp[2] = 1.0f / (gm->size * ge->scale * sizeFactor);
+                    disp[3] = gm->regular ? 1.0f : 0.0f;
+                }
+    for (native::GroundJob &j : jobs)
+    {
+        j.dst[0] += m_objects.vertices;
+        j.dst[1] += m_objects.indices;
+        j.dst[3] = stateBits;
+        j.cam1[2] = ofx;
+        j.cam1[3] = oy;
+        j.cam2[0] = zmax;
+        std::memcpy(j.disp, disp, sizeof(disp));
+    }
+    seg.first = uint32_t(m_groundJobs.size());
+    seg.count = uint32_t(jobs.size());
+    m_groundSegments.push_back(seg);
+    d.objects = true;
+    d.first = m_objects.vertices;
+    d.count = vertices;
+    d.ifirst = m_objects.indices;
+    d.icount = indices;
+    m_groundJobs.insert(m_groundJobs.end(), jobs.begin(), jobs.end());
     m_objects.vertices += vertices;
     m_objects.indices += indices;
     m_stats.triangles += indices / 3u;
@@ -4652,6 +4969,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     ap.ofy = s.ky > 1.0f ? std::floor(fx.ofy) : fx.ofy;   // as the draws placed it
     ap.fx = fx.camera[0]; ap.fy = fx.camera[1]; ap.cx = fx.camera[2]; ap.cy = fx.camera[3];
     ap.za = fx.camera[4]; ap.zb = fx.camera[5];
+    pictureDepthCamera(ap.za, ap.zb, impl.depthCam[1] > 0.0f);
     // ambient occlusion: a radius of about a sixth of a soldier's height, strength 1.2 by default
     ap.aoRadius = 30.0f;
     ap.aoStrength = native::Scene::aoStrength();
@@ -5328,6 +5646,7 @@ void NativeRenderer::runSky(void *command, void *surface)
     ap.ofy = s.ky > 1.0f ? std::floor(sky.ofy) : sky.ofy;
     ap.fx = v.camera[0]; ap.fy = v.camera[1]; ap.cx = v.camera[2]; ap.cy = v.camera[3];
     ap.za = v.camera[4]; ap.zb = v.camera[5];
+    pictureDepthCamera(ap.za, ap.zb, m_impl->depthCam[1] > 0.0f);
     ShadowBlock block{};
     if (gpuTimes()) own.fx[12] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     cmd.set_program(impl.sky);
@@ -5390,7 +5709,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     if (NativeTaa::gpuTimes()) m_bloom->collectGpuTimes();   // issue 111
     if (!m_viewReadbacks.empty()) collectViewStats(false);
     if (m_skyDump.buffer) collectSkyDump();   // DW5XL-DEBUG issue 121
-    static_assert(sizeof(State) == 160, "State must match native_draw.frag DrawState");
+    static_assert(sizeof(State) == 176, "State must match native_draw.frag DrawState");
     if (m_draws.empty())
     {
         if (m_fx.alone) runEffectsAlone(gs);   // issue 105 (A2)
@@ -5519,6 +5838,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         ap.ofy = s.ky > 1.0f ? std::floor(m_shadow.ofy) : m_shadow.ofy;   // as the draws placed it
         ap.fx = m_shadow.camera[0]; ap.fy = m_shadow.camera[1]; ap.cx = m_shadow.camera[2]; ap.cy = m_shadow.camera[3];
         ap.za = m_shadow.camera[4]; ap.zb = m_shadow.camera[5];
+        pictureDepthCamera(ap.za, ap.zb, impl.depthCam[1] > 0.0f);
         // (occlusion and bounce light: runEffects, issue 105 A2)
         const uint32_t gx = (s.W + 7u) / 8u, gy = (s.H + 7u) / 8u;
         const auto effect = [&](Program *program) {
@@ -5612,6 +5932,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cam.valid = m_taaResolveCameraValid;
             cam.fx = m_taaResolveCamera[0]; cam.fy = m_taaResolveCamera[1]; cam.cx = m_taaResolveCamera[2];
             cam.cy = m_taaResolveCamera[3]; cam.za = m_taaResolveCamera[4]; cam.zb = m_taaResolveCamera[5];
+            pictureDepthCamera(cam.za, cam.zb, impl.depthCam[1] > 0.0f);
             cam.ofx = m_taaResolveCamera[6]; cam.ofy = m_taaResolveCamera[7];
             m_taa->resolve(cmd, t.fbp, s.color, s.copy, s.depth, s.kx, s.ky, cam, m_taaMotionKnown ? m_taaMotion : nullptr);
         }
@@ -5680,10 +6001,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
 
         // Issue 136 M2: the stage objects' vertices and triangles, made by the GPU before the draws read them
         BufferHandle objectVertices, objectIndices;
-        if (!m_objects.jobs.empty() && m_objects.objects && m_objects.vertices && m_objects.indices)
+        const bool objectJobs = !m_objects.jobs.empty() && m_objects.objects;
+        if ((objectJobs || !m_groundJobs.empty()) && m_objects.vertices && m_objects.indices)
         {
-            const native::StageObjects &so = *m_objects.objects;
-            if (impl.objectsId != so.id || !impl.objectsVertices)
+            static const native::StageObjects noObjects;
+            const native::StageObjects &so = objectJobs ? *m_objects.objects : noObjects;
+            if (objectJobs && (impl.objectsId != so.id || !impl.objectsVertices))
             {
                 BufferCreateInfo mi{};
                 mi.domain = BufferDomain::Device;
@@ -5699,15 +6022,55 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             ji.domain = BufferDomain::Host;
             ji.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
             ji.size = std::max<size_t>(m_objects.jobs.size(), 1u) * sizeof(native::ObjectJob);
-            BufferHandle jobs = impl.device.create_buffer(ji, m_objects.jobs.data());
+            BufferHandle jobs = objectJobs ? impl.device.create_buffer(ji, m_objects.jobs.data()) : BufferHandle{};
             BufferCreateInfo oi{};
             oi.domain = BufferDomain::Device;
             oi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            // (issue 138: kept and used again while they are large enough: a new 20 MB buffer a frame showed as slow frames)
             oi.size = VkDeviceSize(m_objects.vertices) * sizeof(Vertex);
-            objectVertices = impl.device.create_buffer(oi);
+            if (!impl.outVertices || impl.outVerticesSize < oi.size)
+            {
+                oi.size += oi.size / 2u;
+                impl.outVertices = impl.device.create_buffer(oi);
+                impl.outVerticesSize = oi.size;
+            }
+            objectVertices = impl.outVertices;
             oi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
             oi.size = VkDeviceSize(m_objects.indices) * 4u;
-            objectIndices = impl.device.create_buffer(oi);
+            if (!impl.outIndices || impl.outIndicesSize < oi.size)
+            {
+                oi.size += oi.size / 2u;
+                impl.outIndices = impl.device.create_buffer(oi);
+                impl.outIndicesSize = oi.size;
+            }
+            objectIndices = impl.outIndices;
+            // the draws of the flush before read them: written only after those
+            cmd.barrier(VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            if (!m_groundJobs.empty())   // issue 138: the fine near ground's cells
+            {
+                for (const GroundSegment &seg : m_groundSegments)
+                for (size_t at = seg.first; at < size_t(seg.first) + seg.count; at += 65535u)
+                {
+                    cmd.set_program(seg.height ? impl.groundRelief : impl.groundJobs);
+                    cmd.enable_subgroup_size_control(false);
+                    cmd.set_subgroup_size_log2(false, 0, 0);
+                    cmd.set_specialization_constant_mask(0);
+                    cmd.set_storage_buffer(0, 1, *objectVertices);
+                    cmd.set_storage_buffer(0, 2, *objectIndices);
+                    if (seg.height) cmd.set_texture(0, 3, seg.height->get_view(), StockSampler::TrilinearWrap);
+                    const uint32_t n = uint32_t(std::min<size_t>(size_t(seg.first) + seg.count - at, 65535u));
+                    BufferCreateInfo gi{};
+                    gi.domain = BufferDomain::Host;
+                    gi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                    gi.size = n * sizeof(native::GroundJob);
+                    BufferHandle gj = impl.device.create_buffer(gi, m_groundJobs.data() + at);
+                    cmd.set_storage_buffer(0, 0, *gj);
+                    cmd.dispatch(n, 1u, 1u);
+                }
+            }
+            if (objectJobs)
+            {
             cmd.set_program(impl.objects);
             cmd.enable_subgroup_size_control(false);
             cmd.set_subgroup_size_log2(false, 0, 0);
@@ -5727,6 +6090,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                     cmd.set_storage_buffer(0, 2, *jobs);
                 }
                 cmd.dispatch(n, 1u, 1u);
+            }
             }
             cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                         VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
@@ -5770,6 +6134,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         sinfo.domain = BufferDomain::Host;
         sinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         BufferHandle states = impl.device.create_buffer(sinfo, m_states.data());
+        // issue 131: floor materials are read with 16 anisotropic taps (flat ground seen at a low angle); without
+        // them the shine maps keep their plain trilinear sampler
+        const uint32_t shineTaps = m_grounds.empty() ? 1u : 16u;
         if (m_grounds.empty()) m_grounds.emplace_back();   // issue 131 (the binding wants a buffer)
         sinfo.size = m_grounds.size() * sizeof(GroundInfo);
         BufferHandle grounds = impl.device.create_buffer(sinfo, m_grounds.data());
@@ -5843,7 +6210,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
             else
                 cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
-            cmd.set_sampler(0, 5, impl.filteredSampler(1));   // shine maps: trilinear, no anisotropic taps
+            cmd.set_sampler(0, 5, impl.filteredSampler(shineTaps));   // shine maps: trilinear, no anisotropic taps
             cmd.set_bindless(1, hdSet);
             cmd.set_storage_buffer(0, 3, *pass.vram);
             cmd.set_storage_buffer(0, 4, *states);
@@ -5955,7 +6322,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                     cmd.set_sampler(0, 0, impl.filteredSampler(d.anisotropy));
                 else
                     cmd.set_sampler(0, 0, d.linear ? StockSampler::LinearWrap : StockSampler::NearestWrap);
-                cmd.set_sampler(0, 5, impl.filteredSampler(1));
+                cmd.set_sampler(0, 5, impl.filteredSampler(shineTaps));
                 cmd.set_bindless(1, hdSet);
                 cmd.set_storage_buffer(0, 3, *pass.vram);
                 cmd.set_storage_buffer(0, 4, *states);
@@ -6012,6 +6379,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
+    m_groundJobs.clear();     // issue 138
+    m_groundSegments.clear();
     m_objects.jobs.clear();   // issue 136 M2 (the stage's models stay uploaded)
     m_objects.vertices = m_objects.indices = 0;
     m_objects.objects.reset();

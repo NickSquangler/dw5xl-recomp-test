@@ -171,6 +171,13 @@ int main(int argc, char **argv)
                     S::setRayTracingMask(value == "on" ? (S::rayTracingMask() | bit) : (S::rayTracingMask() & ~bit));
                     continue;
                 }
+                if (key == "ground")   // issue 131: game|modern (acts on decoded terrain: not on a replay of plain triangles)
+                {
+                    if (value != "game" && value != "modern") throw std::runtime_error("--set ground=game|modern");
+                    ps2x::native::Scene::setGroundModern(value == "modern");
+                    ps2x::native::Scene::setParallax(value == "modern");
+                    continue;
+                }
                 if (key == "parallax")   // issue 126: GROUND DEPTH on|off (acts on decoded terrain: not on a replay of
                 {                        // plain triangles)
                     if (value != "on" && value != "off") throw std::runtime_error("--set parallax=on|off");

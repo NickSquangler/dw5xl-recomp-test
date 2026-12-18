@@ -94,10 +94,13 @@ namespace dw5xl::stage_ground
         float pos[3];
         float uv[2][2];      // layer 1, layer 2
         uint8_t rgba[4];     // colour, and layer 2's alpha in a
+        uint8_t share;       // issue 141: the group's other material's share at this point (0..128)
     };
     // edge: -1 the ground; 0..3 the skirt of the chunk's edge at z0, z1, x0, x1 (issue 133 M2: drawn only where the
     // neighbour across it is drawn at another level)
-    struct MeshGroup { uint32_t textures[2] = {}; int layers = 1; uint32_t firstIndex = 0, indexCount = 0; int edge = -1; };
+    // (issue 141 replaced issue 137's border quads)
+    struct MeshGroup { uint32_t textures[2] = {}; int layers = 1; uint32_t firstIndex = 0, indexCount = 0; int edge = -1;
+                       uint32_t other = ~0u; };   // issue 141: the neighbouring first-layer texture mixed in (level 0), ~0u none
     struct ChunkLevel { uint32_t firstVertex = 0, vertexCount = 0; std::vector<MeshGroup> groups; };
     // skirt: how far its skirts hang (stage units, y down): twice the largest height error of a coarser level along
     // the chunk's edges plus kSkirtMargin, so two neighbours at any levels leave no gap.
@@ -124,11 +127,18 @@ namespace dw5xl::stage_ground
         const std::vector<Stage> &stages() const { return m_stages; }
         // The single stage matching every sample; nullptr when none or more than one does (matching: how many do;
         // a small flat patch can fit several stages by heights).
-        const Stage *identify(const Sample *samples, size_t count, int *matching = nullptr) const;
+        // hintEntry (issue 131): when several match (12 pairs of the US stage files have the same heights and differ
+        // in their textures), the one with this entry, if it is among them.
+        const Stage *identify(const Sample *samples, size_t count, int *matching = nullptr, int hintEntry = -1) const;
+        const Stage *byEntry(int entry) const;
 
     private:
         std::vector<Stage> m_stages;
     };
+
+    // The LINKDATA entry of the game's stage number (US: 73 stage files, every second entry from 2068; checked
+    // against found stages 0 -> 2068, 39 -> 2146, 54 -> 2176); -1 outside.
+    int entryOfStage(int stage);
 
     // Run time (the game): the stage index is loaded on a thread at start; observe() is called by the ground-patch
     // decoder with a patch's points and the TEX0 of its first strip's layers. It finds the stage, reads the image

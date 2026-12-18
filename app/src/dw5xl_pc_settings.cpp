@@ -1085,7 +1085,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOW QUALITY", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING", "CAMERA", "GROUND DEPTH", "STAGE GROUND"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING", "CAMERA", "GROUND", "STAGE GROUND"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1128,6 +1128,7 @@ struct Assets {
     Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
     Tex smoothing[2][2];                              // SMOOTHING SMAA / TAA, white / yellow (issue 101 M3; OFF is the OFF picture)
+    Tex groundWords[2][2];                            // GROUND GAME / MODERN, white / yellow (issue 131)
     Tex stageGroundWords[2][2];                       // STAGE GROUND GAME / FULL, white / yellow (issue 133)
     Tex skyWords[2][2];                               // SKY GAME / NEW, white / yellow (issue 114)
     Tex cameraWords[2][2];                            // CAMERA FREE / FOLLOW, white / yellow (issue 124)
@@ -1291,6 +1292,8 @@ void buildAssets()
     for (int i = 0; i < 3; ++i) { const MImage w = word(words[i]); if (!w.w) return fail(words[i]); A.word[i][0] = upload(w); A.word[i][1] = upload(tinted(w, k)); }
     { const MImage w = word("FAST"); if (!w.w) return fail("FAST"); A.fast[0] = upload(w); A.fast[1] = upload(tinted(w, k)); }
     const char *effectWords[2] = {"LIGHTS", "NEW FIRE"};   // issue 112
+    const char *groundWords[2] = {"GAME", "MODERN"};   // issue 131
+    for (int i = 0; i < 2; ++i) { const MImage w = word(groundWords[i]); if (!w.w) return fail(groundWords[i]); A.groundWords[i][0] = upload(w); A.groundWords[i][1] = upload(tinted(w, k)); }
     const char *stageGroundWords[2] = {"GAME", "FULL"};   // issue 133
     for (int i = 0; i < 2; ++i) { const MImage w = word(stageGroundWords[i]); if (!w.w) return fail(stageGroundWords[i]); A.stageGroundWords[i][0] = upload(w); A.stageGroundWords[i][1] = upload(tinted(w, k)); }
     const char *skyWords[2] = {"GAME", "NEW"};   // issue 114
@@ -1602,8 +1605,12 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     }
     ps2x::native::Scene::setRayTracing(s.values.rayTracing == 0);   // issue 116: ON, OFF
     ps2x::settings::saveText("ray_tracing", s.values.rayTracing == 0 ? "on" : "off");
-    ps2x::native::Scene::setParallax(s.values.parallax == 0);   // issue 126: GROUND DEPTH
-    ps2x::settings::saveText("parallax", s.values.parallax == 0 ? "on" : "off");
+    // Issue 131: GROUND GAME / MODERN (the row was issue 126's GROUND DEPTH; values.parallax: 0 GAME, 1 MODERN).
+    // MODERN: mapped ground textures get their material, and 126's depth march runs (on the material, or on a
+    // texture's own height map where it has one and no material).
+    ps2x::native::Scene::setGroundModern(s.values.parallax == 1);
+    ps2x::native::Scene::setParallax(false);   // issue 126's per-texture depth: not part of MODERN (owner 2026-12-17: square shadow blocks)
+    ps2x::settings::saveText("ground", s.values.parallax == 1 ? "modern" : "game");
     ps2x::native::Scene::setStageGroundFull(s.values.stageGround == 1);   // issue 133: STAGE GROUND GAME / FULL
     ps2x::settings::saveText("stage_ground", s.values.stageGround == 1 ? "full" : "game");
     ps2x::settings::saveText("bloom", s.values.bloom == 3 ? "high" : s.values.bloom == 2 ? "medium" : s.values.bloom == 1 ? "low" : "off");
@@ -1683,7 +1690,7 @@ void drawOverlay()
         v.sky = ps2x::native::Scene::skyMode();   // issue 114
         v.rayTracing = ps2x::native::Scene::rayTracing() ? 0 : 1;   // issue 116
         v.camera = dw5xl::camera::settings().free ? 0 : 1;   // issue 124
-        v.parallax = ps2x::native::Scene::parallax() ? 0 : 1;   // issue 126
+        v.parallax = ps2x::native::Scene::groundModern() ? 1 : 0;   // issue 131: GAME / MODERN
         v.stageGround = ps2x::native::Scene::stageGroundFull() ? 1 : 0;   // issue 133
         v.occlusion = ps2x::native::Scene::ambientOcclusion() ? 0 : 1;
         v.bounce = ps2x::native::Scene::globalIllumination() ? 0 : 1;
@@ -1802,6 +1809,9 @@ void drawOverlay()
             } else if (r == RowSpecular && v == 2) {          // issue 118: PBR, a built word
                 const Tex &t = A.pbrWord[cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowParallax) {                    // issue 131: GAME / MODERN, built words
+                const Tex &t = A.groundWords[v][cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowStageGround) {                 // issue 133: GAME / FULL, built words
                 const Tex &t = A.stageGroundWords[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
@@ -1811,7 +1821,7 @@ void drawOverlay()
             } else if (r == RowDrawDistance) {                // issue 101 M4: NORMAL / FAR, built words
                 const Tex &t = A.distance[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
-            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || r == RowRayTracing || r == RowParallax || ((r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa || r == RowBloom || r == RowEffectLights) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing, filtering and shadow quality)
+            } else if (r == RowVsync || r == RowShowFps || r == RowUpscaler || r == RowNewRenderer || r == RowLighting || r == RowOcclusion || r == RowBounce || r == RowWorld || r == RowSpecular || r == RowRayTracing || ((r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa || r == RowBloom || r == RowEffectLights) && v == 0)) {   // ON / OFF pictures (OFF also for anti-aliasing, filtering and shadow quality)
                 const Tex &t = A.onOff[r == RowAntiAliasing || r == RowFilter || r == RowShadows || r == RowSmaa || r == RowBloom || r == RowEffectLights ? 1 : v][cur];
                 image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12;
             } else if (r == RowDisplay) {

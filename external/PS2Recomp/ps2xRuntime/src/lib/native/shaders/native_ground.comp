@@ -1,0 +1,200 @@
+#version 450
+// DW5XL fork, issue 138: the stage ground near the eye, made fine on the GPU. One workgroup per job (a cell of one
+// layer, GroundJob in native_stage_ground.h): (n + 1)^2 points on the cell's two triangles (diagonal
+// (x, z+1)-(x+1, z)), each projected and coloured as the renderer's intake makes the coarse ground's vertices
+// (NativeRenderer::Vertex, 17 words), then 2 n^2 triangles numbered from the draw's first vertex. A triangle with a
+// point nearer than the near plane is dropped (all three indices the job's first vertex).
+layout(local_size_x = 64) in;
+
+struct Job
+{
+    vec4 p[4];         // corners (x,z), (x,z+1), (x+1,z), (x+1,z+1) in view space
+    vec4 n[4];         // their view-space normals
+    vec4 uv01, uv23;
+    uvec4 color;       // r | g << 8 | b << 16 | a << 24 per corner
+    uvec4 dst;         // first output vertex, first output index, index base, the draw state's index (float bits)
+    uvec4 grid;        // n; flags: 2 raw colour, 4 fog fitted; neighbours' steps (x-, x+, z-, z+ bytes); corners that keep their relief
+    vec4 colorScale;
+    vec4 cam0;         // fx, fy, cx, cy
+    vec4 cam1;         // za, zb, ofx, ofy
+    vec4 cam2;         // Z limit, fog a, fog b, fixed fog
+    vec4 rect;         // stage x, z of corner 0 and of corner 3
+    vec4 up;           // the stage's up in view space; w: view units per stage unit
+    vec4 disp;         // relief height (stage units), the height map's mean, 1 / repeat size, 1: repeated as it is
+    vec4 fade;         // view distance where the relief starts to fade, where it is gone
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer Jobs { Job jobs[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutVertices { uint ov[]; };    // 17 words per vertex
+layout(std430, set = 0, binding = 2) writeonly buffer OutIndices { uint oi[]; };
+
+#ifdef RELIEF
+// M2: the material's height map (the albedo's alpha) of this dispatch's jobs
+layout(set = 0, binding = 3) uniform sampler2D uHeight;
+
+// The height the pixel shader sees at a stage point (native_draw.frag groundPlane, the plane from above): three
+// overlapping tiles, each turned and shifted by its corner, blended by weight^3 * (0.25 + height).
+float heightAt(vec2 xz, float invSize, bool regular, float lod)
+{
+    const vec2 uv = xz * invSize;
+    const vec2 st = uv * 3.4641016;
+    const vec2 sk = vec2(st.x - 0.57735027 * st.y, 1.15470054 * st.y);
+    const vec2 b = floor(sk);
+    vec3 tw = vec3(fract(sk), 0.0);
+    tw.z = 1.0 - tw.x - tw.y;
+    vec3 w;
+    vec2 corner[3];
+    if (tw.z > 0.0) { w = vec3(tw.z, tw.y, tw.x); corner[0] = b; corner[1] = b + vec2(0.0, 1.0); corner[2] = b + vec2(1.0, 0.0); }
+    else { w = vec3(-tw.z, 1.0 - tw.y, 1.0 - tw.x); corner[0] = b + vec2(1.0); corner[1] = b + vec2(1.0, 0.0); corner[2] = b + vec2(0.0, 1.0); }
+    float sum = 0.0, total = 0.0;
+    for (int k = 0; k < 3; k++)
+    {
+        const vec2 c2 = corner[k];
+        const float a = fract(sin(dot(c2, vec2(127.1, 311.7))) * 43758.5453) * 6.2831853;
+        vec2 shift = fract(sin(vec2(dot(c2, vec2(269.5, 183.3)), dot(c2, vec2(419.2, 371.9)))) * 43758.5453);
+        mat2 rot = mat2(cos(a), sin(a), -sin(a), cos(a));
+        if (regular) { rot = mat2(1.0); shift = vec2(0.0); }
+        const float h = textureLod(uHeight, rot * uv + shift, lod).a;
+        const float ws = pow(w[k], 3.0) * (0.25 + h);
+        sum += ws * h;
+        total += ws;
+    }
+    return sum / max(total, 1e-6);
+}
+#endif
+
+const float kNear = 10.0;
+
+// the corners' weights at grid point (a, b) of n: the triangle (0, 1, 2) where a + b <= n, else (2, 1, 3)
+vec4 weights(uint a, uint b, uint n)
+{
+    const float u = float(a) / float(n), v = float(b) / float(n);
+    return a + b <= n ? vec4(1.0 - u - v, v, u, 0.0) : vec4(0.0, 1.0 - u, 1.0 - v, u + v - 1.0);
+}
+
+vec3 viewOf(uint job, uint i)
+{
+    const uint n = jobs[job].grid.x;
+    const vec4 w = weights(i % (n + 1u), i / (n + 1u), n);
+    return w.x * jobs[job].p[0].xyz + w.y * jobs[job].p[1].xyz + w.z * jobs[job].p[2].xyz + w.w * jobs[job].p[3].xyz;
+}
+
+vec4 unpack(uint c) { return vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)); }
+
+#ifdef RELIEF
+// A grid point's place in view space with the relief: the point moves along the ground's normal by the material's
+// height around its mean; less on steep ground (there the pixel shader lays the material on another plane), far away
+// and towards a corner where materials meet (M3). Everything but the cell's own corners comes from the point's place,
+// so two cells give a point on their shared edge the same place.
+vec3 raised(uint job, uint a, uint b, uint n)
+{
+    const vec4 w = weights(a, b, n);
+    vec3 v = w.x * jobs[job].p[0].xyz + w.y * jobs[job].p[1].xyz + w.z * jobs[job].p[2].xyz + w.w * jobs[job].p[3].xyz;
+    const vec3 nv = w.x * jobs[job].n[0].xyz + w.y * jobs[job].n[1].xyz + w.z * jobs[job].n[2].xyz + w.w * jobs[job].n[3].xyz;
+    const vec4 disp = jobs[job].disp;
+    if (disp.x > 0.0 && dot(nv, nv) > 1e-12)
+    {
+        const vec4 rect = jobs[job].rect, up = jobs[job].up, fade = jobs[job].fade;
+        const vec2 xz = vec2(mix(rect.x, rect.z, float(a) / float(n)), mix(rect.y, rect.w, float(b) / float(n)));
+        const float dist = length(v);
+        // the height map's level from the grid step at this distance (64 steps a cell near, wider farther away)
+        const float stepUnits = abs(rect.z - rect.x) / 64.0 * clamp(dist / max(fade.z, 1.0), 1.0, 4.0);
+        const float lod = max(log2(max(stepUnits * disp.z * float(textureSize(uHeight, 0).x), 1e-6)), 0.0);
+        const vec3 nu = normalize(nv);
+        const float steep = smoothstep(0.75, 0.9, abs(dot(nu, up.xyz)));
+        const float far = 1.0 - smoothstep(fade.x, fade.y, dist);
+        const uint keep = jobs[job].grid.w;
+        const float same = dot(w, vec4(float(keep & 1u), float((keep >> 1u) & 1u), float((keep >> 2u) & 1u), float((keep >> 3u) & 1u)));
+        const float h = heightAt(xz, disp.z, disp.w > 0.5, lod);
+        v += nu * (disp.x * up.w * (h - disp.y) * steep * far * same);
+    }
+    return v;
+}
+#endif
+
+void main()
+{
+    const uint job = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint n = jobs[job].grid.x, flags = jobs[job].grid.y;
+    const uvec4 dst = jobs[job].dst;
+    const vec4 cam0 = jobs[job].cam0, cam1 = jobs[job].cam1, cam2 = jobs[job].cam2;
+    const uint points = (n + 1u) * (n + 1u);
+    for (uint i = lid; i < points; i += 64u)
+    {
+        const vec4 w = weights(i % (n + 1u), i / (n + 1u), n);
+        vec3 v = w.x * jobs[job].p[0].xyz + w.y * jobs[job].p[1].xyz + w.z * jobs[job].p[2].xyz + w.w * jobs[job].p[3].xyz;
+        const vec3 nv = w.x * jobs[job].n[0].xyz + w.y * jobs[job].n[1].xyz + w.z * jobs[job].n[2].xyz + w.w * jobs[job].n[3].xyz;
+        const vec2 uv = w.x * jobs[job].uv01.xy + w.y * jobs[job].uv01.zw + w.z * jobs[job].uv23.xy + w.w * jobs[job].uv23.zw;
+        const uvec4 cc = jobs[job].color;
+        const vec4 col = w.x * unpack(cc.x) + w.y * unpack(cc.y) + w.z * unpack(cc.z) + w.w * unpack(cc.w);
+#ifdef RELIEF
+        {
+            // M3: on an edge shared with a cell of fewer steps the point lies on that cell's edge line
+            const uint ga = i % (n + 1u), gb = i / (n + 1u), steps = jobs[job].grid.z;
+            uint m = 0u;       // the neighbour's steps along this point's edge
+            bool alongA = false;
+            if (ga == 0u) m = steps & 255u;
+            else if (ga == n) m = (steps >> 8u) & 255u;
+            if (m == 0u || m >= n)
+            {
+                m = 0u;
+                if (gb == 0u) { m = (steps >> 16u) & 255u; alongA = true; }
+                else if (gb == n) { m = (steps >> 24u) & 255u; alongA = true; }
+            }
+            if (m != 0u && m < n)
+            {
+                const uint r = n / m, c = alongA ? ga : gb, c0 = (c / r) * r, c1 = min(c0 + r, n);
+                const vec3 p0 = alongA ? raised(job, c0, gb, n) : raised(job, ga, c0, n);
+                const vec3 p1 = alongA ? raised(job, c1, gb, n) : raised(job, ga, c1, n);
+                v = mix(p0, p1, float(c - c0) / float(r));
+            }
+            else
+                v = raised(job, ga, gb, n);
+        }
+#endif
+        float x = 0.0, y = 0.0, z = 0.0, iz = 0.0;
+        if (v.z > kNear)
+        {
+            iz = 1.0 / v.z;
+            x = cam0.x * v.x * iz + cam0.z - cam1.z;
+            y = cam0.y * v.y * iz + cam0.w - cam1.w;
+            z = clamp(cam1.x + cam1.y * iz, 0.0, cam2.x) / 4294967296.0;
+        }
+        const vec3 rgb = (flags & 2u) != 0u ? round(clamp(col.rgb, 0.0, 255.0))
+                                            : clamp(round(col.rgb * jobs[job].colorScale.rgb), 0.0, 255.0);
+        const float a = clamp(round(col.a), 0.0, 255.0);
+        const float fog = (flags & 4u) != 0u ? clamp(round(cam2.y + cam2.z * iz), 0.0, 255.0) : cam2.w;
+        const uvec4 c = uvec4(rgb, a);
+        const uint o = (dst.x + i) * 17u;
+        ov[o + 0u] = floatBitsToUint(x);
+        ov[o + 1u] = floatBitsToUint(y);
+        ov[o + 2u] = floatBitsToUint(z);
+        ov[o + 3u] = dst.w;
+        ov[o + 4u] = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        ov[o + 5u] = floatBitsToUint(uv.x * iz);
+        ov[o + 6u] = floatBitsToUint(uv.y * iz);
+        ov[o + 7u] = floatBitsToUint(iz);
+        ov[o + 8u] = floatBitsToUint(fog / 255.0);
+        ov[o + 9u] = floatBitsToUint(nv.x);
+        ov[o + 10u] = floatBitsToUint(nv.y);
+        ov[o + 11u] = floatBitsToUint(nv.z);
+        ov[o + 12u] = 0u;
+        ov[o + 13u] = floatBitsToUint(v.x);
+        ov[o + 14u] = floatBitsToUint(v.y);
+        ov[o + 15u] = floatBitsToUint(v.z);
+        ov[o + 16u] = floatBitsToUint(1.0);
+    }
+    // quad q = (qa, qb): triangles (00, 01, 10) and (10, 01, 11), where 01 is the next row (z + 1)
+    for (uint t = lid; t < 2u * n * n; t += 64u)
+    {
+        const uint q = t >> 1u, qa = q % n, qb = q / n;
+        const uint v00 = qb * (n + 1u) + qa, v10 = v00 + 1u, v01 = v00 + n + 1u, v11 = v01 + 1u;
+        const uint a = (t & 1u) == 0u ? v00 : v10, b = v01, c = (t & 1u) == 0u ? v10 : v11;
+        const bool drop = viewOf(job, a).z <= kNear || viewOf(job, b).z <= kNear || viewOf(job, c).z <= kNear;
+        const uint at = dst.y + 3u * t;
+        oi[at] = dst.z + (drop ? 0u : a);
+        oi[at + 1u] = dst.z + (drop ? 0u : b);
+        oi[at + 2u] = dst.z + (drop ? 0u : c);
+    }
+}

@@ -77,6 +77,7 @@ struct DrawState
 	vec4 light_color;
 	vec4 ambient;
 	vec4 max_color;
+	vec4 depth_map;     // issue 142: native_draw.vert
 };
 layout(std430, set = 0, binding = 4) readonly buffer States { DrawState s[]; } states;
 // Issue 131 (GROUND MODERN): a decoded floor draw's material (flag 15 with pad2[1] bit 31: its index in bits 0-23)
@@ -89,7 +90,10 @@ struct GroundInfo
 	float inv_size;     // 1 / the stage's units of one repeat
 	float depth;        // the relief's height in the stage's units
 	uint flags;         // bit 0: an overlay layer (its own picture; only its edges follow the material's height)
-	float pad0, pad1, pad2;
+	                    // bit 1: tint set: the colour is the material's own, tinted (no game texels)
+	float tint_r, tint_g, tint_b;   // the game picture's average colour (0..1)
+	uint under;         // flags bit 3 (issue 137, a border quad): the entry of the material under this one
+	float pad_a, pad_b, pad_c;
 };
 layout(std430, set = 0, binding = 8) readonly buffer Grounds { GroundInfo g[]; } grounds;
 
@@ -225,6 +229,54 @@ vec4 sample_hardware(vec2 t, vec2 dx, vec2 dy, vec2 size)
 	return roundEven(c * 255.0);
 }
 
+// Issue 137: a floor material read on one more plane (axis: 0 the stage's zy, 1 xz, 2 xy), for the band where a slope
+// lies between two planes: hex tiles as in main(), no relief march. alb: colour and height; bent: the material's
+// normal in the stage's space.
+void groundPlane(uint gi, int axis, vec3 wp, vec3 wpdx, vec3 wpdy, vec3 N, bool heightOnly, out vec4 alb, out vec3 bent)
+{
+	#define PLANE2(v) (axis == 1 ? (v).xz : axis == 0 ? (v).zy : (v).xy)
+	float invSize = grounds.g[gi].inv_size;
+	vec2 uv = PLANE2(wp) * invSize, udx = PLANE2(wpdx) * invSize, udy = PLANE2(wpdy) * invSize;
+	vec2 st = uv * 3.4641016;
+	vec2 sk = vec2(st.x - 0.57735027 * st.y, 1.15470054 * st.y);
+	vec2 b = floor(sk);
+	vec3 tw = vec3(fract(sk), 0.0);
+	tw.z = 1.0 - tw.x - tw.y;
+	vec3 w;
+	vec2 corner[3];
+	if (tw.z > 0.0) { w = vec3(tw.z, tw.y, tw.x); corner[0] = b; corner[1] = b + vec2(0.0, 1.0); corner[2] = b + vec2(1.0, 0.0); }
+	else { w = vec3(-tw.z, 1.0 - tw.y, 1.0 - tw.x); corner[0] = b + vec2(1.0); corner[1] = b + vec2(1.0, 0.0); corner[2] = b + vec2(0.0, 1.0); }
+	vec4 ta[3], tn[3];
+	vec3 ws;
+	vec2 nxy = vec2(0.0);
+	mat2 rot[3];
+	for (int k = 0; k < 3; k++)
+	{
+		vec2 c2 = corner[k];
+		float a = fract(sin(dot(c2, vec2(127.1, 311.7))) * 43758.5453) * 6.2831853;
+		vec2 shift = fract(sin(vec2(dot(c2, vec2(269.5, 183.3)), dot(c2, vec2(419.2, 371.9)))) * 43758.5453);
+		rot[k] = mat2(cos(a), sin(a), -sin(a), cos(a));
+		if ((grounds.g[gi].flags & 4u) != 0u) { rot[k] = mat2(1.0); shift = vec2(0.0); }
+		ta[k] = textureGrad(sampler2D(uHd[nonuniformEXT(grounds.g[gi].albedo)], uShineSampler), rot[k] * uv + shift, rot[k] * udx, rot[k] * udy);
+		tn[k] = heightOnly ? vec4(0.5) : textureGrad(sampler2D(uHd[nonuniformEXT(grounds.g[gi].normal)], uShineSampler), rot[k] * uv + shift, rot[k] * udx, rot[k] * udy);
+		ws[k] = pow(w[k], 3.0) * (0.25 + ta[k].a);
+	}
+	ws /= max(ws.x + ws.y + ws.z, 1e-6);
+	alb = ta[0] * ws.x + ta[1] * ws.y + ta[2] * ws.z;
+	for (int k = 0; k < 3; k++)
+		nxy += ws[k] * ((tn[k].rg * 2.0 - 1.0) * rot[k]);
+	bent = N;
+	float det = dot(wpdx, cross(wpdy, N));
+	if (abs(det) > 1e-20)
+	{
+		vec3 gu = (cross(wpdy, N) * udx.x + cross(N, wpdx) * udy.x) / det;
+		vec3 gv = (cross(wpdy, N) * udx.y + cross(N, wpdx) * udy.y) / det;
+		if (dot(gu, gu) > 1e-30 && dot(gv, gv) > 1e-30)
+			bent = normalize(normalize(gu) * nxy.x + normalize(gv) * nxy.y + N * sqrt(max(1.0 - dot(nxy, nxy), 0.05)));
+	}
+	#undef PLANE2
+}
+
 void main()
 {
 	// M2: the texture coordinate's change per pixel, taken here in uniform control flow (in texels of level 0)
@@ -320,6 +372,10 @@ void main()
 	// self-shadowing giving the light factor; the colour is the game's texture times the material's detail (the
 	// material over its own average), so the stage's colours, paths and patches stay where DW5 painted them.
 	bool ground = false;
+	// issue 141: a floor draw that mixes another material in (GroundInfo flags bit 3): how much of the other shows
+	// here (from the corners' share in the vertex alpha and both heights), and the other's colour detail
+	float groundMix = -1.0;                         // >= 0: mixed (the draw's alpha is then opaque)
+	vec3 groundDetailOther = vec3(1.0);
 	vec3 groundDetail = vec3(1.0);
 	float groundHeight = 0.5;
 	float groundNear = 0.0;   // 1 where the game's texels are larger than a few pixels: its picture taken blurred
@@ -333,8 +389,22 @@ void main()
 		vec3 N = normalize(WDIR(vNormal));
 		vec3 r = normalize(WDIR(gView));   // from the eye to the point, in the stage's space
 		if (dot(N, r) > 0.0) N = -N;
-		vec3 an = abs(N);
+		// Issue 137: the plane the material is laid on follows the surface itself. Where the mesh's normal is more
+		// than about 30 degrees off the triangle's own direction (the hills: a fifth of their triangles), the
+		// triangle's direction decides; between two planes (a slope more than 30 degrees from both) both are read
+		// and blended (axis2, plane2: up to a half each at 45 degrees). Level ground: one plane, as before.
+		vec3 Ng = cross(wpdx, wpdy);
+		vec3 Np = N;
+		if (dot(Ng, Ng) > 1e-30)
+		{
+			Ng = normalize(Ng);
+			if (dot(Ng, r) > 0.0) Ng = -Ng;
+			Np = normalize(mix(Ng, N, smoothstep(0.80, 0.92, dot(N, Ng))));
+		}
+		vec3 an = abs(Np);
 		int axis = an.y >= an.x && an.y >= an.z ? 1 : (an.x >= an.z ? 0 : 2);
+		int axis2 = axis == 1 ? (an.x >= an.z ? 0 : 2) : axis == 0 ? (an.y >= an.z ? 1 : 2) : (an.y >= an.x ? 1 : 0);
+		float plane2 = 0.5 * smoothstep(0.577, 1.0, an[axis2] / max(an[axis], 1e-6));
 		#define PLANE(v) (axis == 1 ? (v).xz : axis == 0 ? (v).zy : (v).xy)
 		float invSize = grounds.g[gi].inv_size;
 		vec2 uv = PLANE(wp) * invSize, udx = PLANE(wpdx) * invSize, udy = PLANE(wpdy) * invSize;
@@ -360,6 +430,8 @@ void main()
 				float a = fract(sin(dot(c2, vec2(127.1, 311.7))) * 43758.5453) * 6.2831853;
 				shift[k] = fract(sin(vec2(dot(c2, vec2(269.5, 183.3)), dot(c2, vec2(419.2, 371.9)))) * 43758.5453);
 				rot[k] = mat2(cos(a), sin(a), -sin(a), cos(a));
+				// a pattern (paving, planks; flags bit 2): every tile the same, so the material repeats as it is
+				if ((grounds.g[gi].flags & 4u) != 0u) { rot[k] = mat2(1.0); shift[k] = vec2(0.0); }
 			}
 			#define TILE(slot, k, q) textureGrad(sampler2D(uHd[nonuniformEXT(slot)], uShineSampler), rot[k] * (q) + shift[k], rot[k] * udx, rot[k] * udy)
 			const uint albedo = grounds.g[gi].albedo, nslot = grounds.g[gi].normal;
@@ -415,7 +487,27 @@ void main()
 				nxy += ws[k] * ((tn[k].rg * 2.0 - 1.0) * rot[k]);   // (row vector times rot = the inverse turn)
 			vec3 T = normalize(gu), B = normalize(gv);
 			vec3 bent = normalize(T * nxy.x + B * nxy.y + N * sqrt(max(1.0 - dot(nxy, nxy), 0.05)));
-			bent = normalize(mix(N, bent, fade > 0.0 ? 1.0 : 0.5));
+			bent = normalize(mix(N, bent, fade > 0.0 || depth <= 0.0 ? 1.0 : 0.5));   // (no relief at all: the normal map alone shapes the light)
+			if (plane2 > 0.0)   // issue 137: the slope's second plane
+			{
+				vec4 alb2;
+				vec3 bent2;
+				groundPlane(gi, axis2, wp, wpdx, wpdy, N, false, alb2, bent2);
+				alb = mix(alb, alb2, plane2);
+				bent = normalize(mix(bent, bent2, plane2));
+				groundDetail = alb.rgb / max(grounds.g[gi].mean.rgb, vec3(1.0 / 255.0));
+			}
+			if ((grounds.g[gi].flags & 8u) != 0u)   // issue 141: the other material, where the higher of the two shows first
+			{
+				const uint go = grounds.g[gi].under;
+				vec4 albU;
+				vec3 bentU;
+				groundPlane(go, axis, wp, wpdx, wpdy, N, false, albU, bentU);
+				float share = clamp(vColor.a * 255.0 / 128.0, 0.0, 1.0);   // 0 .. 0.5 over this cell, 0.5 .. 1 over the neighbour
+				groundMix = smoothstep(0.25, 0.75, share + 0.35 * (albU.a - alb.a));
+				groundDetailOther = albU.rgb / max(grounds.g[go].mean.rgb, vec3(1.0 / 255.0));
+				bent = normalize(mix(bent, bentU, groundMix));
+			}
 			vec3 L = ST.light.xyz;
 			if (dot(L, L) > 1e-12)
 			{
@@ -569,14 +661,28 @@ void main()
 			// issue 131: the game's picture (blurred up close) times the material's detail; an overlay layer keeps its
 			// picture, its alpha follows the material's height (lower first)
 			const bool layer = (grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 1u) != 0u;
-			if (layer)
+			if ((grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 2u) != 0u)
+			{
+				// owner 2026-12-17: the material's own colour at its own resolution, brought to the average colour of
+				// the game picture it stands for; none of the game's texels (their repeat and size showed through)
+				const uint gt = ST.pad2[1] & 0xFFFFFFu;
+				ct.rgb = min(vec3(grounds.g[gt].tint_r, grounds.g[gt].tint_g, grounds.g[gt].tint_b) * 255.0 * groundDetail, 255.0);
+				if (groundMix >= 0.0)   // issue 141: the other material in its own tint (its own colour if it has none)
+				{
+					const uint go = grounds.g[gt].under;
+					vec3 tintO = (grounds.g[go].flags & 2u) != 0u ? vec3(grounds.g[go].tint_r, grounds.g[go].tint_g, grounds.g[go].tint_b)
+					                                             : grounds.g[go].mean.rgb;
+					ct.rgb = mix(ct.rgb, min(tintO * 255.0 * groundDetailOther, 255.0), groundMix);
+				}
+			}
+			else if (layer)
 				ct.a = clamp(ct.a + (groundHeight < 0.0 ? 24.0 : -24.0) * min(abs(groundHeight) / max(grounds.g[ST.pad2[1] & 0xFFFFFFu].depth, 1e-3), 1.0), 0.0, 255.0);
 			else
 			{
 				vec4 low = ct;
 				if (groundNear > 0.0 && flag(20))
 					low = textureGrad(HD_TEXTURE, (tq - ST.hd_rect.xy) / ST.hd_rect.zw, tdx * 8.0 / ST.hd_rect.zw, tdy * 8.0 / ST.hd_rect.zw) * 255.0;
-				ct.rgb = min(mix(ct.rgb, low.rgb, groundNear) * groundDetail, 255.0);
+				ct.rgb = min(mix(ct.rgb, low.rgb, groundNear) * (groundMix >= 0.0 ? mix(groundDetail, groundDetailOther, groundMix) : groundDetail), 255.0);
 			}
 		}
 		uint tfx = (ST.flags >> 1u) & 3u;
@@ -596,6 +702,7 @@ void main()
 			c.rgb = min(cv.rgb * ct.rgb / 128.0 + cv.a, 255.0);
 			c.a = tcc ? (tfx == 2u ? min(ct.a + cv.a, 255.0) : ct.a) : cv.a;
 		}
+		if (groundMix >= 0.0) c.a = 128.0;   // issue 141: the vertex alpha was the share, the draw is opaque
 		if (flag(26))
 		{
 			// Blinn-Phong from the program's light: map red = how shiny, alpha = how sharp (exponent 8..32); the

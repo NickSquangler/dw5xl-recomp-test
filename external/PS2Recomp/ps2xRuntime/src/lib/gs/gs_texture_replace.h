@@ -213,6 +213,8 @@ public:
     {
         std::string name;
         float size = 200.0f, depth = 3.0f;
+        bool regular = false;   // a pattern (paving, planks): repeated as it is
+        float relief = -1.0f;   // issue 138: how far the ground's points rise and fall (stage units; material.txt "relief", else its depth)
         float mean[4] = {0.5f, 0.5f, 0.5f, 0.5f};   // average colour (0..1) and average height of level 0
         DdsImage albedoPixels, normalPixels;        // RGBA8 with every mip level, until uploaded
         Vulkan::ImageHandle albedo, normal;
@@ -222,14 +224,23 @@ public:
         int material = -1;
         float scale = 1.0f;
         bool layer = false;
+        float tint[3] = {-1.0f, -1.0f, -1.0f};   // the game picture's average colour (0..255); < 0: none (the game's texels stay)
     };
-    bool hasGroundMaterials() const { return !m_groundEntries.empty(); }
+    bool hasGroundMaterials() const { return !m_groundEntries.empty() || !m_groundStage.empty(); }
+    // a `stage <entry> <texture number> <material> [scale]` line (owner 2026-12-17: the floor textures are named by
+    // the stage file's own numbers, read from the disc; false: not such a line)
+    // `... [scale] [tint r g b]`: tint (0..255) = the average colour of the game picture the material stands for;
+    // tint[0] < 0 when the line has none
+    static bool parseGroundStageLine(const std::string &line, int &entry, int &number, std::string &material, float &scale,
+                                     float *tint = nullptr);
+    void addGroundStageForTest(int entry, int number, const GroundEntry &e) { m_groundStage.push_back({entry, number, e}); }
     // the list's entry for this draw's texture (named as the census does, kept until its memory changes), or null
     const GroundEntry *groundFor(uint64_t tex0, uint64_t texa, uint64_t clamp);
     // a material with its GPU images (uploaded at the first call), or null (no such material, or it did not load)
     const GroundMaterial *groundMaterial(Vulkan::Device &device, int index);
     static bool parseGroundLine(const std::string &line, TextureName &name, std::string &material, float &scale, bool &layer);
-    static void parseMaterialText(const std::string &text, float &size, float &depth);
+    // `tiling regular` (owner 2026-12-17: paving, planks): the material repeats as it is, no turned hex tiles
+    static void parseMaterialText(const std::string &text, float &size, float &depth, bool *regular = nullptr, float *relief = nullptr);
     // level 0 RGBA8 pixels in; mips made, mean measured (tests and the loader)
     int addGroundMaterial(const std::string &name, float size, float depth, std::vector<uint8_t> albedo,
                           std::vector<uint8_t> normal, uint32_t width, uint32_t height);
@@ -368,6 +379,26 @@ private:
         const GroundEntry *entry = nullptr;
     };
     std::unordered_map<std::array<uint64_t, 3>, GroundName, CensusKeyHash> m_groundNames;
+    struct GroundStageLine { int entry = -1, number = -1; GroundEntry ground; };
+    std::vector<GroundStageLine> m_groundStage;                       // the file's stage lines
+    std::vector<std::pair<uint64_t, const GroundEntry *>> m_groundBound;   // the current stage's: TEX0 address bits -> entry
+    uint64_t m_groundGeneration = ~0ull;
+    // owner 2026-12-17 ("it should be just the new ones"): a floor texture that is not in the stage's numbered list
+    // (the stage's slopes and banks have their own picture) takes the stage's material whose game picture is nearest
+    // to its average colour, tinted to that colour; worked out again when its texels change
+    struct GroundFallback
+    {
+        uint64_t version = ~0ull;
+        bool ok = false;
+        GroundEntry entry;
+    };
+    std::unordered_map<std::array<uint64_t, 3>, GroundFallback, CensusKeyHash> m_groundFallback;
+    const GroundEntry *groundFallback(uint64_t tex0, uint64_t texa, uint64_t clamp);
+public:
+    // a texture already known as floor (the stage's numbered ones: 1; one a floor mesh made a fallback for: 2; else 0);
+    // for draws that are no decoded mesh: makes no new fallback
+    int groundKnown(uint64_t tex0, uint64_t texa, uint64_t clamp) const;
+private:
 };
 
 } // namespace ps2x::gs

@@ -51,5 +51,8 @@ void main()
 		z = z_read(zi, s + 2u);
 	scratch.data[linear] = c;
 	// D32_SFLOAT holds Z / 2^32: exact for Z24, within one step of 2^-8 relative for Z32
-	scratch.data[pixels + linear] = floatBitsToUint(float(z) * (1.0 / 4294967296.0));
+	float zf = float(z) * (1.0 / 4294967296.0);
+	if (registers.z_b != 0.0)   // issue 142 (one depth)
+		zf = z == 0u ? 0.0 : (float(z) - registers.z_a) / registers.z_b;
+	scratch.data[pixels + linear] = floatBitsToUint(zf);
 }

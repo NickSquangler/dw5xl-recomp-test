@@ -3,6 +3,7 @@
 #include "dw5xl_menu_assets.h"
 #include "dw5xl_stage_objects.h"
 #include "runtime/native/native_stage_ground.h"
+#include "runtime/native/native_scene.h"
 
 #include <algorithm>
 #include <atomic>
@@ -267,7 +268,7 @@ namespace dw5xl::stage_ground
                     L.firstVertex = uint32_t(out.vertices.size());
                     // blocks of step x step cells, grouped by their layers
                     // (edge + 1, textures, layers): the ground's groups first, then each edge's skirts
-                    std::map<std::tuple<int, uint32_t, uint32_t, int>, std::vector<uint32_t>> groups;
+                    std::map<std::tuple<int, uint32_t, uint32_t, int, uint32_t>, std::vector<uint32_t>> groups;   // (.., the other texture)
                     for (uint32_t bz = cz0; bz < cz1; bz += step)
                         for (uint32_t bx = cx0; bx < cx1; bx += step)
                         {
@@ -306,13 +307,53 @@ namespace dw5xl::stage_ground
                                 ch.maxY = std::max(ch.maxY, v.pos[1] + ch.skirt);
                                 out.vertices.push_back(v);
                             }
-                            auto &idx = groups[{0, l[0].texture, n == 2 ? l[1].texture : 0u, n}];
+                            // Issue 141 (borders): a cell next to cells with another first-layer texture names the
+                            // one with the largest share (the lowest number of equals) and its corners carry that
+                            // texture's share of the up to four cells around the corner, so both sides of a cell
+                            // edge mix the same. Level 0 only.
+                            uint32_t otherTex = ~0u;
+                            if (step == 1u)
+                            {
+                                uint32_t cornerTex[4][4];
+                                std::vector<uint32_t> others;
+                                for (int c = 0; c < 4; ++c)
+                                    for (int q = 0; q < 4; ++q)
+                                    {
+                                        const int nx = int(cxs[c]) - 1 + (q & 1), nz = int(czs[c]) - 1 + (q >> 1);
+                                        uint32_t t = ~0u;   // outside the stage: no cell (the shares are of the cells there are)
+                                        if (nx >= 0 && nz >= 0 && nx < int(s.cellsX) && nz < int(s.cellsZ))
+                                        {
+                                            Layer nl[2];
+                                            cellLayers(s, uint32_t(nx), uint32_t(nz), nl);
+                                            t = nl[0].texture;
+                                        }
+                                        cornerTex[c][q] = t;
+                                        if (t != ~0u && t != l[0].texture && std::find(others.begin(), others.end(), t) == others.end()) others.push_back(t);
+                                    }
+                                std::sort(others.begin(), others.end());
+                                float best = 0.0f;
+                                for (const uint32_t other : others)
+                                {
+                                    float sum = 0.0f, w[4];
+                                    for (int c = 0; c < 4; ++c)
+                                    {
+                                        const float cells = float(4 - std::count(std::begin(cornerTex[c]), std::end(cornerTex[c]), ~0u));
+                                        w[c] = float(std::count(std::begin(cornerTex[c]), std::end(cornerTex[c]), other)) / cells;
+                                        sum += w[c];
+                                    }
+                                    if (sum <= best) continue;
+                                    best = sum;
+                                    otherTex = other;
+                                    for (int c = 0; c < 4; ++c) out.vertices[base + uint32_t(c)].share = uint8_t(std::lround(128.0f * w[c]));
+                                }
+                            }
+                            auto &idx = groups[{0, l[0].texture, n == 2 ? l[1].texture : 0u, n, otherTex}];
                             // the game's strip order (x,z), (x,z+1), (x+1,z), (x+1,z+1): diagonal (x,z+1)-(x+1,z)
                             for (uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u})
                                 idx.push_back(base + k);
                             // skirts on the chunk's edges: the edge's two top vertices and copies hanging below
                             auto skirt = [&](int edge, uint32_t a, uint32_t b) {
-                                auto &sidx = groups[{edge + 1, l[0].texture, n == 2 ? l[1].texture : 0u, n}];
+                                auto &sidx = groups[{edge + 1, l[0].texture, n == 2 ? l[1].texture : 0u, n, ~0u}];
                                 const uint32_t s0 = uint32_t(out.vertices.size());
                                 for (uint32_t k : {a, b})
                                 {
@@ -332,6 +373,7 @@ namespace dw5xl::stage_ground
                     {
                         MeshGroup g;
                         g.edge = std::get<0>(key) - 1;
+                        g.other = std::get<4>(key);
                         g.textures[0] = std::get<1>(key);
                         g.textures[1] = std::get<2>(key);
                         g.layers = std::get<3>(key);
@@ -395,20 +437,32 @@ namespace dw5xl::stage_ground
         return !m_stages.empty();
     }
 
-    const Stage *StageIndex::identify(const Sample *samples, size_t count, int *matching) const
+    const Stage *StageIndex::identify(const Sample *samples, size_t count, int *matching, int hintEntry) const
     {
-        const Stage *found = nullptr;
+        const Stage *found = nullptr, *hinted = nullptr;
         int n = 0;
         for (const Stage &s : m_stages)
             if (matches(s, samples, count))
             {
                 found = &s;
+                if (s.entry == hintEntry) hinted = &s;
                 ++n;
             }
         if (matching)
             *matching = n;
-        return n == 1 ? found : nullptr;   // two or more alike: not this patch
+        if (n > 1)
+            return hinted;   // two or more alike: the game's own stage among them, else not this patch
+        return n == 1 ? found : nullptr;
     }
+
+    const Stage *StageIndex::byEntry(int entry) const
+    {
+        for (const Stage &s : m_stages)
+            if (s.entry == entry) return &s;
+        return nullptr;
+    }
+
+    int entryOfStage(int stage) { return stage >= 0 && stage < 73 ? 2068 + 2 * stage : -1; }
 
     // ---- run time ----
     namespace
@@ -459,6 +513,12 @@ namespace dw5xl::stage_ground
     {
         auto out = std::make_shared<ps2x::native::StageGround>();
         out->entry = s.entry;
+        out->textureTex0.resize(s.textures.size());   // issue 131: floor texture number -> the image's TEX0
+        for (size_t n = 0; n < s.textures.size(); ++n)
+        {
+            const uint32_t img = uint32_t(s.textures[n].image);
+            out->textureTex0[n] = img < images.size() && images[img].ok ? images[img].tex0 : 0;
+        }
         out->vertices.resize(mesh.vertices.size());
         const auto height = [&](int ix, int iz) {
             ix = std::clamp(ix, 0, int(s.cellsX));
@@ -472,6 +532,7 @@ namespace dw5xl::stage_ground
             std::memcpy(v.pos, m.pos, sizeof(v.pos));
             std::memcpy(v.uv, m.uv, sizeof(v.uv));
             std::memcpy(v.rgba, m.rgba, sizeof(v.rgba));
+            v.share = float(m.share) / 128.0f;
             // y down: the up side has a negative y; normal (dh/dx, -1, dh/dz) from the grid's heights around the point
             const int ix = int(std::lround(m.pos[0] / kSpacing)), iz = int(std::lround(m.pos[2] / kSpacing));
             const float hx = (height(ix + 1, iz) - height(ix - 1, iz)) / (2.0f * kSpacing);
@@ -509,6 +570,12 @@ namespace dw5xl::stage_ground
                     ps2x::native::StageGroundGroup r;
                     r.layers = g.layers;
                     r.edge = g.edge;
+                    if (g.other != ~0u)   // issue 141: the neighbouring texture mixed in (none if the game gave it no image)
+                    {
+                        const uint32_t img = g.other < s.textures.size() ? uint32_t(s.textures[g.other].image) : ~0u;
+                        if (img < images.size() && images[img].ok)
+                            r.other = {images[img].tex0, images[img].tex1, images[img].clamp, images[img].miptbp1};
+                    }
                     r.firstIndex = g.firstIndex;
                     r.indexCount = g.indexCount;
                     for (int k = 0; k < g.layers; ++k)
@@ -532,7 +599,15 @@ namespace dw5xl::stage_ground
             return;
         std::lock_guard<std::mutex> g(st.lock);
         Current &cur = st.current;
-        if (!cur.stage || !matches(*cur.stage, samples, count))
+        // issue 131: the game's stage number (the fog step's, each battle frame) tells twin stage files apart
+        const int hint = entryOfStage(ps2x::native::Scene::skyStage());
+        bool search = !cur.stage || !matches(*cur.stage, samples, count);
+        if (!search && hint >= 0 && cur.stage->entry != hint)
+        {
+            const Stage *h = st.index.byEntry(hint);   // the twin of the stage played before
+            search = h && matches(*h, samples, count);
+        }
+        if (search)
         {
             if (st.skip)
             {
@@ -541,7 +616,7 @@ namespace dw5xl::stage_ground
             }
             const auto t0 = std::chrono::steady_clock::now();
             int matching = 0;
-            const Stage *s = st.index.identify(samples, count, &matching);
+            const Stage *s = st.index.identify(samples, count, &matching, hint);
             if (!s)
             {
                 if (matching > 1)

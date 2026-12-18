@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/native/native_far_ground.h"
 #include "runtime/native/native_stage_ground.h"
 #include "runtime/native/native_stage_objects.h"   // issue 136 M2
 // ps2_runtime.h before the renderer headers: on Windows they bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro
@@ -475,6 +476,7 @@ struct GSVulkanBackend::Impl
         bool drawn = false, leftOut = false;
         ps2x::native::StageGroundFog fog;
         std::vector<GSNativeDraw> draws;
+        std::vector<ps2x::native::GroundJobGroup> nearGroups;   // issue 138
         // DW5XL-DEBUG issue 133 criterion 5: the frame's game ground triangles (into the template's buffer), compared
         // with ours when the frame ends
         std::vector<std::array<GSVertex, 3>> game;
@@ -524,8 +526,52 @@ struct GSVulkanBackend::Impl
         }
         f.game.clear();
     }
+    // Issue 142 (one depth): the game's far terrain (a coarse copy of the stage's ground, drawn with the far camera
+    // before the depth reset) is left out: the full stage ground is drawn to the stage's edge instead. Its runs are
+    // known by their model keys (FarGround::runKeys[0]); their fog (GS fog against view depth, linear with a floor)
+    // is kept for our far ground.
+    struct FarFog { bool known = false; float a = 255.0f, b = 0.0f, floor = 64.0f; } stageFarFog;
+    bool farTerrainTakes(const GSNativeDraw &draw)
+    {
+        if (!ps2x::native::Scene::oneDepth() || !ps2x::native::Scene::stageGroundFull() || !draw.mesh ||
+            draw.mesh->kind != ps2x::native::Kind::Terrain || draw.mesh->groundLayout != 0 || !ps2x::native::stageGround())
+            return false;
+        const auto farGround = ps2x::native::stageFarGround();
+        if (!farGround || !std::binary_search(farGround->runKeys[0].begin(), farGround->runKeys[0].end(), draw.mesh->modelKey))
+            return false;
+        if (draw.compact)
+        {
+            GSNativeDraw whole = draw;
+            whole.expand();
+            return whole.triangles.empty() ? true : farTerrainTakes(whole);
+        }
+        // the fog fit: over the run's vertices above the floor and below full
+        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        uint8_t low = 255;
+        for (size_t t = 0; t < draw.triangles.size() && t < draw.meshIndex.size(); ++t)
+            for (int k = 0; k < 3; ++k)
+            {
+                const uint16_t mi = draw.meshIndex[t][size_t(k)];
+                if (mi >= draw.mesh->vertices.size()) continue;
+                const double z = draw.mesh->vertices[mi].pos[2], f = draw.triangles[t].vertices[size_t(k)].fog;
+                low = std::min(low, draw.triangles[t].vertices[size_t(k)].fog);
+                if (f <= double(stageFarFog.floor) + 1.0 || f >= 254.0) continue;
+                n += 1; sx += z; sy += f; sxx += z * z; sxy += z * f;
+            }
+        const double det = n * sxx - sx * sx;
+        if (n >= 8 && det > 1e-3 * n * sxx)
+        {
+            stageFarFog.b = float((n * sxy - sx * sy) / det);
+            stageFarFog.a = float((sy - double(stageFarFog.b) * sx) / n);
+            stageFarFog.known = stageFarFog.b < 0.0f;
+        }
+        if (low < stageFarFog.floor) stageFarFog.floor = low;
+        ++ps2x::native::counters().farTerrainLeftOut;
+        return true;
+    }
     bool stageGroundTakes(const GSNativeDraw &draw)
     {
+        if (farTerrainTakes(draw)) return true;
         // only the near layer's ground patches (layouts 1-4): the far view's terrain (layout 0, its own projection, drawn
         // before the game's depth reset) stays the game's
         if (!draw.mesh || draw.mesh->kind != ps2x::native::Kind::Terrain || draw.mesh->groundLayout == 0 ||
@@ -587,7 +633,27 @@ struct GSVulkanBackend::Impl
             f.drawn = true;
             ps2x::native::StageGroundStats st;
             const auto t0 = std::chrono::steady_clock::now();
-            const bool built = ps2x::native::buildStageGroundDraws(*ground, draw, f.fog, f.draws, st);
+            // issue 138: with the fine near ground on, the cells near the eye come back as GPU jobs
+            const bool nearOn = ps2x::native::groundNear();
+            ps2x::native::StageGroundOptions gopt;
+            gopt.rawColor = ps2x::native::Scene::perPixelLighting() && draw.triangles.front().state.prim.iip;
+            gopt.traced = ps2x::native::Scene::rayTraced(ps2x::native::Scene::RtAll);
+            if (ps2x::native::Scene::oneDepth())   // issue 142: to the stage's edge, with the far view's fog far away
+            {
+                gopt.toEdge = true;
+                gopt.farFogKnown = stageFarFog.known;
+                gopt.farFog[0] = stageFarFog.a; gopt.farFog[1] = stageFarFog.b; gopt.farFog[2] = stageFarFog.floor;
+            }
+            {   // issue 141: which pairs of floor textures can be mixed (asked once per pair a frame)
+                auto asked = std::make_shared<std::map<std::pair<uint64_t, uint64_t>, bool>>();
+                const GSTexaReg texa = draw.triangles.front().state.texa;
+                gopt.mixable = [this, asked, texa](const ps2x::native::StageGroundRegs &own, const ps2x::native::StageGroundRegs &other) {
+                    const auto [it, fresh] = asked->try_emplace({own.tex0, other.tex0}, false);
+                    if (fresh) it->second = native->groundMixable(textures.get(), own.tex0, own.clamp, other.tex0, other.clamp, texa);
+                    return it->second;
+                };
+            }
+            const bool built = ps2x::native::buildStageGroundDraws(*ground, draw, f.fog, f.draws, st, gopt, nearOn ? &f.nearGroups : nullptr);
             f.state = draw.triangles.front().state;
             f.za = draw.mesh->camera.za;
             f.zb = draw.mesh->camera.zb;
@@ -600,6 +666,44 @@ struct GSVulkanBackend::Impl
                 n.stageGroundTriangles += st.triangles;
                 for (const GSNativeDraw &d : f.draws)
                     addNative(d);
+                if (nearOn)
+                {
+                    using Add = ps2x::gs::NativeRenderer::Add;
+                    n.groundNearCells += st.nearCells;
+                    n.groundNearTriangles += st.nearTriangles;
+                    {   // DW5XL-DEBUG issue 141: coarse triangles drawn with a second material mixed in, every 600 frames
+                        n.groundBorderTriangles += st.mixedTriangles;
+                        if ((n.groundNearFrames.load() + 1u) % 600u == 0u)
+                        {
+                            std::fprintf(stderr, "[ground:mix] frames %llu: coarse triangles with two materials %.1f a frame\n",
+                                         (unsigned long long)(n.groundNearFrames.load() + 1u),
+                                         double(n.groundBorderTriangles.load()) / double(n.groundNearFrames.load() + 1u));
+                            if (ps2x::native::Scene::oneDepth())   // DW5XL-DEBUG issue 142
+                                std::fprintf(stderr, "[depth:one] frames %llu: depth resets not drawn %llu, far terrain runs left out %llu, "
+                                             "far fog %s %.1f %+.5f * depth, floor %.0f\n",
+                                             (unsigned long long)(n.groundNearFrames.load() + 1u),
+                                             (unsigned long long)n.depthResetsSkipped.load(), (unsigned long long)n.farTerrainLeftOut.load(),
+                                             stageFarFog.known ? "fitted" : "not fitted", double(stageFarFog.a), double(stageFarFog.b),
+                                             double(stageFarFog.floor));
+                        }
+                    }
+                    // DW5XL-DEBUG issue 138: the fine ground's size, every 600 frames
+                    if (++n.groundNearFrames % 600u == 0u)
+                        std::fprintf(stderr, "[ground:near] frames %llu: cells %.1f, triangles %.0f a frame\n",
+                                     (unsigned long long)n.groundNearFrames.load(),
+                                     double(n.groundNearCells.load()) / double(n.groundNearFrames.load()),
+                                     double(n.groundNearTriangles.load()) / double(n.groundNearFrames.load()));
+                    for (ps2x::native::GroundJobGroup &g : f.nearGroups)
+                    {
+                        Add r = native->addGround(*g.look, *g.state, g.base, g.jobs, g.vertices, g.indices, textures.get());
+                        for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
+                        {
+                            flushNative();
+                            r = native->addGround(*g.look, *g.state, g.base, g.jobs, g.vertices, g.indices, textures.get());
+                        }
+                        if (r == Add::Ok && textures) textures->memory().noteDraw(*g.state);
+                    }
+                }
             }
         }
         return true;

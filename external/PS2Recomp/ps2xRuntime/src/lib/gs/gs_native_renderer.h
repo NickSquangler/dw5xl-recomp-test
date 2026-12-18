@@ -11,6 +11,7 @@
 #include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
 #include "runtime/native/native_stage_objects.h"   // issue 136 M2
+#include "runtime/native/native_stage_ground.h"    // issue 138
 #include "gs_native_shadows.h"   // issue 106: shadow cascades
 #include "gs_native_range.h"     // issue 123 step 0: the range census (DW5XL-DEBUG)
 #include "gs_native_world.h"     // issue 123 steps 2-3: the static scene in world space
@@ -65,6 +66,13 @@ public:
     Add addObjects(const std::shared_ptr<const native::StageObjects> &objects, native::Kind kind, const native::Batch &look,
                    const GSDrawState &state, std::vector<native::ObjectJob> &jobs, uint32_t vertices, uint32_t indices,
                    GSTextureReplacer *textures);
+    // Issue 138: the fine near ground's cells of one draw state (native_stage_ground.h GroundJobGroup), made by the
+    // GPU at the flush (native_ground.comp) and drawn as one indexed draw; jobs' dst[0..2] are local to this draw.
+    bool groundMixable(GSTextureReplacer *textures, uint64_t own, uint64_t ownClamp, uint64_t other, uint64_t otherClamp,
+                       const GSTexaReg &texa);   // issue 141
+    // base: the cells' first layer (its floor material's height map gives the relief).
+    Add addGround(const native::Batch &look, const GSDrawState &state, const native::StageGroundRegs &base,
+                  std::vector<native::GroundJob> &jobs, uint32_t vertices, uint32_t indices, GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any() || m_fx.alone; }
@@ -356,6 +364,9 @@ private:
         uint32_t vertices = 0, indices = 0;
     } m_objects;
     bool m_standIn = false;
+    struct GroundSegment { uint32_t first = 0, count = 0; Vulkan::ImageHandle height; };   // one dispatch: jobs of one material
+    std::vector<GroundSegment> m_groundSegments;
+    std::vector<native::GroundJob> m_groundJobs;   // issue 138: the queue's fine ground cells (output in m_objects' buffers)
     uint32_t m_worldOrdinal = 0;
     uint64_t m_frameCameraSeq = 0;
     uint64_t m_worldPlacedFrame = 0;   // the frame (m_frameSeq + 1) whose drawn placements went into the cache

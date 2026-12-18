@@ -2185,6 +2185,137 @@ void blobShadowChecks()
     ps2x::native::Scene::setShadows(false);
 }
 
+// Issue 142 (one depth): the game draws a far layer with its own camera, resets the depth (sprites that write Z 1
+// everywhere, colour unchanged) and draws the near layer over it. With one depth a far-layer quad that is nearer
+// than a near-layer quad stays in front; without, the near layer always wins (the game's picture). A plain draw
+// (no decoded mesh) of the near layer takes the near layer's camera; the HUD (FST, the largest Z) is over all.
+void oneDepthChecks()
+{
+    namespace n = ps2x::native;
+    n::Scene::setPerPixelLighting(false);
+    n::Scene::setAmbientOcclusion(false);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setShadows(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return; }
+    const float farCam[2] = {-80.0f, 80.0f * 70000.0f}, nearCam[2] = {-250.0f, 250.0f * 17000.0f};
+    // farDepth, nearDepth: the two layers' quads (green x 20..150, red x 100..230); plainDepth: a blue plain strip
+    // of the near layer over x 60..120 (0: none)
+    const auto frame = [&](uint32_t fb, float farDepth, float nearDepth, float plainDepth) {
+        const uint32_t zbp = fb + 24u;
+        GSDrawState s = drawState(fb, zbp);
+        s.prim.iip = false;
+        s.context.alpha = 0u;
+        const auto sprite = [&](GSDrawState st, uint32_t z, uint8_t r, uint8_t g, uint8_t bl, float x0 = 0, float y0 = 0, float x1 = 256, float y1 = 192) {
+            GSPrimitiveBatch p{};
+            p.state = st;
+            p.state.prim.type = GS_PRIM_SPRITE;
+            p.vertexCount = 2;
+            p.vertices[0] = gsVertex({x0, y0, z * g_zdiv, r, g, bl, 128});
+            p.vertices[1] = gsVertex({x1, y1, z * g_zdiv, r, g, bl, 128});
+            if (st.prim.fst) { p.vertices[0].u = x0 * 16.0f; p.vertices[0].v = y0 * 16.0f; p.vertices[1].u = x1 * 16.0f; p.vertices[1].v = y1 * 16.0f; }
+            b.Submit(p);
+        };
+        GSDrawState always = s;
+        always.context.test = (1ull << 16) | (1ull << 17);   // ZTE, ALWAYS
+        sprite(always, 0u, 0, 0, 0);                         // the frame's clear
+        const auto quad = [&](const float cam[2], float depth, float x0, float x1, uint8_t r, uint8_t g, uint8_t bl) {
+            auto m = std::make_shared<n::Batch>();
+            m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, cam[0], cam[1]};
+            const float px[4] = {x0, x0, x1, x1}, py[4] = {40.0f, 150.0f, 40.0f, 150.0f};
+            GSNativeDraw draw;
+            GSVertex gv[4];
+            for (int i = 0; i < 4; ++i)
+            {
+                n::Vertex mv{};
+                mv.pos[0] = px[i] * depth / 1000.0f; mv.pos[1] = py[i] * depth / 1000.0f; mv.pos[2] = depth;
+                mv.normal[2] = -1.0f;
+                m->vertices.push_back(mv);
+                gv[i] = gsVertex({px[i], py[i], 0u, r, g, bl, 128});
+                gv[i].z = float(std::max(0.0, double(cam[0]) + double(cam[1]) / depth));
+            }
+            draw.mesh = m;
+            const uint16_t tri[2][3] = {{0, 1, 2}, {2, 1, 3}};
+            for (const auto &t : tri)
+            {
+                GSPrimitiveBatch p{};
+                p.state = s;
+                p.state.prim.type = GS_PRIM_TRIANGLE;
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[t[i]];
+                draw.triangles.push_back(p);
+                draw.meshIndex.push_back({t[0], t[1], t[2]});
+            }
+            CHECK(b.SubmitNative(draw));
+        };
+        quad(farCam, farDepth, 20.0f, 150.0f, 0, 200, 0);
+        {   // the reset: Z 1 everywhere, colour unchanged (blend 0x4a = Cd), the texture the picture itself
+            GSDrawState r = always;
+            r.prim.abe = true;
+            r.prim.tme = true;
+            r.prim.fst = true;
+            r.context.alpha = 0x4a;
+            r.context.tex0.tbp0 = fb * 32u; r.context.tex0.tbw = 4; r.context.tex0.psm = 0; r.context.tex0.tw = 8; r.context.tex0.th = 8;
+            r.context.tex0.tcc = 1;
+            for (int k = 0; k < 4; ++k) sprite(r, 1u, 128, 128, 128, 64.0f * float(k), 0, 64.0f * float(k + 1), 192);
+        }
+        quad(nearCam, nearDepth, 100.0f, 230.0f, 200, 0, 0);
+        if (plainDepth > 0.0f)
+        {
+            GSPrimitiveBatch p{};
+            p.state = s;
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.vertexCount = 3;
+            const float px[4] = {60.0f, 60.0f, 120.0f, 120.0f}, py[4] = {60.0f, 130.0f, 60.0f, 130.0f};
+            const uint16_t tri[2][3] = {{0, 1, 2}, {2, 1, 3}};
+            for (const auto &t : tri)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    p.vertices[size_t(i)] = gsVertex({px[t[i]], py[t[i]], 0u, 0, 0, 200, 128});
+                    p.vertices[size_t(i)].z = float(double(nearCam[0]) + double(nearCam[1]) / plainDepth);
+                }
+                b.Submit(p);
+            }
+        }
+        GSDrawState hud = s;
+        hud.prim.fst = true;
+        sprite(hud, 60000u / g_zdiv, 250, 250, 250, 120.0f, 90.0f, 130.0f, 100.0f);   // the HUD: the largest Z
+    };
+    // (buffers 50 pages apart: colour 24 pages, then Z)
+    n::Scene::setOneDepth(false);
+    frame(0, 3000.0f, 6000.0f, 0.0f);       // the game's picture: the near layer over the far one
+    n::Scene::setOneDepth(true);
+    frame(50, 3000.0f, 6000.0f, 0.0f);      // the far quad is nearer: it stays in front
+    frame(100, 8000.0f, 6000.0f, 0.0f);      // the near quad is nearer
+    frame(150, 3000.0f, 6000.0f, 2000.0f);   // a plain near-layer draw in front of both
+    frame(200, 3000.0f, 6000.0f, 5000.0f);  // ... between them: behind the far quad, in front of the near one
+    frame(250, 30000.0f, 6000.0f, 0.0f);    // a far quad beyond the near layer's far plane (17000), behind the near quad
+    n::Scene::setOneDepth(false);
+    b.Flush();
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto at = [&](uint32_t page, uint32_t x, uint32_t y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, page * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w & 0xFFFFFFu;
+    };
+    const uint32_t green = 200u << 8, red = 200u, blue = 200u << 16, white = 250u | (250u << 8) | (250u << 16);
+    std::printf("one depth: overlap pixel off %06x, far nearer %06x, near nearer %06x; plain in front %06x / %06x, between %06x / %06x; "
+                "far beyond the near far plane %06x / %06x; hud %06x\n",
+                at(0, 110, 60), at(50, 110, 60), at(100, 110, 60), at(150, 80, 100), at(150, 110, 100), at(200, 80, 100), at(200, 140, 100),
+                at(250, 60, 60), at(250, 125, 60), at(50, 125, 95));
+    CHECK(at(0, 110, 60) == red);                                    // off: the game's order
+    CHECK(at(50, 110, 60) == green && at(50, 200, 60) == red && at(50, 60, 60) == green);
+    CHECK(at(100, 110, 60) == red && at(100, 60, 60) == green);
+    CHECK(at(150, 80, 100) == blue && at(150, 110, 100) == blue);
+    CHECK(at(200, 80, 100) == green && at(200, 110, 100) == green);  // (x 60..120 lies on the far quad: hidden)
+    CHECK(at(250, 60, 60) == green && at(250, 125, 60) == red);
+    CHECK(at(50, 125, 95) == white && at(0, 125, 95) == white);
+}
+
 // Issue 101 M3 (SMAA): a white 3D triangle (STQ, so the 3D scene) with long shallow edges on black, then the HUD:
 // a 2D (FST) box and a 2D triangle; before the HUD an additive 2D sprite (an effect of the scene, not the HUD's
 // start). The native picture is drawn at paraLLEl-GS's sample grid (at least 2x2 per PS2
@@ -3428,6 +3559,142 @@ void stageGroundChecks()
     std::printf("stage ground: GAME same=%d, FULL centre %06x corner %06x\n", int(same), red, corner);
 }
 
+// Issue 138 criterion 1: the fine near ground without displacement draws the same picture as the coarse mesh. A
+// tilted stage of 2 x 2 cells with corner heights that bend every cell along its diagonal, corner colours that
+// differ, seen at a slant; the same frame drawn coarse (slot 0) and fine (slot 1): colour within 1/255 and Z equal
+// (24-bit Z within 2 steps: the fine points lie on the coarse triangles, up to float rounding).
+// uniform: every corner the same colour (the coarse mesh blends colours along the screen as the GS does, the fine
+// one along the ground; they can only agree where the colour does not change)
+void displacementChecks(bool uniform)
+{
+    namespace n = ps2x::native;
+    n::Scene::setPerPixelLighting(false);
+    n::Scene::setShadows(false);
+    n::Scene::setAmbientOcclusion(false);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setParallax(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP displacement: %s\n", e.what()); return; }
+    // stage space: x right, z into the screen, y down; 2 x 2 cells of 500 units, heights by a small table
+    auto ground = std::make_shared<n::StageGround>();
+    ground->entry = 1;
+    const float heights[3][3] = {{0, 40, 10}, {30, -20, 50}, {5, 25, -10}};
+    const uint8_t shadeTable[3][3] = {{200, 120, 60}, {90, 180, 140}, {220, 70, 160}};
+    uint8_t shade[3][3];
+    for (int i = 0; i < 9; ++i) shade[i / 3][i % 3] = uniform ? uint8_t(150) : shadeTable[i / 3][i % 3];
+    n::StageGroundChunk ch;
+    ch.lo[0] = 0; ch.lo[1] = -20; ch.lo[2] = 0; ch.hi[0] = 1000; ch.hi[1] = 50; ch.hi[2] = 1000;
+    for (int cz = 0; cz < 2; ++cz)
+        for (int cx = 0; cx < 2; ++cx)
+        {
+            const uint32_t base = uint32_t(ground->vertices.size());
+            const int px[4] = {cx, cx, cx + 1, cx + 1}, pz[4] = {cz, cz + 1, cz, cz + 1};
+            for (int q = 0; q < 4; ++q)
+            {
+                n::StageGroundVertex v;
+                v.pos[0] = 500.0f * float(px[q]); v.pos[1] = heights[pz[q]][px[q]]; v.pos[2] = 500.0f * float(pz[q]);
+                v.normal[1] = -1.0f;
+                v.rgba[0] = shade[pz[q]][px[q]]; v.rgba[1] = uint8_t(255 - shade[pz[q]][px[q]]); v.rgba[2] = 80; v.rgba[3] = 128;
+                ground->vertices.push_back(v);
+            }
+            for (uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) ground->indices.push_back(base + k);
+        }
+    for (auto &L : ch.levels) { L.vertexCount = 16; L.groups.push_back({{}, 1, 0, 24}); }
+    ground->chunks.push_back(ch);
+    // the camera: 300 above the stage's near edge, looking along +z and 25 degrees down (view y down, z forward)
+    float M[3][4] = {};
+    const float ca = std::cos(0.436f), sa = std::sin(0.436f);
+    M[0][0] = 1.0f; M[0][3] = -500.0f;
+    M[1][1] = ca; M[1][2] = -sa; M[1][3] = 300.0f * ca - (-100.0f) * -sa;
+    M[2][1] = sa; M[2][2] = ca; M[2][3] = 300.0f * sa - (-100.0f) * ca;
+    const auto patch = [&](uint32_t slot) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->groundLayout = 1;
+        m->camera = {300.0f, 300.0f, 2048.0f + 128.0f, 2048.0f + 96.0f, 0.0f, 8.0e6f};
+        std::memcpy(m->modelToView, M, sizeof(M));
+        const float q[4][2] = {{-8, -8}, {-8, 8}, {8, -8}, {8, 8}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = q[i][0]; mv.pos[1] = q[i][1]; mv.pos[2] = 500.0f; mv.normal[2] = -1.0f;
+            mv.color[0] = mv.color[1] = mv.color[2] = 100.0f;
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = 300.0f * q[i][0] / 500.0f + 2048.0f + 128.0f; g.y = 300.0f * q[i][1] / 500.0f + 2048.0f + 96.0f; g.z = 8.0e6 / 500.0;
+            g.r = g.g = g.b = 100; g.a = 128; g.q = 1.0f / 500.0f;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.iip = 1;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    auto &c = n::counters();
+    n::Scene::setStageGroundFull(true);
+    n::setStageGround(ground);
+    n::setGroundNear(false);
+    n::noteGameFrameEnd();
+    patch(0);
+    const uint64_t cells0 = c.groundNearCells.load();
+    n::setGroundNear(true);
+    n::noteGameFrameEnd();
+    patch(1);
+    const uint64_t cells = c.groundNearCells.load() - cells0, tris = c.groundNearTriangles.load();
+    n::setGroundNear(false);
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(nullptr);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto wordAs = [&](uint32_t base, int x, int y, uint32_t psm) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), base * 32u, 4u, psm, uint32_t(mem.size()) - 1u), 4);
+        return w;
+    };
+    const uint32_t zpsm = 0x30u | (uint32_t(g_zpsm) & 15u);   // (the Z formats' own block order)
+    const auto word = [&](uint32_t base, int x, int y) { return wordAs(base, x, y, base >= 170u ? zpsm : 0x00u); };
+    uint32_t covered = 0, missing = 0, extra = 0, colourOff = 0, depthOff = 0, worstColour = 0, worstDepth = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const uint32_t a = word(0u, x, y) & 0xFFFFFFu, f = word(24u, x, y) & 0xFFFFFFu;
+            const uint32_t za = word(170u, x, y) & 0xFFFFFFu, zf = word(170u + 24u, x, y) & 0xFFFFFFu;
+            if (!a && !f) continue;
+            if (a && !f) { ++missing; continue; }
+            if (!a && f) { ++extra; continue; }
+            ++covered;
+            uint32_t dc = 0;
+            for (int ch3 = 0; ch3 < 3; ++ch3)
+                dc = std::max(dc, uint32_t(std::abs(int((a >> (8 * ch3)) & 255u) - int((f >> (8 * ch3)) & 255u))));
+            const uint32_t dz = za > zf ? za - zf : zf - za;
+            worstColour = std::max(worstColour, dc);
+            worstDepth = std::max(worstDepth, dz);
+            colourOff += dc > 1u;
+            depthOff += dz > 2u;
+        }
+    std::printf("near ground (%s colours): %llu cells, %llu triangles; pixels covered by both %u, coarse only %u, fine only %u; "
+                "colour off by more than 1: %u (worst %u); Z off by more than 2: %u (worst %u)\n",
+                uniform ? "one" : "differing", (unsigned long long)cells, (unsigned long long)tris, covered, missing, extra, colourOff, worstColour, depthOff, worstDepth);
+    CHECK(cells == 4);
+    CHECK(covered > 5000u);
+    CHECK(missing == 0u && extra == 0u);
+    CHECK(depthOff == 0u);
+    CHECK(colourOff == 0u);
+}
+
 // Issue 136 M2: a stage object drawn by the GPU pass (STAGE OBJECTS FULL) gives the same picture as the game's own
 // run of it through the intake: a quad placed at (30, 20, 500) in view space, unlit, colour (100, 60, 30).
 void stageObjectsChecks()
@@ -3575,6 +3842,7 @@ void stageObjectsChecks()
     CHECK(quadPixels > 1000u);
     CHECK(differ == 0u);
 }
+
 void parallaxChecks()
 {
     namespace fs = std::filesystem;
@@ -3839,6 +4107,445 @@ V3 floorAt(const Camera &c, double x, double y)
 }
 }
 
+// Issue 137 criterion 1: a material keeps its grain on a slope. A square tilted about the stage's z axis, seen square
+// on; the grid material (one wave per 16 units, repeated as it is) is measured along the slope: the distance between
+// the picture row's crossings of its mean. Flat: 16 units. `upNormals`: the mesh's normals point straight up although
+// the triangle is tilted (measured on the hills: a fifth of their triangles are more than 30 degrees off).
+void slopeChecks(uint32_t page, const std::vector<uint32_t> &img)
+{
+    using namespace ground131;
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP ground slopes: %s\n", e.what()); return; }
+    {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(64 * 64 * 4));
+    }
+    const double kPi = 3.14159265358979;
+    const V3 C{100.0, 0.0, 200.0};
+    const auto drawSlope = [&](uint32_t slot, double tiltDegrees, bool upNormals) {
+        const double th = tiltDegrees * kPi / 180.0;
+        const V3 along{std::cos(th), -std::sin(th), 0.0}, across{0.0, 0.0, 1.0};
+        const V3 normal{std::sin(th), std::cos(th), 0.0};
+        const Camera cam = look(normal, C, across);   // square on: the slope's direction is the picture's x
+        auto m = std::make_shared<ps2x::native::Batch>();
+        m->kind = ps2x::native::Kind::Terrain;
+        m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int k = 0; k < 3; ++k) m->modelToView[r][k] = float(cam.R[r][k]);
+            m->modelToView[r][3] = float(cam.t[size_t(r)]);
+            m->ambient[r] = 1.0f;
+            m->maxColor[r] = 255.0f;
+        }
+        const double corners[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            const V3 P = add(add(C, along, (corners[i][0] - 0.5) * 110.0), across, (corners[i][1] - 0.5) * 110.0);
+            const V3 v = toView(cam, P);
+            const V3 n = upNormals ? V3{0.0, 1.0, 0.0} : normal;
+            ps2x::native::Vertex mv{};
+            for (int k = 0; k < 3; ++k)
+            {
+                mv.pos[k] = float(v[size_t(k)]);
+                mv.normal[k] = float(cam.R[k][0] * n[0] + cam.R[k][1] * n[1] + cam.R[k][2] * n[2]);
+            }
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = float(1000.0 * v[0] / v[2]) + 2048.0f; g.y = float(1000.0 * v[1] / v[2]) + 2048.0f; g.z = uint32_t(8.0e6 / v[2]);
+            g.r = g.g = g.b = g.a = 128;
+            g.q = float(1000.0 / v[2]);
+            g.s = float(corners[i][0]) * g.q;
+            g.t = float(corners[i][1]) * g.q;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.tme = true;
+            p.state.context.tex0.tbp0 = page * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    ps2x::native::Scene::setGroundModern(true);
+    uint64_t found = 0;
+    for (int tries = 0; tries < 50 && !found; ++tries)   // (the material's images load in the background)
+    {
+        const uint64_t before = ps2x::native::counters().groundMaterialDraws.load();
+        drawSlope(5, 0.0, false);
+        found = ps2x::native::counters().groundMaterialDraws.load() - before;
+    }
+    CHECK(found != 0);
+    drawSlope(0, 0.0, false);
+    drawSlope(1, 60.0, false);
+    drawSlope(2, 60.0, true);
+    drawSlope(3, 45.0, false);
+    drawSlope(4, 80.0, true);
+    ps2x::native::Scene::setGroundModern(false);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    // the wave's length along picture row 96, in stage units (2 pixels a unit at the square's depth)
+    const auto period = [&](uint32_t slot) {
+        std::vector<double> v;
+        for (int x = 40; x < 216; ++x)
+        {
+            uint32_t w;
+            std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), 96u, slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            v.push_back(double(w & 0xFFu));
+        }
+        double mean = 0.0;
+        for (double x : v) mean += x;
+        mean /= double(v.size());
+        std::vector<double> crossings;
+        for (size_t i = 1; i < v.size(); ++i)
+            if ((v[i - 1] - mean) * (v[i] - mean) < 0.0) crossings.push_back(double(i - 1) + (mean - v[i - 1]) / (v[i] - v[i - 1]));
+        return crossings.size() >= 2 ? (crossings.back() - crossings.front()) / double(crossings.size() - 1) : 0.0;   // half a wave, pixels = units
+    };
+    const double flat = period(0), s60 = period(1), s60up = period(2), s45 = period(3), s80up = period(4);
+    std::printf("ground slopes: wave along the slope (stage units; flat %.2f): 60 degrees %.2f (%.1f %% off), 60 degrees with "
+                "level normals %.2f (%.1f %% off), 45 degrees %.2f, 80 degrees with level normals %.2f\n",
+                flat, s60, flat > 0 ? (s60 / flat - 1.0) * 100.0 : 0.0, s60up, flat > 0 ? (s60up / flat - 1.0) * 100.0 : 0.0, s45, s80up);
+    CHECK(flat > 15.0 && flat < 17.0);
+    CHECK(s60 > 0.0 && std::fabs(s60 / flat - 1.0) <= 0.15);       // criterion 1 as approved
+    CHECK(s60up > 0.0 && std::fabs(s60up / flat - 1.0) <= 0.15);   // the same with the normals the hills really have
+}
+
+// Issue 138 criteria 2 and 3: the fine near ground follows the material's height map. A level stage of 2 x 2 cells
+// seen from 400 units straight above (one picture pixel = 0.3 of the finest grid step = 2.34375 units), view depth
+// read back from Z. Band material (relief 20, the left half of each 400-unit repeat high): the high band's middle
+// is 10 nearer and the low band's 10 farther (+-10 %); a material with a level height map stays level; the camera
+// moved by one pixel's worth: every pixel has the depth its neighbour had (within 1 % of the relief).
+void reliefChecks(uint32_t bandPage, const std::vector<uint32_t> &bandImg, uint32_t flatPage, const std::vector<uint32_t> &flatImg)
+{
+    namespace n = ps2x::native;
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP ground relief: %s\n", e.what()); return; }
+    const auto upload = [&](uint32_t page, const std::vector<uint32_t> &img) {
+        GSTransferCommand c{};
+        c.bitbltbuf.dbp = page * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
+        c.trxreg.rrw = 64; c.trxreg.rrh = 64; c.direction = 0;
+        b.BeginTransfer(c);
+        b.UploadImage(reinterpret_cast<const uint8_t *>(img.data()), uint32_t(64 * 64 * 4));
+    };
+    upload(bandPage, bandImg);
+    upload(flatPage, flatImg);
+    const auto stage = [&](uint32_t page) {
+        auto ground = std::make_shared<n::StageGround>();
+        ground->entry = int(page);
+        n::StageGroundChunk ch;
+        ch.lo[0] = 0; ch.lo[1] = -1; ch.lo[2] = 0; ch.hi[0] = 1000; ch.hi[1] = 1; ch.hi[2] = 1000;
+        for (int cz = 0; cz < 2; ++cz)
+            for (int cx = 0; cx < 2; ++cx)
+            {
+                const uint32_t base = uint32_t(ground->vertices.size());
+                const int px[4] = {cx, cx, cx + 1, cx + 1}, pz[4] = {cz, cz + 1, cz, cz + 1};
+                for (int q = 0; q < 4; ++q)
+                {
+                    n::StageGroundVertex v;
+                    v.pos[0] = 500.0f * float(px[q]); v.pos[2] = 500.0f * float(pz[q]);
+                    v.normal[1] = -1.0f;
+                    v.uv[0][0] = float(px[q]); v.uv[0][1] = float(pz[q]);
+                    v.rgba[0] = v.rgba[1] = v.rgba[2] = v.rgba[3] = 128;
+                    ground->vertices.push_back(v);
+                }
+                for (uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) ground->indices.push_back(base + k);
+            }
+        n::StageGroundGroup g;
+        g.regs[0].tex0 = specTex0(page);
+        g.indexCount = 24;
+        for (auto &L : ch.levels) { L.vertexCount = 16; L.groups.push_back(g); }
+        ground->chunks.push_back(ch);
+        return ground;
+    };
+    const float unitsPerPixel = 500.0f / 64.0f * 0.3f, fx = 400.0f / unitsPerPixel;
+    // a picture's buffers: slots 0-6 24 pages apart (colour from page 0, Z from page 170), slots 7 and 8 behind them
+    const auto fbpOf = [](uint32_t slot) { return slot < 7u ? slot * 24u : 338u + (slot - 7u) * 24u; };
+    const auto zbpOf = [](uint32_t slot) { return slot < 7u ? 170u + slot * 24u : 386u + (slot - 7u) * 24u; };
+    const auto frame = [&](uint32_t slot, uint32_t page, float camX, const float (*mv)[4] = nullptr, bool blend = false) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->groundLayout = 1;
+        m->camera = {fx, fx, 2048.0f + 128.0f, 2048.0f + 96.0f, 0.0f, 8.0e7f};
+        // straight above (camX, 500): view x = stage x, view y = stage z, view depth = stage y + 400 (y is down)
+        m->modelToView[0][0] = 1.0f; m->modelToView[0][3] = -camX;
+        m->modelToView[1][2] = 1.0f; m->modelToView[1][3] = -500.0f;
+        m->modelToView[2][1] = 1.0f; m->modelToView[2][3] = 400.0f;
+        if (mv)
+            for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) m->modelToView[r][c] = mv[r][c];
+        for (int r = 0; r < 3; ++r) { m->ambient[r] = 1.0f; m->maxColor[r] = 255.0f; }
+        const float q[4][2] = {{-8, -8}, {-8, 8}, {8, -8}, {8, 8}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = q[i][0]; mv.pos[1] = q[i][1]; mv.pos[2] = 400.0f; mv.normal[2] = -1.0f;
+            mv.color[0] = mv.color[1] = mv.color[2] = 128.0f;
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = fx * q[i][0] / 400.0f + 2048.0f + 128.0f; g.y = fx * q[i][1] / 400.0f + 2048.0f + 96.0f; g.z = 8.0e7 / 400.0;
+            g.r = g.g = g.b = g.a = 128; g.q = 1.0f / 400.0f;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(fbpOf(slot), zbpOf(slot));
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.tme = true;
+            p.state.prim.abe = blend;
+            p.state.context.tex0.tbp0 = page * 32u; p.state.context.tex0.tbw = 1; p.state.context.tex0.psm = 0;
+            p.state.context.tex0.tw = 6; p.state.context.tex0.th = 6; p.state.context.tex0.tcc = 1;
+            p.state.textureWidth = 64; p.state.textureHeight = 64;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        n::noteGameFrameEnd();
+        CHECK(b.SubmitNative(draw));
+        b.Flush();
+    };
+    n::Scene::setGroundModern(true);
+    n::Scene::setStageGroundFull(true);
+    const auto bandStage = stage(bandPage), flatStage = stage(flatPage);
+    // Issue 141 (materials mixed where they meet): a level stage of 2 x 2 cells seen from above, one column (or row)
+    // one floor texture (red) and the other another (blue). Each cell names the other texture and its corners carry
+    // that texture's share: a half on the line, nothing on the far side.
+    const uint32_t redPage = 450u, bluePage = 460u;
+    upload(redPage, flatImg);    // (opaque texels: the draws take the texture's alpha)
+    upload(bluePage, flatImg);
+    const auto twoStage = [&](int entry, bool mixed, bool alongZ) {
+        auto ground = std::make_shared<n::StageGround>();
+        ground->entry = entry;
+        ground->textureTex0 = {specTex0(redPage), specTex0(bluePage)};
+        n::StageGroundChunk ch;
+        ch.lo[0] = 0; ch.lo[1] = -1; ch.lo[2] = 0; ch.hi[0] = 1000; ch.hi[1] = 1; ch.hi[2] = 1000;
+        std::vector<n::StageGroundGroup> groups;
+        for (int side = 0; side < 2; ++side)
+        {
+            n::StageGroundGroup g;
+            g.regs[0].tex0 = specTex0(side ? bluePage : redPage);
+            if (mixed) g.other.tex0 = specTex0(side ? redPage : bluePage);
+            g.firstIndex = uint32_t(ground->indices.size());
+            for (int along = 0; along < 2; ++along)
+            {
+                const int cx = alongZ ? along : side, cz = alongZ ? side : along;
+                const uint32_t base = uint32_t(ground->vertices.size());
+                const int px[4] = {cx, cx, cx + 1, cx + 1}, pz[4] = {cz, cz + 1, cz, cz + 1};
+                for (int q = 0; q < 4; ++q)
+                {
+                    n::StageGroundVertex v;
+                    v.pos[0] = 500.0f * float(px[q]); v.pos[2] = 500.0f * float(pz[q]);
+                    v.normal[1] = -1.0f;
+                    v.uv[0][0] = float(px[q]); v.uv[0][1] = float(pz[q]);
+                    v.rgba[0] = v.rgba[1] = v.rgba[2] = v.rgba[3] = 128;
+                    v.share = (alongZ ? pz[q] : px[q]) == 1 ? 0.5f : 0.0f;
+                    ground->vertices.push_back(v);
+                }
+                for (uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) ground->indices.push_back(base + k);
+            }
+            g.indexCount = 12;
+            groups.push_back(g);
+        }
+        for (auto &L : ch.levels) { L.vertexCount = uint32_t(ground->vertices.size()); L.groups = groups; }
+        ground->chunks.push_back(ch);
+        return ground;
+    };
+    n::setGroundNear(false);
+    n::setGroundMix(true);
+    {
+        const auto show = [&](uint32_t slot, const std::shared_ptr<n::StageGround> &g, bool fine) {
+            n::setGroundNear(fine);
+            n::setStageGround(g);
+            uint64_t got = 0;
+            for (int tries = 0; tries < 50 && !got; ++tries)   // (the material's files are read in the background)
+            {
+                const uint64_t before = n::counters().groundMaterialDraws.load();
+                frame(slot, redPage, 500.0f, nullptr, true);
+                got = n::counters().groundMaterialDraws.load() - before;
+            }
+            CHECK(got != 0);
+            for (int tries = 0; tries < 3; ++tries) frame(slot, redPage, 500.0f, nullptr, true);
+        };
+        show(4, twoStage(1370, true, false), false);    // mixed, coarse cells
+        show(5, twoStage(1371, true, true), false);     // heights decide: the band material (red, z < 500) against the level one
+        show(6, twoStage(1370, true, false), true);     // mixed, fine cells
+        // one material: the same picture with the mixing on and off
+        show(7, flatStage, false);
+        n::setGroundMix(false);
+        show(8, flatStage, false);
+        n::setGroundMix(true);
+        n::setGroundNear(false);
+        n::setStageGround(nullptr);
+    }
+    n::setGroundNear(true);
+    n::setStageGround(bandStage);
+    uint64_t found = 0;
+    for (int tries = 0; tries < 50 && !found; ++tries)   // (the material's files are read in the background)
+    {
+        const uint64_t before = n::counters().groundMaterialDraws.load();
+        frame(0, bandPage, 500.0f);
+        found = n::counters().groundMaterialDraws.load() - before;
+    }
+    CHECK(found != 0);
+    frame(0, bandPage, 500.0f);
+    frame(1, bandPage, 500.0f + unitsPerPixel);
+    n::setStageGround(flatStage);
+    for (int tries = 0; tries < 3; ++tries) frame(2, flatPage, 500.0f);
+    // Criterion 4 (M3): no gaps. A level stage of 2 x 8 cells, the left column the band material and the right the
+    // level one, seen low along its length (300 above, 20 degrees down), so its cells are made with 64, 32 and 16
+    // steps: every pixel whose ray meets the stage (40 units inside its outline) is covered.
+    const float cs = std::cos(20.0f * 3.14159265f / 180.0f), sn = std::sin(20.0f * 3.14159265f / 180.0f);
+    const float eye[3] = {500.0f, -300.0f, -100.0f};
+    float lowView[3][4] = {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, -cs, sn, 0.0f}, {0.0f, sn, cs, 0.0f}};
+    for (int r = 0; r < 3; ++r) lowView[r][3] = -(lowView[r][0] * eye[0] + lowView[r][1] * eye[1] + lowView[r][2] * eye[2]);
+    {
+        auto ground = std::make_shared<n::StageGround>();
+        ground->entry = 1380;
+        n::StageGroundChunk ch;
+        ch.lo[0] = 0; ch.lo[1] = -1; ch.lo[2] = 0; ch.hi[0] = 1000; ch.hi[1] = 1; ch.hi[2] = 4000;
+        for (int cx = 0; cx < 2; ++cx)        // (a column after the other: each is one group)
+            for (int cz = 0; cz < 8; ++cz)
+            {
+                const uint32_t base = uint32_t(ground->vertices.size());
+                const int px[4] = {cx, cx, cx + 1, cx + 1}, pz[4] = {cz, cz + 1, cz, cz + 1};
+                for (int q = 0; q < 4; ++q)
+                {
+                    n::StageGroundVertex v;
+                    v.pos[0] = 500.0f * float(px[q]); v.pos[2] = 500.0f * float(pz[q]);
+                    v.normal[1] = -1.0f;
+                    v.uv[0][0] = float(px[q]); v.uv[0][1] = float(pz[q]);
+                    v.rgba[0] = v.rgba[1] = v.rgba[2] = v.rgba[3] = 128;
+                    ground->vertices.push_back(v);
+                }
+                for (uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) ground->indices.push_back(base + k);
+            }
+        n::StageGroundGroup g0, g1;
+        g0.regs[0].tex0 = specTex0(bandPage); g0.firstIndex = 0; g0.indexCount = 48;
+        g1.regs[0].tex0 = specTex0(flatPage); g1.firstIndex = 48; g1.indexCount = 48;
+        for (auto &L : ch.levels) { L.vertexCount = 64; L.groups.push_back(g0); L.groups.push_back(g1); }
+        ground->chunks.push_back(ch);
+        n::setStageGround(ground);
+        for (int tries = 0; tries < 3; ++tries) frame(3, bandPage, 0.0f, lowView);
+    }
+    n::setGroundNear(false);
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(nullptr);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto depth = [&](uint32_t slot, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), (170u + slot * 24u) * 32u, 4u, 0x30u | (uint32_t(g_zpsm) & 15u), uint32_t(mem.size()) - 1u), 4);   // (the Z formats' own block order)
+        w &= 0xFFFFFFu;
+        return w ? 8.0e7 / double(w) : 0.0;
+    };
+    // stage x at pixel centre px: 500 + (px + 0.5 - 128) * unitsPerPixel; the high band's middle is x = 500 (and 100,
+    // 900), the low band's x = 300 and 700
+    const auto pixelOf = [&](double x) { return int(std::lround(128.0 + (x - 500.0) / unitsPerPixel - 0.5)); };
+    const double high = depth(0, pixelOf(500.0), 96), low = depth(0, pixelOf(300.0), 96), low2 = depth(0, pixelOf(700.0), 60);
+    double flatWorst = 0.0, moveWorst = 0.0;
+    uint32_t holes = 0, moved = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const double a = depth(0, x, y), f = depth(2, x, y);
+            holes += a == 0.0 || f == 0.0;
+            flatWorst = std::max(flatWorst, std::fabs(f - 400.0));
+            if (x >= 1)   // the camera one pixel to the right: the ground one pixel to the left
+            {
+                const double d = std::fabs(depth(1, x - 1, y) - a);
+                moveWorst = std::max(moveWorst, d);
+                moved += d > 0.2;
+            }
+        }
+    std::printf("ground relief: high band %.2f, low band %.2f / %.2f (level 400, relief 20); level material worst %.3f off; "
+                "holes %u; camera moved by 0.3 of a step: %u pixels changed by more than 0.2, worst %.3f\n",
+                high, low, low2, flatWorst, holes, moved, moveWorst);
+    CHECK(std::fabs((400.0 - high) - 10.0) <= 1.0);
+    CHECK(std::fabs((low - 400.0) - 10.0) <= 1.0 && std::fabs((low2 - 400.0) - 10.0) <= 1.0);
+    CHECK(flatWorst <= 0.05);
+    CHECK(holes == 0u);
+    CHECK(moved == 0u);
+    {
+        const auto rb = [&](uint32_t slot, int x, int y) {
+            uint32_t w;
+            std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), fbpOf(slot) * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+            return std::array<double, 2>{double(w & 255u), double((w >> 16) & 255u)};
+        };
+        // how blue a pixel is between the red side (0) and the blue side (1), from the two channels' ratio
+        const auto blueOf = [](const std::array<double, 2> &c) { return c[1] / std::max(c[0] + c[1], 1.0); };
+        const auto pr = rb(4, 0, 96), pb = rb(4, 255, 96);   // 300 units either side of the line: each side's own material
+        const double red = blueOf(pr), blue = blueOf(pb);
+        const auto share = [&](uint32_t slot, int x, int y) { return (blueOf(rb(slot, x, y)) - red) / std::max(blue - red, 1e-6); };
+        CHECK(pr[0] > pr[1] + 40.0 && pb[1] > pb[0] + 40.0);                                  // the two sides are red and blue
+        for (const uint32_t slot : {4u, 6u})   // criterion 1, coarse and fine cells
+        {
+            double first = share(slot, 0, 96), last = share(slot, 255, 96), back = 0.0, step = 0.0, prev = first;
+            for (int x = 1; x < 256; ++x)
+            {
+                const double v = share(slot, x, 96);
+                back = std::max(back, prev - v);
+                step = std::max(step, std::fabs(v - prev));
+                prev = v;
+            }
+            std::printf("ground mix (%s cells): blue share %.2f at the left edge, %.2f at the line, %.2f at the right edge; "
+                        "largest step back %.3f, largest step %.3f\n", slot == 4u ? "coarse" : "fine", first, share(slot, 128, 96), last, back, step);
+            CHECK(first <= 0.05 && last >= 0.95);
+            CHECK(back <= 0.02);
+            CHECK(step <= 0.1);
+        }
+        // criterion 2: at the line (rows 95 and 96: z just under and over 500) the band material's high band
+        // (x 400..600: pixel 128) shows it (red), its low band (x 300: pixel 43) shows the other (blue)
+        std::printf("ground mix (heights): blue share at the line, high band %.2f / %.2f, low band %.2f / %.2f\n",
+                    share(5, 128, 95), share(5, 128, 96), share(5, 43, 95), share(5, 43, 96));
+        CHECK(share(5, 128, 95) <= 0.2 && share(5, 128, 96) <= 0.2);
+        CHECK(share(5, 43, 95) >= 0.8 && share(5, 43, 96) >= 0.8);
+        // criterion 3: one material: the same bytes with the mixing on and off
+        uint32_t differ = 0;
+        for (int y = 0; y < 192; ++y)
+            for (int x = 0; x < 256; ++x)
+            {
+                const auto a = rb(7, x, y), c = rb(8, x, y);
+                differ += a[0] != c[0] || a[1] != c[1];
+            }
+        std::printf("ground mix (one material): pixels that differ with the mixing off %u\n", differ);
+        CHECK(differ == 0u);
+    }
+    uint32_t inside = 0, gaps = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            const float dx = (float(x) + 0.5f - 128.0f) / fx, dy = (float(y) + 0.5f - 96.0f) / fx;
+            float dir[3];
+            for (int c = 0; c < 3; ++c) dir[c] = lowView[0][c] * dx + lowView[1][c] * dy + lowView[2][c];
+            if (dir[1] <= 1e-4f) continue;
+            const float t = -eye[1] / dir[1], hx = eye[0] + t * dir[0], hz = eye[2] + t * dir[2];
+            if (hx < 40.0f || hx > 960.0f || hz < 40.0f || hz > 3960.0f) continue;
+            ++inside;
+            gaps += depth(3, x, y) == 0.0;
+        }
+    std::printf("ground gaps: 2 x 8 cells of two materials seen low (64, 32 and 16 steps): pixels inside the stage %u, not covered %u\n", inside, gaps);
+    CHECK(inside > 3000u);
+    CHECK(gaps == 0u);
+}
+
 void groundMaterialChecks()
 {
     using namespace ground131;
@@ -3857,8 +4564,10 @@ void groundMaterialChecks()
 #endif
     // game textures (64x64 CT32): 0 grey (smooth material), 1 grey (marked material), 2 two reds in 16-texel blocks
     // (noisy grey material), 3 grey with other texels (not in the list)
-    const uint32_t pages[4] = {450u, 460u, 470u, 480u};
-    std::vector<std::vector<uint32_t>> imgs(4, std::vector<uint32_t>(64 * 64, 0x80808080u));
+    const uint32_t pages[6] = {450u, 460u, 470u, 480u, 490u, 500u};   // 4: issue 137 (grey, the grid material); 5: issue 138 (band)
+    std::vector<std::vector<uint32_t>> imgs(6, std::vector<uint32_t>(64 * 64, 0x80808080u));
+    for (uint32_t &w : imgs[5]) w = 0x80848080u;
+    for (uint32_t &w : imgs[4]) w = 0x80838080u;
     for (uint32_t &w : imgs[1]) w = 0x80818080u;
     for (uint32_t y = 0; y < 64; ++y)
         for (uint32_t x = 0; x < 64; ++x) imgs[2][y * 64 + x] = ((x / 16 + y / 16) & 1) ? 0x80201C78u : 0x80141050u;
@@ -3887,11 +4596,27 @@ void groundMaterialChecks()
         const uint32_t v = 88u + (((h >> 7) ^ (h >> 13)) % 81u);
         return 0x80000000u | (v << 16) | (v << 8) | v;
     });
+    // issue 137: a pattern repeated as it is, one wave per 16 stage units along both of its directions
+    writeMaterial("grid", 64, 16.0f, [&](uint32_t x, uint32_t y) {
+        const uint32_t v = uint32_t(std::lround(128.0 + 50.0 * std::sin(2.0 * kPi * x / 64.0) + 50.0 * std::sin(2.0 * kPi * y / 64.0)));
+        return 0x80000000u | (v << 16) | (v << 8) | v;
+    });
+    if (std::FILE *t = std::fopen((root / "materials" / "grid" / "material.txt").string().c_str(), "a")) { std::fputs("tiling regular\ndepth 20\n", t); std::fclose(t); }
+    // issue 138: a height map of one raised band per repeat (the left half high, the right half low), 400 units a
+    // repeat, relief 20 units, repeated as it is
+    // issue 141: a level material of middle height, the same everywhere
+    writeMaterial("half", 64, 400.0f, [](uint32_t, uint32_t) { return 0x80808080u; });
+    if (std::FILE *t = std::fopen((root / "materials" / "half" / "material.txt").string().c_str(), "a")) { std::fputs("tiling regular\n", t); std::fclose(t); }
+    writeMaterial("band", 64, 400.0f, [](uint32_t x, uint32_t) { return (x < 32u ? 0xFF000000u : 0x00000000u) | 0x808080u; });
+    if (std::FILE *t = std::fopen((root / "materials" / "band" / "material.txt").string().c_str(), "a")) { std::fputs("tiling regular\ndepth 20\n", t); std::fclose(t); }
     {
         auto namer = ps2x::gs::GSTextureReplacer::createForTest();
         std::FILE *list = std::fopen((serial / "ground_materials.txt").string().c_str(), "w");
-        const char *mats[3] = {"smooth", "mark", "noise"};
-        for (int i = 0; i < 4; ++i)
+        // issue 137 borderChecks: a stage's two floor textures by number, the same level material in red and in blue
+        if (list) std::fputs("stage 1370 0 half tint 200 40 40\nstage 1370 1 half tint 40 40 200\n"
+                             "stage 1371 0 band tint 200 40 40\nstage 1371 1 half tint 40 40 200\n", list);
+        const char *mats[6] = {"smooth", "mark", "noise", nullptr, "grid", "band"};
+        for (int i = 0; i < 6; ++i)
         {
             GSTransferCommand c{};
             c.bitbltbuf.dbp = pages[i] * 32u; c.bitbltbuf.dbw = 1; c.bitbltbuf.dpsm = 0;
@@ -3900,7 +4625,7 @@ void groundMaterialChecks()
             namer->memory().upload(reinterpret_cast<const uint8_t *>(imgs[size_t(i)].data()), uint32_t(64 * 64 * 4));
             ps2x::gs::TextureName n;
             CHECK(namer->name(specTex0(pages[i]), 0, n));
-            if (i < 3 && list) std::fprintf(list, "%s %s\n", ps2x::gs::GSTextureReplacer::fileName(n).c_str(), mats[i]);
+            if (mats[i] && list) std::fprintf(list, "%s %s\n", ps2x::gs::GSTextureReplacer::fileName(n).c_str(), mats[i]);
         }
         if (list) std::fclose(list);
     }
@@ -4086,6 +4811,8 @@ void groundMaterialChecks()
     CHECK(cells == 256 && shared == 0);         // criterion 3 (as written: no two repeats at the same offset)
     CHECK(worst3 <= 0.02);
     CHECK(blocks > 50 && worst4 <= 0.06);       // criterion 4
+    slopeChecks(pages[4], imgs[4]);
+    reliefChecks(pages[5], imgs[5], pages[4], imgs[4]);   // issue 138 M2   // issue 137 (the same textures folder)
     ps2x::native::Scene::setPerPixelLighting(true);
 #ifdef _WIN32
     _putenv_s("PS2X_TEXTURES", "");
@@ -4794,6 +5521,7 @@ bool vulkanAvailable()
 
 int main()
 {
+    ps2x::native::setGroundNear(false);   // (issue 138: on by default in the game; the checks that want it turn it on)
 #ifdef _WIN32
     _putenv_s("PS2X_NATIVE_SCENE", "2");
     _putenv_s("PS2X_GS_SYNCREADBACK", "1");   // pictures read back at once (the sprite alignment checks show them)
@@ -4870,6 +5598,7 @@ int main()
         uploadQueueChecks();   // issue 135 step 6
         flushBufferChecks();   // issue 135 step 9
         blobShadowChecks();
+        oneDepthChecks();   // issue 142
         writeBackReasonChecks();   // issue 103 A2
         pictureHeightChecks();     // issue 109 step 1
         pipelineChecks();   // issue 103 (A4)
@@ -4884,6 +5613,8 @@ int main()
         parallaxChecks();   // issue 126 (a temporary textures folder too)
         groundMaterialChecks();   // issue 131 (a temporary textures folder too)
         stageGroundChecks();   // issue 133 M2
+        displacementChecks(true);   // issue 138 M1
+        displacementChecks(false);
         stageObjectsChecks();  // issue 136 M2
         spriteAlignChecks(4.0f, true);   // issue 101 (sharper 2D): 1:1 sprites above PS2 resolution
         spriteAlignChecks(3.75f);        // (1440p's 3.75 high-resolution pixels per PS2 pixel)

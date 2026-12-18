@@ -42,6 +42,49 @@ static uint64_t clampBits(uint32_t wms, uint32_t wmt, uint32_t minu, uint32_t ma
 
 int main()
 {
+    // issue 131 (owner 2026-12-17): ground mapping lines by stage and texture number
+    {
+        int entry = 0, number = 0;
+        std::string material;
+        float scale = 0.0f;
+        CHECK(GSTextureReplacer::parseGroundStageLine("stage 2068 3 sand", entry, number, material, scale) && entry == 2068 &&
+              number == 3 && material == "sand" && scale == 1.0f);
+        CHECK(GSTextureReplacer::parseGroundStageLine("  Stage 2074 0 snow 2.5  # note", entry, number, material, scale) &&
+              entry == 2074 && number == 0 && material == "snow" && scale == 2.5f);
+        CHECK(!GSTextureReplacer::parseGroundStageLine("# stage 2068 3 sand", entry, number, material, scale));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2068 sand", entry, number, material, scale));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2068 200 sand", entry, number, material, scale));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2068 3 sand big", entry, number, material, scale));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("ef70779ffca1b202-00001dd4.png snow", entry, number, material, scale));
+        // owner 2026-12-17: the material's own colour, tinted to the game picture's average (tint r g b, 0..255)
+        float tint[3] = {0.0f, 0.0f, 0.0f};
+        CHECK(GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow tint 200 210 255", entry, number, material, scale, tint) &&
+              entry == 2082 && number == 4 && material == "snow" && scale == 1.0f && tint[0] == 200.0f && tint[1] == 210.0f && tint[2] == 255.0f);
+        CHECK(GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow 1.5 tint 0 128 64 # x", entry, number, material, scale, tint) &&
+              scale == 1.5f && tint[0] == 0.0f && tint[1] == 128.0f && tint[2] == 64.0f);
+        CHECK(GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow", entry, number, material, scale, tint) && tint[0] < 0.0f);
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow tint 200 210", entry, number, material, scale, tint));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow tint 200 210 256", entry, number, material, scale, tint));
+        CHECK(!GSTextureReplacer::parseGroundStageLine("stage 2082 4 snow tint 1 2 3 4", entry, number, material, scale, tint));
+        {   // material.txt: `tiling regular` marks a pattern (paving, planks); anything else stays hex-tiled
+            float size = 200.0f, depth = 3.0f;
+            bool regular = false;
+            GSTextureReplacer::parseMaterialText("# paving\nsize 300\ndepth 2\ntiling regular\n", size, depth, &regular);
+            CHECK(size == 300.0f && depth == 2.0f && regular);
+            GSTextureReplacer::parseMaterialText("size 800\ntiling hex\n", size, depth, &regular);
+            CHECK(size == 800.0f && !regular);
+            regular = true;
+            GSTextureReplacer::parseMaterialText("size 100\n", size, depth, &regular);
+            CHECK(size == 100.0f && regular);   // (no tiling line: left as the caller set it)
+            GSTextureReplacer::parseMaterialText("tiling regular\n", size, depth);   // (no flag asked for)
+            float relief = -1.0f;   // issue 138: the ground's relief height, its own line
+            GSTextureReplacer::parseMaterialText("size 800\ndepth 3\nrelief 12\n", size, depth, &regular, &relief);
+            CHECK(depth == 3.0f && relief == 12.0f);
+            relief = -1.0f;
+            GSTextureReplacer::parseMaterialText("size 800\ndepth 3\n", size, depth, &regular, &relief);
+            CHECK(relief == -1.0f);   // (no relief line: the caller's value stays, the loader then takes the depth)
+        }
+    }
     // names: PCSX2's file name forms, both ways
     {
         TextureName n{0x1234abcdull, 0, 0x00004d93u}, back;

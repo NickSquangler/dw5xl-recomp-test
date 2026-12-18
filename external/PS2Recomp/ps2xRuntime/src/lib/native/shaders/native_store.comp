@@ -48,6 +48,8 @@ void main()
 		{
 			uvec2 X = hires_pixel(local, s);
 			float d = uintBitsToFloat(scratch.data[pixels + X.y * registers.hires_w + X.x]);
+			if (registers.z_b != 0.0)   // issue 142: back to the layer's GS Z
+				d = max(d * registers.z_b + registers.z_a, 0.0) * (1.0 / 4294967296.0);
 			uint z = min(uint(min(d * 4294967296.0, 4294967040.0)), zmask);   // the GS clamps Z to its format
 			if (n > 1u)
 			{

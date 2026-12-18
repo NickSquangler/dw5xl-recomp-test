@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -16,6 +17,7 @@ namespace ps2x::native
     namespace
     {
         std::mutex g_lock;
+        std::atomic<uint64_t> g_generation{0};
         std::shared_ptr<const StageGround> g_ground;
         std::atomic<uint64_t> g_frameEnds{0};
 
@@ -38,7 +40,7 @@ namespace ps2x::native
         }
 
         // a ground point in view space with what one pass of it draws
-        struct VV { float p[3], n[3], uv[2], rgba[4]; };
+        struct VV { float p[3], n[3], uv[2], rgba[4]; float share = 0.0f; };
         VV lerp(const VV &a, const VV &b, float t)
         {
             VV r;
@@ -143,18 +145,48 @@ namespace ps2x::native
     {
         std::lock_guard<std::mutex> g(g_lock);
         g_ground = std::move(ground);
+        g_generation.fetch_add(1, std::memory_order_relaxed);
     }
+    uint64_t stageGroundGeneration() { return g_generation.load(std::memory_order_relaxed); }
     std::shared_ptr<const StageGround> stageGround()
     {
         std::lock_guard<std::mutex> g(g_lock);
         return g_ground;
     }
+    namespace { std::atomic<int> g_near{-1}; }
+    bool groundNear()
+    {
+        int v = g_near.load(std::memory_order_relaxed);
+        if (v < 0)
+        {
+            const char *e = std::getenv("PS2X_GROUND_DISPLACE");
+            v = e && *e == '0' ? 0 : 1;   // on by default (owner 2026-12-17); PS2X_GROUND_DISPLACE=0: the coarse ground
+            g_near.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+    void setGroundNear(bool on) { g_near.store(on ? 1 : 0, std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_mix{-1}; }
+    bool groundMix()
+    {
+        int v = g_mix.load(std::memory_order_relaxed);
+        if (v < 0)
+        {
+            const char *e = std::getenv("PS2X_GROUND_MIX");
+            v = e && *e == '0' ? 0 : 1;
+            g_mix.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+    void setGroundMix(bool on) { g_mix.store(on ? 1 : 0, std::memory_order_relaxed); }
     void noteGameFrameEnd() { g_frameEnds.fetch_add(1, std::memory_order_relaxed); }
     uint64_t gameFramesEnded() { return g_frameEnds.load(std::memory_order_relaxed); }
 
     bool buildStageGroundDraws(const StageGround &ground, const GSNativeDraw &templ, StageGroundFog &fog,
-                               std::vector<GSNativeDraw> &out, StageGroundStats &stats, const StageGroundOptions &opt)
+                               std::vector<GSNativeDraw> &out, StageGroundStats &stats, const StageGroundOptions &opt,
+                               std::vector<GroundJobGroup> *nearOut)
     {
+        if (nearOut) nearOut->clear();
         out.clear();
         stats = {};
         if (!templ.mesh || templ.triangles.empty() || templ.meshIndex.size() != templ.triangles.size() || ground.chunks.empty())
@@ -232,8 +264,8 @@ namespace ps2x::native
         struct Acc { Batch batch; GSNativeDraw draw; GSDrawState state; };
         std::deque<Acc> accs;   // stable references while it grows
         std::map<std::pair<int, uint64_t>, std::vector<size_t>> byKey;   // (pass, tex0) -> accumulators
-        auto accFor = [&](int pass, const StageGroundRegs &regs) -> Acc & {
-            auto &list = byKey[{pass, regs.tex0 ^ (regs.tex1 * 31u) ^ (regs.clamp * 131u) ^ (regs.miptbp1 * 7u)}];
+        auto accFor = [&](int pass, const StageGroundRegs &regs, uint64_t under = 0) -> Acc & {
+            auto &list = byKey[{pass, regs.tex0 ^ (regs.tex1 * 31u) ^ (regs.clamp * 131u) ^ (regs.miptbp1 * 7u) ^ (under * 977u)}];
             if (list.empty() || accs[list.back()].batch.vertices.size() + 12u > 65535u)
             {
                 list.push_back(accs.size());
@@ -249,6 +281,7 @@ namespace ps2x::native
                 std::copy(std::begin(tb.maxColor), std::end(tb.maxColor), a.batch.maxColor);
                 std::copy(std::begin(tb.header), std::end(tb.header), a.batch.header);
                 std::memcpy(a.batch.modelToView, tb.modelToView, sizeof(a.batch.modelToView));
+                a.batch.groundUnderTex0 = under;
                 a.batch.modelKey = (0x133ull << 40 ^ uint64_t(uint32_t(ground.entry))) * 0x100000001b3ull | 1u;
                 a.state = base;
                 a.state.context.tex0 = tex0Of(regs.tex0);
@@ -261,6 +294,18 @@ namespace ps2x::native
         };
         auto screenArea = [&](const GSVertex *v) { return triangleScreenArea(base, v); };
         int areaKind = 0;   // set per triangle: 0 layer 1, 1 layer 2, 2 skirt
+        // issue 138: the fine cells' jobs per accumulator (its state and look), and the pass it belongs to
+        struct NearAcc { int pass = 0; const Acc *acc = nullptr; StageGroundRegs base; std::vector<GroundJob> jobs; uint32_t vertices = 0, indices = 0; };
+        // M3 (no gaps): what the cells around a point and next to a cell are. A corner keeps its relief only when
+        // every near cell around it has the same first-layer texture; a cell knows each neighbour's steps.
+        struct CornerInfo { uint64_t tex0 = 0; bool mixed = false; };
+        std::map<std::pair<long, long>, CornerInfo> nearCorners;
+        std::map<std::pair<long, long>, uint32_t> nearCells;   // by the cell's first corner: its steps a side
+        const auto pointKey = [](float x, float z) { return std::make_pair(std::lround(x), std::lround(z)); };
+        std::deque<NearAcc> nearAccs;
+        std::map<std::pair<const Acc *, uint64_t>, NearAcc *> nearByAcc;
+        Acc *traceAcc = nullptr;   // the fine cells' plain triangles, for the traced scene only
+        bool countStats = true;
         auto emit = [&](Acc &a, const VV *tri) {
             GSPrimitiveBatch pb;
             pb.vertexCount = 3;
@@ -291,10 +336,13 @@ namespace ps2x::native
                 g.s = v.uv[0] * iz;
                 g.t = v.uv[1] * iz;
                 g.fog = fog.known ? uint8_t(std::clamp(std::lround(fog.a + fog.b * double(iz)), 0L, 255L)) : fixedFog;
+                if (opt.toEdge && opt.farFogKnown)   // issue 142: far away the far view's fog, which never closes fully
+                    g.fog = std::max(g.fog, uint8_t(std::clamp(std::lround(std::max(opt.farFog[0] + opt.farFog[1] * v.p[2], opt.farFog[2])), 0L, 255L)));
             }
-            stats.area[areaKind] += screenArea(pb.vertices.data());
             a.draw.triangles.push_back(pb);
             a.draw.meshIndex.push_back(idx);
+            if (!countStats) return;
+            stats.area[areaKind] += screenArea(pb.vertices.data());
             ++stats.triangles;
         };
 
@@ -321,7 +369,7 @@ namespace ps2x::native
             }
             auto allOut = [&](auto test) { for (auto &c : cv) if (!test(c)) return false; return true; };
             // beyond the layer's far plane (GS Z = za + zb / z reaches 0): the game's depth reset hides it anyway
-            const float farZ = cam.za < 0.0f && cam.zb > 0.0f ? -cam.zb / cam.za : 1e30f;
+            const float farZ = !opt.toEdge && cam.za < 0.0f && cam.zb > 0.0f ? -cam.zb / cam.za : 1e30f;
             if (allOut([&](const float *c) { return c[2] < opt.nearZ; }) || allOut([&](const float *c) { return c[2] > farZ; }) ||
                 allOut([&](const float *c) { return cam.fx * c[0] + (kx - sx0) * c[2] < 0.0f; }) ||
                 allOut([&](const float *c) { return cam.fx * c[0] + (kx - sx1) * c[2] > 0.0f; }) ||
@@ -386,24 +434,146 @@ namespace ps2x::native
                     v.uv[1] = s.uv[layer][1];
                     for (int c = 0; c < 3; ++c) v.rgba[c] = float(s.rgba[c]);
                     v.rgba[3] = layer == 0 ? 128.0f : float(s.rgba[3]);
+                    v.share = s.share;
                 }
             }
             for (const StageGroundGroup &g : L.groups)
                 if (g.edge < 0 || skirtOn[g.edge])
                 for (int pass = 0; pass < g.layers; ++pass)
                 {
+                    const int srcLayer = pass, accPass = pass;
+                    // issue 141: the cell's first layer mixes another material in by its corners' shares, carried
+                    // as the vertex alpha (the draw itself is opaque: the pixel shader takes the share from it)
+                    const bool mixed = pass == 0 && g.edge < 0 && g.other.tex0 != 0 && groundMix() && opt.mixable &&
+                                       opt.mixable(g.regs[0], g.other);
+                    const uint64_t otherTex0 = mixed ? g.other.tex0 : 0;
+                    const bool quads = nearOut && level == 0 && g.edge < 0 && g.indexCount % 6u == 0u;
+                    bool nearQuad = false;
                     for (uint32_t k = g.firstIndex; k + 2 < g.firstIndex + g.indexCount; k += 3)
                     {
+                        if (quads && (k - g.firstIndex) % 6u == 0u)
+                        {
+                            // Issue 138: a cell near the eye is drawn fine by the GPU from its four corners
+                            nearQuad = false;
+                            const uint32_t *ix = &ground.indices[k];
+                            if (ix[3] == ix[2] && ix[4] == ix[1])
+                            {
+                                const VV *cv4[4] = {&view[srcLayer][ix[0] - L.firstVertex], &view[srcLayer][ix[1] - L.firstVertex],
+                                                    &view[srcLayer][ix[2] - L.firstVertex], &view[srcLayer][ix[5] - L.firstVertex]};
+                                float mid[3] = {};
+                                for (const VV *v : cv4) for (int r = 0; r < 3; ++r) mid[r] += 0.25f * v->p[r];
+                                const float dist = std::sqrt(mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]);
+                                uint32_t n = 0;
+                                for (int i = 2; i >= 0; --i) if (dist < opt.nearDistance[i]) n = opt.nearDivisions[i];
+                                if (n && pass == 0)
+                                {
+                                    const StageGroundVertex &s0 = ground.vertices[ix[0]], &s3 = ground.vertices[ix[5]];
+                                    nearCells[pointKey(s0.pos[0], s0.pos[2])] = n;
+                                    for (const float cx : {s0.pos[0], s3.pos[0]})
+                                        for (const float cz : {s0.pos[2], s3.pos[2]})
+                                        {
+                                            auto [it, fresh] = nearCorners.try_emplace(pointKey(cx, cz));
+                                            if (fresh) it->second.tex0 = g.regs[0].tex0;
+                                            else if (it->second.tex0 != g.regs[0].tex0) it->second.mixed = true;
+                                        }
+                                }
+                                if (n)
+                                {
+                                    nearQuad = true;
+                                    auto all = [&](auto test) { for (const VV *v : cv4) if (!test(v->p)) return false; return true; };
+                                    const bool off = all([&](const float *c) { return c[2] < opt.nearZ; }) ||
+                                                     all([&](const float *c) { return cam.fx * c[0] + (kx - sx0) * c[2] < 0.0f; }) ||
+                                                     all([&](const float *c) { return cam.fx * c[0] + (kx - sx1) * c[2] > 0.0f; }) ||
+                                                     all([&](const float *c) { return cam.fy * c[1] + (ky - sy0) * c[2] < 0.0f; }) ||
+                                                     all([&](const float *c) { return cam.fy * c[1] + (ky - sy1) * c[2] > 0.0f; });
+                                    if (!off)
+                                    {
+                                        const Acc *acc = &accFor(accPass, g.regs[pass], otherTex0);
+                                        NearAcc *&na = nearByAcc[{acc, g.regs[0].tex0}];
+                                        if (!na)
+                                        {
+                                            nearAccs.emplace_back();
+                                            na = &nearAccs.back();
+                                            na->pass = accPass;
+                                            na->acc = acc;
+                                            na->base = g.regs[0];
+                                        }
+                                        GroundJob j{};
+                                        for (int q = 0; q < 4; ++q)
+                                        {
+                                            std::memcpy(j.p[q], cv4[q]->p, 12);
+                                            std::memcpy(j.n[q], cv4[q]->n, 12);
+                                            j.uv[q][0] = cv4[q]->uv[0];
+                                            j.uv[q][1] = cv4[q]->uv[1];
+                                            uint32_t col = 0;
+                                            for (int ch4 = 0; ch4 < 4; ++ch4)
+                                                col |= uint32_t(std::clamp(std::lround(ch4 == 3 && mixed ? 128.0f * cv4[q]->share : cv4[q]->rgba[ch4]), 0L, 255L)) << (8 * ch4);
+                                            j.color[q] = col;
+                                        }
+                                        j.dst[0] = j.dst[2] = na->vertices;
+                                        j.dst[1] = na->indices;
+                                        j.grid[0] = n;
+                                        j.grid[1] = (opt.rawColor ? 2u : 0u) | (fog.known ? 4u : 0u);
+                                        for (int r = 0; r < 3; ++r) j.colorScale[r] = float(colorScale[r]);
+                                        j.cam0[0] = cam.fx; j.cam0[1] = cam.fy; j.cam0[2] = cam.cx; j.cam0[3] = cam.cy;
+                                        j.cam1[0] = cam.za; j.cam1[1] = cam.zb;
+                                        j.cam2[1] = float(fog.a); j.cam2[2] = float(fog.b); j.cam2[3] = float(fixedFog);
+                                        {
+                                            const StageGroundVertex &s0 = ground.vertices[ix[0]], &s3 = ground.vertices[ix[5]];
+                                            j.rect[0] = s0.pos[0]; j.rect[1] = s0.pos[2]; j.rect[2] = s3.pos[0]; j.rect[3] = s3.pos[2];
+                                            for (int r = 0; r < 3; ++r) j.up[r] = -M[r][1] / scale;   // (stage y is down)
+                                            j.up[3] = scale;
+                                            j.fade[0] = opt.reliefFade[0]; j.fade[1] = opt.reliefFade[1];
+                                            j.fade[2] = opt.nearDistance[0];
+                                        }
+                                        na->jobs.push_back(j);
+                                        na->vertices += (n + 1u) * (n + 1u);
+                                        na->indices += 6u * n * n;
+                                        ++stats.nearCells;
+                                        stats.nearTriangles += 2u * n * n;
+                                        if (opt.traced && pass == 0)
+                                        {
+                                            if (!traceAcc || traceAcc->batch.vertices.size() + 12u > 65535u)
+                                            {
+                                                accs.emplace_back();
+                                                traceAcc = &accs.back();
+                                                traceAcc->batch = acc->batch;
+                                                traceAcc->batch.vertices.clear();
+                                                traceAcc->batch.traceOnly = true;
+                                                traceAcc->state = acc->state;
+                                                traceAcc->draw.oneState = true;
+                                                byKey[{3, uint64_t(accs.size())}].push_back(accs.size() - 1u);
+                                            }
+                                            countStats = false;
+                                            const VV t1[3] = {*cv4[0], *cv4[1], *cv4[2]}, t2[3] = {*cv4[2], *cv4[1], *cv4[3]};
+                                            bool front = true;
+                                            for (const VV *v : cv4) front &= v->p[2] >= opt.nearZ;
+                                            if (front) { emit(*traceAcc, t1); emit(*traceAcc, t2); }
+                                            countStats = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (quads && nearQuad) continue;
                         const VV *tri[3];
                         int behind = 0;
                         for (int j = 0; j < 3; ++j)
                         {
-                            tri[j] = &view[pass][ground.indices[k + uint32_t(j)] - L.firstVertex];
+                            tri[j] = &view[srcLayer][ground.indices[k + uint32_t(j)] - L.firstVertex];
                             behind += tri[j]->p[2] < opt.nearZ;
                         }
+                        VV shared[3];
+                        if (mixed)
+                            for (int j = 0; j < 3; ++j)
+                            {
+                                shared[j] = *tri[j];
+                                shared[j].rgba[3] = 128.0f * shared[j].share;
+                                tri[j] = &shared[j];
+                            }
                         if (behind == 3)
                             continue;
-                        Acc *acc = &accFor(pass, g.regs[pass]);   // a new one when this one is full
+                        Acc *acc = &accFor(accPass, g.regs[pass], otherTex0);   // a new one when this one is full
                         {   // a skirt: a near-vertical triangle (stage space)
                             const StageGroundVertex *sv[3];
                             for (int j = 0; j < 3; ++j) sv[j] = &ground.vertices[ground.indices[k + uint32_t(j)]];
@@ -415,6 +585,7 @@ namespace ps2x::native
                         if (!behind)
                         {
                             const VV t[3] = {*tri[0], *tri[1], *tri[2]};
+                            stats.mixedTriangles += mixed ? 1u : 0u;
                             emit(*acc, t);
                             continue;
                         }
@@ -438,7 +609,41 @@ namespace ps2x::native
                 }
         }
         // the first layer everywhere before the second (the second blends over the first, as the game's passes)
-        for (int pass = 0; pass < 2; ++pass)
+        // M3: each job's neighbours (grid[2]: the steps of the cells at x-, x+, z-, z+, a byte each, 0 none)
+        // and corners (grid[3] bits 0-3: corner q keeps its relief)
+        for (NearAcc &na : nearAccs)
+            for (GroundJob &j : na.jobs)
+            {
+                const float x0 = j.rect[0], z0 = j.rect[1], x1 = j.rect[2], z1 = j.rect[3];
+                const float nb[4][2] = {{2.0f * x0 - x1, z0}, {x1, z0}, {x0, 2.0f * z0 - z1}, {x0, z1}};
+                uint32_t steps = 0, keep = 0;
+                for (int e = 0; e < 4; ++e)
+                    if (const auto it = nearCells.find(pointKey(nb[e][0], nb[e][1])); it != nearCells.end())
+                        steps |= (it->second & 255u) << (8 * e);
+                const float cq[4][2] = {{x0, z0}, {x0, z1}, {x1, z0}, {x1, z1}};
+                for (int q = 0; q < 4; ++q)
+                    if (const auto it = nearCorners.find(pointKey(cq[q][0], cq[q][1])); it != nearCorners.end() && !it->second.mixed)
+                        keep |= 1u << q;
+                j.grid[2] = steps;
+                j.grid[3] = keep;
+            }
+        if (nearOut)
+            for (int pass : {0, 2, 1})
+                for (NearAcc &na : nearAccs)
+                    if (na.pass == pass && !na.jobs.empty())
+                    {
+                        GroundJobGroup grp;
+                        auto look = std::make_shared<Batch>(na.acc->batch);
+                        look->vertices.clear();
+                        grp.look = std::move(look);
+                        grp.state = std::make_shared<GSDrawState>(na.acc->state);
+                        grp.base = na.base;
+                        grp.jobs = std::move(na.jobs);
+                        grp.vertices = na.vertices;
+                        grp.indices = na.indices;
+                        nearOut->push_back(std::move(grp));
+                    }
+        for (int pass : {0, 2, 1, 3})   // (2: issue 137's border quads, over the first layer; 3: issue 138's traced-only)
             for (auto &[key, list] : byKey)
                 if (key.first == pass)
                     for (size_t i : list)

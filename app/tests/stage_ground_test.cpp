@@ -163,6 +163,16 @@ namespace
         index.add(parse(3, 2, 1.0f, 13));   // two alike
         int matching = 0;
         check(!index.identify(pts.data(), pts.size(), &matching) && matching == 2, "two alike: none, two matching");
+        // issue 131: twin stage files (the same heights, other textures): the game's own stage number names one
+        found = index.identify(pts.data(), pts.size(), &matching, 13);
+        check(found && found->entry == 13 && matching == 2, "two alike: the hinted one");
+        found = index.identify(pts.data(), pts.size(), &matching, 11);
+        check(found && found->entry == 11, "two alike: the other hint, the other stage");
+        check(!index.identify(pts.data(), pts.size(), &matching, 99), "two alike: a hint that fits neither names none");
+        check(!index.identify(off.data(), 0, nullptr, 11), "a hint without samples names nothing");
+        check(dw5xl::stage_ground::entryOfStage(0) == 2068 && dw5xl::stage_ground::entryOfStage(14) == 2096 &&
+              dw5xl::stage_ground::entryOfStage(72) == 2212 && dw5xl::stage_ground::entryOfStage(-1) == -1 &&
+              dw5xl::stage_ground::entryOfStage(73) == -1, "the game's stage number -> its file's entry (US)");
     }
 
     void images()
@@ -202,6 +212,61 @@ namespace
                 return e.pts[i - 1].second + t * (e.pts[i].second - e.pts[i - 1].second);
             }
         return e.pts.back().second;
+    }
+
+    // Issue 137: a cell next to cells with another first-layer texture gets a border quad per such texture; its
+    // corners' alpha is that texture's share of the four cells around the corner (64 = a half on a straight border).
+    // Issue 141: a cell next to another first-layer texture is in a group that names that texture, and its corners
+    // carry the other texture's share (a half on the line, nothing away from it); no extra quads.
+    void borders()
+    {
+        Stage s = parse(8, 8, 0.0f, 1);
+        check(s.textures.size() >= 2, "borders: two textures in the test stage");
+        const auto mixedCells = [&](const Mesh &m, int level) {
+            uint32_t n = 0;
+            for (const Chunk &c : m.chunks)
+                for (const MeshGroup &g : c.levels[size_t(level)].groups) n += g.edge < 0 && g.other != ~0u ? g.indexCount / 6 : 0;
+            return n;
+        };
+        const auto cells = [&](const Mesh &m) {
+            uint32_t n = 0;
+            for (const Chunk &c : m.chunks)
+                for (const MeshGroup &g : c.levels[0].groups) n += g.edge < 0 ? g.indexCount / 6 : 0;
+            return n;
+        };
+        for (Point &p : s.points) p.textures = 0;   // one layer, texture 0 everywhere
+        Mesh one;
+        buildMesh(s, one);
+        check(mixedCells(one, 0) == 0, "borders: one texture, no mixed cells");
+        for (uint32_t z = 0; z < s.depth(); ++z)
+            for (uint32_t x = 4; x < s.width(); ++x) s.points[size_t(z) * s.width() + x].textures = 1;   // cells x >= 4: texture 1
+        Mesh two;
+        buildMesh(s, two);
+        check(mixedCells(two, 0) == 16, "borders: the cells along the line are mixed (8 on each side)");
+        check(cells(two) == cells(one), "borders: no extra quads");
+        check(mixedCells(two, 1) == 0 && mixedCells(two, 2) == 0, "borders: the coarser levels have no mixed cells");
+        bool weights = true, sides = true, plain = true;
+        for (const Chunk &c : two.chunks)
+            for (const MeshGroup &g : c.levels[0].groups)
+            {
+                if (g.edge >= 0) continue;
+                for (uint32_t k = g.firstIndex; k < g.firstIndex + g.indexCount; k += 6)
+                {
+                    float x0 = 1e30f, x1 = -1e30f;
+                    for (uint32_t j = 0; j < 6; ++j) { const float x = two.vertices[two.indices[k + j]].pos[0]; x0 = std::min(x0, x); x1 = std::max(x1, x); }
+                    const bool left = x1 == 4.0f * kSpacing, right = x0 == 4.0f * kSpacing;   // the cells x = 3 and x = 4
+                    if (g.other == ~0u) { plain &= !left && !right; continue; }
+                    sides &= (left && g.textures[0] == 0 && g.other == 1) || (right && g.textures[0] == 1 && g.other == 0);
+                    for (uint32_t j = 0; j < 6; ++j)
+                    {
+                        const MeshVertex &v = two.vertices[two.indices[k + j]];
+                        weights &= v.share == (v.pos[0] == 4.0f * kSpacing ? 64 : 0);   // a half on the line, nothing away from it
+                    }
+                }
+            }
+        check(sides, "borders: the mixed cells are the two columns at the line, each with the other side's texture");
+        check(weights, "borders: corner shares are a half on the line and zero off it");
+        check(plain, "borders: every other cell is in a plain group");
     }
 
     void mesh()
@@ -513,6 +578,7 @@ int main(int argc, char **argv)
     identification();
     images();
     mesh();
+    borders();
     {
         const double high[3] = {5000, -9000, -4000}, highAt[3] = {5000, -1000, 5000};
         groundDraws("from above", high, highAt, false, 11500.0f, 13500.0f);

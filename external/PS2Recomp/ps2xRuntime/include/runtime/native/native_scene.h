@@ -78,6 +78,8 @@ namespace ps2x::native
         // Issue 133: a ground patch's layout (1 grid strips, 2 grid strips two textures, 3/4 blocks; 0 other kinds),
         // so the stage ground can take its draw state from a grid patch. Not recorded.
         uint8_t groundLayout = 0;
+        bool traceOnly = false;         // issue 138: only for the ray-traced scene (its triangles are not drawn)
+        uint64_t groundUnderTex0 = 0;   // issue 137: a border quad of the full stage ground: the TEX0 of the floor texture under it (0: none)
         std::vector<Vertex> vertices;
         // Issue 135 step 1: what the program's packet carries after the 4 header qwords, per vertex ST, RGBAQ, XYZF2 in
         // that order, as the program computes them (packet words; sent[v] belongs to vertices[v]). Not empty: the run
@@ -238,6 +240,10 @@ namespace ps2x::native
         // ground runs left out, frames whose ground runs were left out with no grid patch to draw ours from
         std::atomic<uint64_t> stageGroundFrames{0}, stageGroundChunks{0}, stageGroundTriangles{0}, stageGroundLeftOut{0},
             stageGroundNoTemplate{0};
+        std::atomic<uint64_t> groundNearCells{0}, groundNearTriangles{0}, groundNearFrames{0};   // issue 138
+        std::atomic<uint64_t> farTerrainLeftOut{0};    // issue 142: the game's far terrain runs not drawn
+        std::atomic<uint64_t> depthResetsSkipped{0};   // issue 142: the game's depth-reset sprites not drawn
+        std::atomic<uint64_t> groundBorderTriangles{0};   // issue 137 (DW5XL-DEBUG)
         // DW5XL-DEBUG issue 133 (cost): PS2 pixels covered (layer 1, layer 2, skirts) and the host time to build
         std::atomic<uint64_t> stageGroundArea[3] = {}, stageGroundBuildNs{0}, stageGroundGameArea{0};   // game: the left-out draws
         // DW5XL-DEBUG issue 133 criterion 5 (PS2X_STAGE_GROUND_COMPARE=1): frames compared, the game's ground pixels,
@@ -426,6 +432,11 @@ namespace ps2x::native
         static void setStageObjectsFull(bool on);
         static bool stageGroundFull();
         static void setStageGroundFull(bool on);
+        // Issue 142: one depth for the 3D scene. The depth pictures hold 1 / view depth: each draw's GS Z is
+        // converted with its layer's camera, and the game's depth reset between the far view and the near
+        // layer is not drawn. DW5XL-DEBUG PS2X_ONE_DEPTH=1 on (off by default while in work).
+        static bool oneDepth();
+        static void setOneDepth(bool on);
         static bool groundModern();
         static void setGroundModern(bool on);
         // Issue 112: EFFECT LIGHTS (fire, hit sparks and musou effects light what is around them) and FIRE LOOK
