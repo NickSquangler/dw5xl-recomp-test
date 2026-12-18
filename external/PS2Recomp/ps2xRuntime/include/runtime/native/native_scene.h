@@ -451,7 +451,7 @@ namespace ps2x::native
         static void setStageGroundFull(bool on);
         // Issue 142: one depth for the 3D scene. The depth pictures hold 1 / view depth: each draw's GS Z is
         // converted with its layer's camera, and the game's depth reset between the far view and the near
-        // layer is not drawn. DW5XL-DEBUG PS2X_ONE_DEPTH=1 on (off by default while in work).
+        // layer is not drawn. On by default (M3, owner 2026-12-17); DW5XL-DEBUG PS2X_ONE_DEPTH=0 off (A/B).
         static bool oneDepth();
         static void setOneDepth(bool on);
         static bool groundModern();

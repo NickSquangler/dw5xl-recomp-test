@@ -104,12 +104,12 @@ namespace ps2x::native
     // (x+1,z+1).
     struct GroundJob
     {
-        float p[4][4];        // the corners in view space (w unused)
+        float p[4][4];        // the corners in view space; w of corners 0-2 (issue 142, flag 8): the far view's fog a, b, floor
         float n[4][4];        // their view-space normals
         float uv[4][2];
         uint32_t color[4];    // the corners' colour, r | g << 8 | b << 16 | a << 24
         uint32_t dst[4];      // first output vertex, first output index, index base, the draw state's index (float bits)
-        uint32_t grid[4];     // n; flags: 2 raw colour, 4 fog fitted
+        uint32_t grid[4];     // n; flags: 2 raw colour, 4 fog fitted, 8 the far view's fog too (the clearer of both)
         float colorScale[4];  // PS2 colour = scale * vertex colour (133's fit)
         float cam0[4];        // fx, fy, cx, cy
         float cam1[4];        // za, zb, ofx, ofy (the renderer's offsets)

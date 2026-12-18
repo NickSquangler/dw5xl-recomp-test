@@ -188,7 +188,7 @@ namespace ps2x::native
         if (v < 0)
         {
             const char *e = std::getenv("PS2X_ONE_DEPTH");
-            v = e && *e == '1' ? 1 : 0;
+            v = e && *e == '0' ? 0 : 1;   // M3 (owner 2026-12-17): on by default
             g_oneDepth.store(v, std::memory_order_relaxed);
         }
         return v != 0;

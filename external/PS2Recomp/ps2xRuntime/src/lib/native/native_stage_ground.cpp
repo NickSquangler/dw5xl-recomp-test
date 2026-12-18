@@ -514,6 +514,11 @@ namespace ps2x::native
                                         j.dst[1] = na->indices;
                                         j.grid[0] = n;
                                         j.grid[1] = (opt.rawColor ? 2u : 0u) | (fog.known ? 4u : 0u);
+                                        if (opt.toEdge && opt.farFogKnown)   // issue 142: as the coarse cells (no step where they meet)
+                                        {
+                                            j.grid[1] |= 8u;
+                                            j.p[0][3] = opt.farFog[0]; j.p[1][3] = opt.farFog[1]; j.p[2][3] = opt.farFog[2];
+                                        }
                                         for (int r = 0; r < 3; ++r) j.colorScale[r] = float(colorScale[r]);
                                         j.cam0[0] = cam.fx; j.cam0[1] = cam.fy; j.cam0[2] = cam.cx; j.cam0[3] = cam.cy;
                                         j.cam1[0] = cam.za; j.cam1[1] = cam.zb;

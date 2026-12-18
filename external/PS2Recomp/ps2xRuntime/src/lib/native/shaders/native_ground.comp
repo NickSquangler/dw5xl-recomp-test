@@ -164,7 +164,10 @@ void main()
         const vec3 rgb = (flags & 2u) != 0u ? round(clamp(col.rgb, 0.0, 255.0))
                                             : clamp(round(col.rgb * jobs[job].colorScale.rgb), 0.0, 255.0);
         const float a = clamp(round(col.a), 0.0, 255.0);
-        const float fog = (flags & 4u) != 0u ? clamp(round(cam2.y + cam2.z * iz), 0.0, 255.0) : cam2.w;
+        float fog = (flags & 4u) != 0u ? clamp(round(cam2.y + cam2.z * iz), 0.0, 255.0) : cam2.w;
+        // issue 142: the far view's fog (linear in view depth, with a floor) where it is the clearer one
+        if ((flags & 8u) != 0u)
+            fog = max(fog, clamp(round(max(jobs[job].p[0].w + jobs[job].p[1].w * v.z, jobs[job].p[2].w)), 0.0, 255.0));
         const uvec4 c = uvec4(rgb, a);
         const uint o = (dst.x + i) * 17u;
         ov[o + 0u] = floatBitsToUint(x);

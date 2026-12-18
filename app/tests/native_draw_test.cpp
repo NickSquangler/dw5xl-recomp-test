@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/native/native_scene.h"
 #include "runtime/native/native_stage_ground.h"
+#include "runtime/native/native_far_ground.h"
 #include "ps2_runtime.h"
 #include "gs/gs_record_format.h"
 #include "gs/gs_native_renderer.h"
@@ -2293,7 +2294,7 @@ void oneDepthChecks()
     frame(150, 3000.0f, 6000.0f, 2000.0f);   // a plain near-layer draw in front of both
     frame(200, 3000.0f, 6000.0f, 5000.0f);  // ... between them: behind the far quad, in front of the near one
     frame(250, 30000.0f, 6000.0f, 0.0f);    // a far quad beyond the near layer's far plane (17000), behind the near quad
-    n::Scene::setOneDepth(false);
+    n::Scene::setOneDepth(true);    // (the default since M3)
     b.Flush();
     std::vector<uint8_t> mem;
     b.SnapshotVram(mem);
@@ -3557,6 +3558,157 @@ void stageGroundChecks()
     CHECK((red & 0xFF) > 150u && ((red >> 8) & 0xFF) < 80u);   // the ground replaced the grey patch ...
     CHECK(corner == red);                                       // ... and covers the whole picture
     std::printf("stage ground: GAME same=%d, FULL centre %06x corner %06x\n", int(same), red, corner);
+}
+
+// Issue 142 M2/M3: the stage ground to the stage's edge. A floor (green) from view depth 4000 to 44000 under a
+// near camera whose far plane is 17000; the game's far terrain run (magenta, the far camera, its key in
+// FarGround::runKeys[0]) lies on the same floor. One depth on: the run is left out and the floor is ours all the
+// way (no magenta, no hole). Off (the old path): our floor stops at the far plane and the game's run shows beyond.
+void farGroundChecks()
+{
+    namespace n = ps2x::native;
+    n::Scene::setPerPixelLighting(false);
+    n::Scene::setShadows(false);
+    n::Scene::setAmbientOcclusion(false);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setParallax(false);
+    n::setGroundNear(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP far ground: %s\n", e.what()); return; }
+    const float fx = 1000.0f, fy = 20000.0f, floorY = 50.0f;
+    const float nearCam[2] = {-250.0f, 250.0f * 17000.0f}, farCam[2] = {-80.0f, 80.0f * 70000.0f};
+    auto ground = std::make_shared<n::StageGround>();
+    ground->entry = 7;
+    for (int k = 0; k < 10; ++k)   // ten chunks along the view, 4000 deep each
+    {
+        const float z0 = 4000.0f + 4000.0f * float(k), z1 = z0 + 4000.0f;
+        const float corners[4][2] = {{-200, z0}, {-200, z1}, {13000, z0}, {13000, z1}};
+        const uint32_t first = uint32_t(ground->vertices.size());
+        for (const auto &c : corners)
+        {
+            n::StageGroundVertex v;
+            v.pos[0] = c[0]; v.pos[1] = floorY; v.pos[2] = c[1];
+            v.normal[1] = -1.0f;
+            v.rgba[0] = 40; v.rgba[1] = 200; v.rgba[2] = 40; v.rgba[3] = 128;
+            ground->vertices.push_back(v);
+        }
+        const uint32_t firstIndex = uint32_t(ground->indices.size());
+        for (uint32_t i : {0u, 1u, 2u, 2u, 1u, 3u}) ground->indices.push_back(first + i);
+        n::StageGroundChunk ch;
+        ch.ix = 0; ch.iz = k;
+        ch.lo[0] = -200; ch.lo[1] = floorY - 1; ch.lo[2] = z0; ch.hi[0] = 13000; ch.hi[1] = floorY + 1; ch.hi[2] = z1;
+        for (auto &L : ch.levels) { L.firstVertex = first; L.vertexCount = 4; L.groups.push_back({{}, 1, firstIndex, 6}); }
+        ground->chunks.push_back(ch);
+    }
+    auto farGround = std::make_shared<n::FarGround>();
+    farGround->entry = 452; farGround->stageFile = 7; farGround->id = 1;
+    farGround->runKeys[0] = {0x1234u};
+    // a quad on the floor from depth z0 to z1 over the picture's width, as a decoded terrain run
+    const auto run = [&](uint32_t fb, const float cam[2], uint8_t layout, uint64_t key, float z0, float z1, uint8_t r, uint8_t g, uint8_t bl) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->groundLayout = layout;
+        m->modelKey = key;
+        m->camera = {fx, fy, 2048.0f, 2048.0f, cam[0], cam[1]};
+        m->modelToView[0][0] = m->modelToView[1][1] = m->modelToView[2][2] = 1.0f;
+        const float q[4][2] = {{-200, z0}, {-200, z1}, {13000, z0}, {13000, z1}};
+        GSVertex gv[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = q[i][0]; mv.pos[1] = floorY; mv.pos[2] = q[i][1]; mv.normal[1] = -1.0f;
+            mv.color[0] = r; mv.color[1] = g; mv.color[2] = bl;
+            m->vertices.push_back(mv);
+            gv[i] = gsVertex({fx * q[i][0] / q[i][1], fy * floorY / q[i][1], 0u, r, g, bl, 128});
+            gv[i].z = float(std::max(0.0, double(cam[0]) + double(cam[1]) / double(q[i][1])));
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        const uint16_t tri[2][3] = {{0, 1, 2}, {2, 1, 3}};
+        for (const auto &t : tri)
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(fb, fb + 24u);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[t[i]];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({t[0], t[1], t[2]});
+        }
+        CHECK(b.SubmitNative(draw));
+    };
+    auto &c = n::counters();
+    n::Scene::setStageGroundFull(true);
+    n::setStageGround(ground);
+    n::setStageFarGround(farGround);
+    const auto frame = [&](uint32_t fb) {
+        n::noteGameFrameEnd();
+        run(fb, farCam, 0, 0x1234u, 5000.0f, 44000.0f, 200, 0, 200);   // the game's far terrain
+        {   // the game's depth reset between its layers: Z 1 everywhere, colour unchanged (not drawn with one depth)
+            GSDrawState r = drawState(fb, fb + 24u);
+            r.prim.iip = false;
+            r.context.test = (1ull << 16) | (1ull << 17);   // ZTE, ALWAYS
+            r.prim.abe = true; r.prim.tme = true; r.prim.fst = true;
+            r.context.alpha = 0x4a;
+            r.context.tex0.tbp0 = fb * 32u; r.context.tex0.tbw = 4; r.context.tex0.psm = 0; r.context.tex0.tw = 8; r.context.tex0.th = 8;
+            r.context.tex0.tcc = 1;
+            for (int k = 0; k < 4; ++k)
+            {
+                GSPrimitiveBatch p{};
+                p.state = r;
+                p.state.prim.type = GS_PRIM_SPRITE;
+                p.vertexCount = 2;
+                p.vertices[0] = gsVertex({64.0f * float(k), 0.0f, 1u * g_zdiv, 128, 128, 128, 128});
+                p.vertices[1] = gsVertex({64.0f * float(k + 1), 192.0f, 1u * g_zdiv, 128, 128, 128, 128});
+                p.vertices[0].u = 64.0f * float(k) * 16.0f; p.vertices[0].v = 0.0f;
+                p.vertices[1].u = 64.0f * float(k + 1) * 16.0f; p.vertices[1].v = 192.0f * 16.0f;
+                b.Submit(p);
+            }
+        }
+        run(fb, nearCam, 1, 0x77u, 5000.0f, 9000.0f, 100, 100, 100);   // a near ground patch: our ground takes its place
+        b.Flush();
+    };
+    n::Scene::setOneDepth(false);
+    const uint64_t left0 = c.farTerrainLeftOut.load();
+    frame(0);
+    CHECK(c.farTerrainLeftOut.load() == left0);
+    n::Scene::setOneDepth(true);
+    frame(50);
+    CHECK(c.farTerrainLeftOut.load() == left0 + 1);
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(nullptr);
+    n::setStageFarGround(nullptr);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    // the floor's rows: depth 44000 is row 22.7, depth 5300 row 188.7; the far plane (17000) is row 58.8
+    const auto count = [&](uint32_t fb, int y0, int y1, int &magenta, int &hole, int &green) {
+        magenta = hole = green = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = 0; x < 256; ++x)
+            {
+                uint32_t w;
+                std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+                const uint32_t r = w & 0xFFu, g = (w >> 8) & 0xFFu, bl = (w >> 16) & 0xFFu;
+                if (r > 120u && bl > 120u && g < 80u) ++magenta;
+                else if (g > 120u && r < 80u && bl < 80u) ++green;
+                else if (r < 20u && g < 20u && bl < 20u) ++hole;
+            }
+    };
+    int mOff[2], hOff[2], gOff[2], mOn[2], hOn[2], gOn[2];
+    count(0, 24, 57, mOff[0], hOff[0], gOff[0]);     // beyond the near layer's far plane
+    count(0, 61, 186, mOff[1], hOff[1], gOff[1]);    // inside it
+    count(50, 24, 57, mOn[0], hOn[0], gOn[0]);
+    count(50, 57, 186, mOn[1], hOn[1], gOn[1]);      // (with the rows at the far plane)
+    std::printf("far ground: off beyond the far plane magenta %d green %d hole %d, inside magenta %d green %d hole %d; "
+                "one depth beyond magenta %d green %d hole %d, inside magenta %d green %d hole %d\n",
+                mOff[0], gOff[0], hOff[0], mOff[1], gOff[1], hOff[1], mOn[0], gOn[0], hOn[0], mOn[1], gOn[1], hOn[1]);
+    CHECK(mOff[0] > 20 * 256 && hOff[0] == 0);       // the old path: the game's far terrain beyond the far plane (our
+    //                                                  chunk across the plane reaches a few rows past it)
+    CHECK(gOff[1] == 125 * 256);                     // ... and our floor inside it
+    CHECK(mOn[0] == 0 && hOn[0] == 0 && gOn[0] == 33 * 256);     // one depth: our floor to the stage's edge
+    CHECK(mOn[1] == 0 && hOn[1] == 0 && gOn[1] == 129 * 256);
 }
 
 // Issue 138 criterion 1: the fine near ground without displacement draws the same picture as the coarse mesh. A
@@ -5613,6 +5765,7 @@ int main()
         parallaxChecks();   // issue 126 (a temporary textures folder too)
         groundMaterialChecks();   // issue 131 (a temporary textures folder too)
         stageGroundChecks();   // issue 133 M2
+        farGroundChecks();     // issue 142 M2/M3
         displacementChecks(true);   // issue 138 M1
         displacementChecks(false);
         stageObjectsChecks();  // issue 136 M2
