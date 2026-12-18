@@ -79,6 +79,7 @@ add_executable(dw5xl
     src/dw5xl_region.cpp
     src/dw5xl_native_decoders.cpp
     src/dw5xl_stage_ground.cpp
+    src/dw5xl_stage_objects.cpp
     setup/wizard_console.cpp
 )
 target_include_directories(dw5xl PRIVATE "${DW5XL_GENERATED_DIR}" "${PS2RECOMP_DIR}/ps2xRuntime/src/lib")
@@ -106,7 +107,7 @@ set_target_properties(dw5xl PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 64)
 if(DW5XL_BATCHED)
     set_target_properties(dw5xl PROPERTIES UNITY_BUILD OFF)
 endif()
-set_source_files_properties(src/dw5xl_allocators.cpp src/dw5xl_pad2.cpp src/dw5xl_images.cpp src/ipu_idec.cpp src/dw5xl_overlays.cpp src/dw5xl_install.cpp src/dw5xl_load_original.cpp src/dw5xl_widescreen.cpp src/dw5xl_player_speed.cpp src/dw5xl_draw_distance.cpp src/dw5xl_camera_orbit.cpp src/dw5xl_pc_settings.cpp src/dw5xl_main_menu.cpp src/dw5xl_region.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp setup/wizard_console.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(src/dw5xl_allocators.cpp src/dw5xl_pad2.cpp src/dw5xl_images.cpp src/ipu_idec.cpp src/dw5xl_overlays.cpp src/dw5xl_install.cpp src/dw5xl_load_original.cpp src/dw5xl_widescreen.cpp src/dw5xl_player_speed.cpp src/dw5xl_draw_distance.cpp src/dw5xl_camera_orbit.cpp src/dw5xl_pc_settings.cpp src/dw5xl_main_menu.cpp src/dw5xl_region.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_stage_objects.cpp setup/wizard_console.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON)
 # Lifted VU1 microprograms are translated from the game's own microcode (dw5xl_vu1lift, run by the launcher or
 # tools/regen.sh) into the ignored recomp/dw5xl/vu1/ folder. Game-derived: never committed. Without it,
 # VU1 microcode runs in the interpreter.
@@ -335,6 +336,9 @@ if(DW5XL_BUILD_TESTS)
     target_link_libraries(dw5xl_stage_ground_test PRIVATE ps2_runtime)   # issue 133 M2: the runtime's ground draws
     target_include_directories(dw5xl_stage_ground_test PRIVATE src)
     add_test(NAME stage_ground COMMAND dw5xl_stage_ground_test)
+    add_executable(dw5xl_stage_objects_test tests/stage_objects_test.cpp src/dw5xl_stage_objects.cpp)   # issue 136 M2
+    target_include_directories(dw5xl_stage_objects_test PRIVATE src)
+    add_test(NAME stage_objects COMMAND dw5xl_stage_objects_test)
     add_executable(dw5xl_overlay_dispatch_test tests/overlay_dispatch_test.cpp)
     target_link_libraries(dw5xl_overlay_dispatch_test PRIVATE ps2_runtime)
     target_compile_options(dw5xl_overlay_dispatch_test PRIVATE ${DW5XL_ARCH_FLAGS})

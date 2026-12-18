@@ -137,7 +137,7 @@ class StageObjectsTest(unittest.TestCase):
 
     def test_geometry_names_shape_only(self):
         st = self.make()
-        self.assertEqual(len(st.geometry(0)), 12)
+        self.assertEqual(len(st.geometry(0)), 16)   # 64-bit FNV-1a, shared with the C++ reader (M2)
         self.assertNotEqual(st.geometry(0), st.geometry(1))
 
 

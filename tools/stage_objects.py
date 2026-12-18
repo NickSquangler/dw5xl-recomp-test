@@ -17,7 +17,7 @@ batch count, then per batch a GIF tag (NLOOP = the vertex count n, PRIM: 3 trian
 (V3-32), n colours (V4-32, 128 = full), n texture coordinates (V2-32, s, t) (issue 101's prop layout,
 app/src/dw5xl_native_decoders.cpp decodeWorldBatch with Kind::Prop). The same model may have different numbers in
 different stages and its packet carries stage-specific texture addresses; a model's identity across stages is the
-hash of its positions (`geometry`).
+64-bit FNV-1a of its near level's positions as written (`geometry`, 16 hex digits).
 
 Axes: DW5's y points down; glTF's y up: exports negate y (and keep x, z), so the handedness flips: triangle order is
 reversed to keep the faces' sides.
@@ -243,7 +243,7 @@ class Stage:
         m = self.mesh(model)
         if not m.pos:
             return 'empty'
-        return hashlib.sha1(b''.join(struct.pack('<3f', *p) for p in m.pos)).hexdigest()[:12]
+        return '%016x' % fnv1a(b''.join(struct.pack('<3f', *p) for p in m.pos))
 
 
 def textures_of(folder: str, st: 'Stage'):
@@ -253,6 +253,14 @@ def textures_of(folder: str, st: 'Stage'):
     except ImportError:
         return None
     return Textures(st, sg.Link(folder).get(st.entry - 1))
+
+
+def fnv1a(data: bytes) -> int:
+    """64-bit FNV-1a: the shape's name (app/src/dw5xl_stage_objects.cpp computes the same)"""
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
 
 
 def stages(folder: str, only=None):
