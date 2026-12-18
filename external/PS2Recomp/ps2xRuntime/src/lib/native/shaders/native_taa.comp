@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 101 M3 step 2: temporal anti-aliasing (TAA) of a frame buffer's high-resolution picture, before
 // the HUD. The 3D draws of each frame are shifted by a sub-pixel jitter; this pass blends the frame with the history
 // (the earlier frames' result), moved to where the camera now sees it (reprojected from the depth and the game
@@ -21,7 +22,7 @@ layout(set = 0, binding = 0) uniform sampler2D uCurrent;     // the picture as d
 layout(set = 0, binding = 1) uniform sampler2D uDepth;       // its depth, Z / 2^32
 layout(set = 0, binding = 2) uniform sampler2D uSavedDepth;  // the depth before DW5's mid-frame Z reset (or uDepth)
 layout(set = 0, binding = 3) uniform sampler2D uHistory;     // the last result, clamp colour space (bilinear)
-layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uOut;
+layout(set = 0, binding = 4) uniform writeonly image2D uOut;   // (issue 148: RGBA8 or RGBA16F)
 layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D uOutHistory;
 layout(std140, set = 0, binding = 6) uniform Params
 {
@@ -46,8 +47,15 @@ vec3 RGB_to_YCgCo(vec3 c)
 vec3 YCgCo_to_RGB(vec3 c) { float tmp = c.x - c.y; return vec3(tmp + c.z, c.x + c.y, tmp - c.z); }
 // Ours: the PS2 picture is 0..1 (no HDR highlights to tame), so the blend works on plain YCgCo: an edge converges to
 // its true coverage. (Granite's max3 tonemap, kept above for an HDR picture later, would darken edges here.)
-vec3 toTaa(vec3 color) { return RGB_to_YCgCo(color); }
-vec3 fromTaa(vec3 color) { return clamp(YCgCo_to_RGB(color), 0.0, 1.0); }
+// issue 148: a picture in linear light is resolved display-encoded (the coverage the eye sees, as before)
+layout(constant_id = 0) const uint kLinearPicture = 0u;
+#include "native_color.h"
+vec3 toTaa(vec3 color) { return RGB_to_YCgCo(kLinearPicture != 0u ? srgb_encode(color) : color); }
+vec3 fromTaa(vec3 color)
+{
+	const vec3 c = max(YCgCo_to_RGB(color), vec3(0.0));   // (issue 148 M3: above white kept for an HDR window; 8-bit pictures clamp when stored)
+	return kLinearPicture != 0u ? srgb_decode(c) : c;
+}
 
 // --- Granite: reprojection.h (AABB clamp, variance neighbourhood, Catmull-Rom) ---
 vec3 clamp_box(vec3 color, vec3 lo, vec3 hi)

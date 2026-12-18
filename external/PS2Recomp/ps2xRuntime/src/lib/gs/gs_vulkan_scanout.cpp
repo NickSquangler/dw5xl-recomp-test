@@ -137,11 +137,12 @@ void consumeSlot(Vulkan::Device &device, VulkanGsScanoutState &state, VulkanGsSc
 }
 
 // Issue 101 A3.3 / 103 step 2: a picture for the window of that size: a free one, else a new one.
-std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, VulkanGsScanoutState &state, uint32_t w, uint32_t h)
+std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, VulkanGsScanoutState &state, uint32_t w, uint32_t h,
+                                                      VkFormat format)
 {
     for (size_t i = 0; i < state.freeShared.size(); ++i)
     {
-        if (state.freeShared[i]->width == w && state.freeShared[i]->height == h)
+        if (state.freeShared[i]->width == w && state.freeShared[i]->height == h && state.freeShared[i]->format == format)
         {
             auto picture = std::move(state.freeShared[i]);
             state.freeShared.erase(state.freeShared.begin() + static_cast<std::ptrdiff_t>(i));
@@ -149,9 +150,10 @@ std::shared_ptr<GpuSharedPicture> acquireSharedPicture(Vulkan::Device &device, V
         }
     }
     auto picture = std::make_shared<GpuSharedPicture>();
-    picture->image = device.create_image(GpuSharedPicture::info(w, h));
+    picture->image = device.create_image(GpuSharedPicture::info(w, h, format));
     if (!picture->image)
         return {};
+    picture->format = format;
     picture->width = w;
     picture->height = h;
     picture->id = state.nextSharedId++;
@@ -387,7 +389,8 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
                          picture ? "picture" : "scanout", width, height, fullWidth, fullHeight, pictureKx, pictureKy, c1, c2);
         }
     }
-    if (shown->get_create_info().format != VK_FORMAT_R8G8B8A8_UNORM)
+    if (shown->get_create_info().format != VK_FORMAT_R8G8B8A8_UNORM &&
+        shown->get_create_info().format != VK_FORMAT_R16G16B16A16_SFLOAT)   // (issue 148: float pictures)
         throw std::runtime_error("ParallelGS GPU scanout returned an unexpected pixel format");
 
     static const bool s_sync = []() {
@@ -462,13 +465,17 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     ringScope.reset();
     // Issue 101 A3.3: a picture shown whole goes to the window on the GPU when it takes pictures that way
     const bool gpuPicture = state.gpuHandoff && (picture || output.high_resolution_scanout);
+    // Issue 148 M3: an HDR window takes the float picture as it is (linear light, above paper white kept)
+    const bool floatToWindow = gpuPicture && ps2x::native::Scene::hdrDisplay() &&
+                               shown->get_create_info().format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const VkFormat sharedFormat = floatToWindow ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
     if (gpuPicture)
     {
         state.keepFreeBuffer(std::move(curSlot.buf));
-        if (!curSlot.shared || curSlot.shared->width != width || curSlot.shared->height != height)
+        if (!curSlot.shared || curSlot.shared->width != width || curSlot.shared->height != height || curSlot.shared->format != sharedFormat)
         {
             state.keepFreeShared(std::move(curSlot.shared));
-            curSlot.shared = acquireSharedPicture(device, state, width, height);
+            curSlot.shared = acquireSharedPicture(device, state, width, height, sharedFormat);
             if (!curSlot.shared)
             {
                 std::fprintf(stderr, "[gs:vulkan] no shared picture (%ux%u): the window reads pictures from memory\n", width, height);
@@ -502,6 +509,31 @@ void presentVulkanGs(ParallelGS::GSInterface &gs, Vulkan::Device &device,
     curSlot.fieldTarget = request.fieldTarget;
 
     auto command = device.request_command_buffer();
+    if (shown->get_create_info().format == VK_FORMAT_R16G16B16A16_SFLOAT && !floatToWindow)
+    {
+        // Issue 148: a float picture (linear light): blitted into an RGBA8 sRGB image (clamped, encoded), on as before
+        if (!curSlot.converted || curSlot.converted->get_width() != fullWidth || curSlot.converted->get_height() != fullHeight)   // (one format a run)
+        {
+            Vulkan::ImageCreateInfo info = Vulkan::ImageCreateInfo::immutable_2d_image(
+                fullWidth, fullHeight, ps2x::native::Scene::linearPictures() ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
+            // (sRGB: the blit encodes the picture's linear light as the PS2's display colours; copied on as UNORM bytes)
+            info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
+            info.layout = Vulkan::ImageLayout::General;
+            info.misc = 0;
+            curSlot.converted = device.create_image(info);
+        }
+        command->barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkOffset3D extent = {int32_t(width), int32_t(height), 1};
+        command->blit_image(*curSlot.converted, *shown, {0, 0, 0}, extent, {0, 0, 0}, extent, 0, 0, 0, 0, 1, VK_FILTER_NEAREST);
+        command->barrier(VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        shown = curSlot.converted;
+    }
+    if (floatToWindow)   // issue 148 M3: the renderer's last writes to the picture before the copy
+        command->barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     if (curSlot.shared)
     {
         // The window reads it next on the same queue (issue 103 step 2), after this copy's fence; old contents are not

@@ -536,6 +536,12 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("bloom", text))   // issue 111: off, low, medium, high
         ps2x::native::Scene::setBloom(text == "low" ? 1 : text == "medium" ? 2 : text == "high" ? 3 : 0);
     if (ps2x::settings::loadText("sky", text)) ps2x::native::Scene::setSkyMode(text == "new" ? 1 : 0);   // issue 114: game, new
+    if (ps2x::settings::loadText("lighting", text))   // issue 148: game (default), hdr
+        ps2x::native::Scene::setLighting(text == "hdr" ? 1 : 0);
+    if (ps2x::settings::loadText("hdr_output", text))   // issue 148 M3: auto (default), off
+        ps2x::native::Scene::setHdrOutput(text == "off" ? 0 : 1);
+    if (ps2x::settings::loadText("hdr_brightness", text))   // issue 148: percent, 50..200
+        ps2x::native::Scene::setHdrBrightness(float(std::atoi(text.c_str())) / 100.0f);
     if (ps2x::settings::loadText("sunlight", text))   // issue 145: game, strong (default), very_strong
         ps2x::native::Scene::setSunlight(text == "game" ? 0 : text == "very_strong" ? 2 : 1);
     if (ps2x::settings::loadText("ray_tracing", text)) ps2x::native::Scene::setRayTracing(text == "on");   // issue 116: on, off

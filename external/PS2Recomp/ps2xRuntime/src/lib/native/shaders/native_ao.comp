@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_shader_image_load_formatted : require
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 101 phase 2 (A1: on the high-resolution picture): ambient occlusion over what has been drawn so far
 // this frame (the ground, walls): from each pixel's 3D position (its depth and the game camera) and the surface's
@@ -26,7 +27,7 @@ void smooth_and_apply(ivec2 X)
 	if (own == kNoFactor)
 	{
 		if (viewing && registers.view_step == 1u)
-			imageStore(uColor, X, view_marker(false));
+			picture_store( X, view_marker(false));
 		return;
 	}
 	const float d = view_depth(gs_z(X));
@@ -48,7 +49,7 @@ void smooth_and_apply(ivec2 X)
 		if (registers.view_step != 1u)
 			return;
 		if (registers.view == 1u)
-			imageStore(uColor, X, vec4(ao, ao, ao, 1.0));
+			picture_store( X, vec4(ao, ao, ao, 1.0));
 		else if (registers.view == 5u)
 		{
 			// DW5XL-DEBUG issue 113: the factor only where the depth jumps by more than the radius within 3 pixels,
@@ -60,14 +61,14 @@ void smooth_and_apply(ivec2 X)
 					const float e = view_depth(gs_z(clamp_pixel(X + ivec2(x, y))));
 					if (e > 0.0 && abs(e - d) > registers.ao_radius) { rim = true; break; }
 				}
-			imageStore(uColor, X, rim ? vec4(ao, ao, ao, 1.0) : vec4(0.0, 0.0, 1.0, 1.0));
+			picture_store( X, rim ? vec4(ao, ao, ao, 1.0) : vec4(0.0, 0.0, 1.0, 1.0));
 		}
 		return;
 	}
 	if (ao >= 0.999)
 		return;
-	vec4 c = imageLoad(uColor, X);
-	imageStore(uColor, X, vec4(c.rgb * ao, c.a));
+	vec4 c = picture_load( X);
+	picture_store( X, vec4(c.rgb * ao, c.a));
 }
 
 vec3 position_at(ivec2 X, out bool ok)
@@ -97,7 +98,7 @@ void main()
 	if (!ok)
 	{
 		if (show)
-			imageStore(uColor, X, view_marker(false));
+			picture_store( X, view_marker(false));
 		return;
 	}
 	vec3 X0 = position_at(X - ivec2(1, 0), okx0), X1 = position_at(X + ivec2(1, 0), okx1);
@@ -126,7 +127,7 @@ void main()
 		// the view depth, over the frame's range (counted in step 0)
 		const float lo = uintBitsToFloat(stats.v[kDepthMin]), hi = uintBitsToFloat(stats.v[kDepthMax]);
 		const float g = hi > lo ? clamp((P.z - lo) / (hi - lo), 0.0, 1.0) : 0.0;
-		imageStore(uColor, X, vec4(g, g, g, 1.0));
+		picture_store( X, vec4(g, g, g, 1.0));
 		return;
 	}
 	// the nearer neighbour on each axis (edges of objects would otherwise tilt the normal)
@@ -138,7 +139,7 @@ void main()
 		if (count)
 			atomicAdd(stats.v[kDegenerate], 1u);
 		if (show)
-			imageStore(uColor, X, view_marker(true));
+			picture_store( X, view_marker(true));
 		return;
 	}
 	n = normalize(n);
@@ -151,7 +152,7 @@ void main()
 	}
 	if (show && registers.view == 4u)
 	{
-		imageStore(uColor, X, vec4(n * 0.5 + 0.5, 1.0));
+		picture_store( X, vec4(n * 0.5 + 0.5, 1.0));
 		return;
 	}
 	vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
@@ -196,7 +197,7 @@ void main()
 			atomicAdd(stats.v[kAoPixels], 1u);
 			atomicAdd(stats.v[kAoSum], uint((1.0 - ao) * 10000.0 + 0.5));
 			atomicAdd(stats.v[kAoBins + log_bin(1.0 - ao)], 1u);
-			const vec3 c = imageLoad(uColor, X).rgb;
+			const vec3 c = picture_load( X).rgb;
 			if (changes8(c, c * ao))
 				atomicAdd(stats.v[kAoChanged], 1u);
 		}

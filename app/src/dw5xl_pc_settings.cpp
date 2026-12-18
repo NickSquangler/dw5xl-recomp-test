@@ -597,7 +597,7 @@ namespace {
 std::mutex g_mutex;
 Snapshot g_state;                                  // guarded by g_mutex
 std::atomic<bool> g_open{false};                   // the Options menu's screen is open
-constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 3, 2, 3, 3, 4, 3, 2, 2, 2, 2, 2, 0};   // STAGE GROUND: GAME, FULL (issue 133)   // GROUND DEPTH: ON, OFF (issue 126)   // CAMERA: FREE, FOLLOW (issue 124)   // SPECULAR: ON, OFF, PBR (issue 118)
+constexpr int kValueCount[kRows] = {3, 5, 5, 3, 2, 3, kFovValues, 2, kC1Values, kRunValues, 2, 2, 5, 2, 2, 2, 5, 3, 2, 3, 3, 4, 3, 2, 2, 2, 2, 2, 2, kHdrBrightValues, 2, 0};   // LIGHTING: GAME, HDR; HDR BRIGHTNESS (issue 148)   // STAGE GROUND: GAME, FULL (issue 133)   // GROUND DEPTH: ON, OFF (issue 126)   // CAMERA: FREE, FOLLOW (issue 124)   // SPECULAR: ON, OFF, PBR (issue 118)
 }
 // DW5XL-DEBUG issue 023 3S: PS2X_PCSETTINGS_TRACE=1 logs opening, closing and every navigation input.
 bool trace() { static const bool on = [] { const char *v = std::getenv("PS2X_PCSETTINGS_TRACE"); return v && *v == '1'; }(); return on; }
@@ -628,7 +628,7 @@ bool input(Input in)
     const Snapshot before = s;
     int *value[kRows] = {&s.values.vsync, &s.values.resolution, &s.values.antiAliasing, &s.values.display, &s.values.showFps, &s.values.aspect, &s.values.fov, &s.values.upscaler,
                          &s.values.c1Speed, &s.values.runSpeed, &s.values.newRenderer, &s.values.lighting, &s.values.shadows, &s.values.occlusion, &s.values.bounce, &s.values.world, &s.values.filter, &s.values.specular, &s.values.drawDistance, &s.values.smaa,
-                         &s.values.shadowAngle, &s.values.bloom, &s.values.effectLights, &s.values.sky, &s.values.rayTracing, &s.values.camera, &s.values.parallax, &s.values.stageGround, nullptr};
+                         &s.values.shadowAngle, &s.values.bloom, &s.values.effectLights, &s.values.sky, &s.values.rayTracing, &s.values.camera, &s.values.parallax, &s.values.stageGround, &s.values.hdr, &s.values.hdrBrightness, &s.values.hdrOutput, nullptr};
     const int rows = s.page == PageMenu ? kMenuChoices : pageRows(s.page);
     int *current = s.page == PageMenu ? nullptr : value[kPages[s.page - 1][s.row]];
     const int count = s.page == PageMenu ? 0 : kValueCount[kPages[s.page - 1][s.row]];
@@ -649,7 +649,9 @@ bool input(Input in)
                     : row == RowBounce ? defaults.bounce : row == RowWorld ? defaults.world
                     : row == RowFilter ? defaults.filter : row == RowSpecular ? defaults.specular : row == RowDrawDistance ? defaults.drawDistance
                     : row == RowSmaa ? defaults.smaa : row == RowShadowAngle ? defaults.shadowAngle : row == RowBloom ? defaults.bloom : row == RowEffectLights ? defaults.effectLights : row == RowSky ? defaults.sky
-                    : row == RowRayTracing ? defaults.rayTracing : row == RowCamera ? defaults.camera : row == RowParallax ? defaults.parallax : row == RowStageGround ? defaults.stageGround : defaults.upscaler;
+                    : row == RowRayTracing ? defaults.rayTracing : row == RowCamera ? defaults.camera : row == RowParallax ? defaults.parallax : row == RowStageGround ? defaults.stageGround
+                    : row == RowHdr ? defaults.hdr : row == RowHdrBrightness ? defaults.hdrBrightness
+                    : row == RowHdrOutput ? defaults.hdrOutput : defaults.upscaler;
             s.changed = true;
         }
         break;
@@ -1085,7 +1087,7 @@ const std::array<std::pair<int, const char *>, 30> kWords{{{0, "SETTINGS"}, {1, 
     {25, "ENDING - OTHER"}, {26, "OTHER"}, {27, "OPENING EDIT"}, {28, "VARIATIONS"}, {29, "REPEAT"}, {30, "PLAY"}, {31, "MAP EVENT"}}};
 const char *kLabels[dw5xl::pcsettings::kLabelRows] = {"VSYNC", "RESOLUTION", "ANTI-ALIASING", "DISPLAY", "SHOW FPS", "ASPECT RATIO", "FIELD OF VIEW", "UPSCALER",
                                                      "C1 SPEED", "RUN SPEED", "NEW RENDERER", "SHADING", "SHADOW QUALITY", "OCCLUSION", "BOUNCE LIGHT", "WORLD",
-                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING", "CAMERA", "GROUND", "STAGE GROUND"};
+                                                     "FILTERING", "SPECULAR", "DRAW DISTANCE", "SMOOTHING", "SHADOW ANGLE", "BLOOM", "EFFECT LIGHTS", "SKY", "RAY TRACING", "CAMERA", "GROUND", "STAGE GROUND", "LIGHTING", "HDR BRIGHTNESS", "HDR OUTPUT"};
 const char *kPageLabels[dw5xl::pcsettings::kMenuChoices] = {"GRAPHICS", "DISPLAY", "GAMEPLAY", "RENDERER"};
 const char *kPageHelp[dw5xl::pcsettings::kMenuChoices] = {"How the picture is drawn.", "How the picture is shown on your screen.",
                                                           "How your character plays. Enemies and allies keep the game's speeds.",
@@ -1114,6 +1116,9 @@ const char *kHelp[kRows] = {"ON: no tearing. OFF: least delay, may tear. FAST: n
                             "FREE: the camera stays where you turn it (right stick, mouse); L1 puts it behind you. FOLLOW: it swings behind you.",
                             "Cracks and stones in the ground get real depth, lit by the sun (WORLD, NEW RENDERER).",
                             "FULL: the whole stage's ground from the disc, far and smooth. GAME: the game's own (WORLD, NEW RENDERER).",
+                            "HDR: strong sunlight and sky-lit shade, kept above white and toned to the screen (NEW RENDERER).",
+                            "How bright the game is shown: the HDR lighting, and everything on an HDR screen.",
+                            "AUTO: HDR on screens where Windows HDR is on (brighter sun, deeper colour). OFF: always SDR.",
                             "Restores this page's settings."};
 constexpr uint32_t kSamples[5] = {1, 2, 4, 8, 16};
 const char *const kResolutionNames[5] = {"native", "1080p", "1440p", "4k", "ps2"};   // dw5xl.ini resolution
@@ -1124,6 +1129,9 @@ struct Assets {
     bool tried = false, ok = false;
     Tex label[dw5xl::pcsettings::kLabelRows], pageLabel[dw5xl::pcsettings::kMenuChoices], pageHelp[dw5xl::pcsettings::kMenuChoices], labelDefault, onOff[2][2];   // onOff[ON/OFF][white/yellow]
     Tex percent[dw5xl::pcsettings::kC1Values];        // 100 %..200 %: C1 SPEED and RUN SPEED (yellow)
+    Tex hdrWords[2][2];                               // LIGHTING GAME / HDR, white / yellow (issue 148)
+    Tex autoWord[2];                                  // HDR OUTPUT AUTO, white / yellow (issue 148 M3; OFF: the OFF picture)
+    Tex hdrBright[dw5xl::pcsettings::kHdrBrightValues];   // HDR BRIGHTNESS 50 %..200 % (yellow, issue 148)
     Tex aspect[dw5xl::widescreen::kAspects][2], fov[dw5xl::pcsettings::kFovValues];   // aspect: white / yellow
     Tex word[3][2];                                   // WINDOW / BORDERLESS / FULLSCREEN (exclusive), white / yellow
     Tex fast[2];                                      // VSYNC FAST, white / yellow (A3.5)
@@ -1298,6 +1306,9 @@ void buildAssets()
     for (int i = 0; i < 2; ++i) { const MImage w = word(stageGroundWords[i]); if (!w.w) return fail(stageGroundWords[i]); A.stageGroundWords[i][0] = upload(w); A.stageGroundWords[i][1] = upload(tinted(w, k)); }
     const char *skyWords[2] = {"GAME", "NEW"};   // issue 114
     for (int i = 0; i < 2; ++i) { const MImage w = word(skyWords[i]); if (!w.w) return fail(skyWords[i]); A.skyWords[i][0] = upload(w); A.skyWords[i][1] = upload(tinted(w, k)); }
+    { const MImage w = word("AUTO"); if (!w.w) return fail("AUTO"); A.autoWord[0] = upload(w); A.autoWord[1] = upload(tinted(w, k)); }   // issue 148 M3
+    const char *hdrWords[2] = {"GAME", "HDR"};   // issue 148
+    for (int i = 0; i < 2; ++i) { const MImage w = word(hdrWords[i]); if (!w.w) return fail(hdrWords[i]); A.hdrWords[i][0] = upload(w); A.hdrWords[i][1] = upload(tinted(w, k)); }
     const char *cameraWords[2] = {"FREE", "FOLLOW"};   // issue 124
     for (int i = 0; i < 2; ++i) { const MImage w = word(cameraWords[i]); if (!w.w) return fail(cameraWords[i]); A.cameraWords[i][0] = upload(w); A.cameraWords[i][1] = upload(tinted(w, k)); }
     { const MImage w = word("PBR"); if (!w.w) return fail("PBR"); A.pbrWord[0] = upload(w); A.pbrWord[1] = upload(tinted(w, k)); }   // issue 118
@@ -1328,6 +1339,8 @@ void buildAssets()
     for (int v = 0; v < 3; ++v) { const MImage n = numberText(angle[v]); A.shadowAngle[v][0] = upload(n); A.shadowAngle[v][1] = upload(tinted(n, k)); }
     const char *aspects[dw5xl::widescreen::kAspects] = {"4:3", "16:9", "21:9"};
     for (int v = 0; v < dw5xl::widescreen::kAspects; ++v) { const MImage n = numberText(aspects[v]); A.aspect[v][0] = upload(n); A.aspect[v][1] = upload(tinted(n, k)); }
+    for (int v = 0; v < dw5xl::pcsettings::kHdrBrightValues; ++v)   // issue 148
+        A.hdrBright[v] = upload(tinted(numberText(std::to_string(dw5xl::pcsettings::hdrBrightPercent(v)) + "%"), k));
     for (int v = 0; v < dw5xl::pcsettings::kFovValues; ++v) A.fov[v] = upload(tinted(numberText(std::to_string(80 + v * 5) + "%"), k));
     for (int v = 0; v < dw5xl::pcsettings::kC1Values; ++v)
         A.percent[v] = upload(tinted(numberText(std::to_string(dw5xl::pcsettings::speedPercent(v)) + "%"), k));
@@ -1599,6 +1612,12 @@ void applyChanges(const dw5xl::pcsettings::Snapshot &s)
     ps2x::settings::saveText("effect_lights", s.values.effectLights == 2 ? "new_fire" : s.values.effectLights == 1 ? "on" : "off");
     ps2x::native::Scene::setSkyMode(s.values.sky);   // issue 114: GAME, NEW
     ps2x::settings::saveText("sky", s.values.sky == 1 ? "new" : "game");
+    ps2x::native::Scene::setLighting(s.values.hdr);   // issue 148: LIGHTING GAME / HDR, HDR BRIGHTNESS
+    ps2x::settings::saveText("lighting", s.values.hdr == 1 ? "hdr" : "game");
+    ps2x::native::Scene::setHdrBrightness(float(dw5xl::pcsettings::hdrBrightPercent(s.values.hdrBrightness)) / 100.0f);
+    ps2x::native::Scene::setHdrOutput(s.values.hdrOutput == 0 ? 1 : 0);   // issue 148 M3: AUTO, OFF
+    ps2x::settings::saveText("hdr_output", s.values.hdrOutput == 0 ? "auto" : "off");
+    ps2x::settings::saveText("hdr_brightness", std::to_string(dw5xl::pcsettings::hdrBrightPercent(s.values.hdrBrightness)));
     {   // issue 124: CAMERA FREE / FOLLOW (saved as camera_mode)
         dw5xl::camera::Settings cs = dw5xl::camera::settings();
         if (cs.free != (s.values.camera == 0)) { cs.free = s.values.camera == 0; dw5xl::camera::setSettings(cs); }
@@ -1689,6 +1708,9 @@ void drawOverlay()
         v.bloom = ps2x::native::Scene::bloom();   // issue 111
         v.effectLights = ps2x::native::Scene::fireLook() == 1 ? 2 : ps2x::native::Scene::effectLights() ? 1 : 0;   // issue 112
         v.sky = ps2x::native::Scene::skyMode();   // issue 114
+        v.hdr = ps2x::native::Scene::lighting();   // issue 148
+        v.hdrOutput = ps2x::native::Scene::hdrOutput() == 1 ? 0 : 1;   // issue 148 M3
+        v.hdrBrightness = std::clamp(int(std::lround(ps2x::native::Scene::hdrBrightness() * 10.0f)) - 5, 0, kHdrBrightValues - 1);
         v.rayTracing = ps2x::native::Scene::rayTracing() ? 0 : 1;   // issue 116
         v.camera = dw5xl::camera::settings().free ? 0 : 1;   // issue 124
         v.parallax = ps2x::native::Scene::groundModern() ? 1 : 0;   // issue 131: GAME / MODERN
@@ -1774,7 +1796,7 @@ void drawOverlay()
     int labelW = 0; for (const Tex &t : A.label) labelW = std::max(labelW, t.w);
     const float valueX = std::max(184.0f, 24.0f - 4.0f + float(labelW) + 14.0f);
     const int values[dw5xl::pcsettings::kLabelRows] = {s.values.vsync, s.values.resolution, s.values.antiAliasing, s.values.display, s.values.showFps, s.values.aspect,
-                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle, s.values.bloom, s.values.effectLights, s.values.sky, s.values.rayTracing, s.values.camera, s.values.parallax, s.values.stageGround};
+                                                        s.values.fov, s.values.upscaler, s.values.c1Speed, s.values.runSpeed, s.values.newRenderer, s.values.lighting, s.values.shadows, s.values.occlusion, s.values.bounce, s.values.world, s.values.filter, s.values.specular, s.values.drawDistance, s.values.smaa, s.values.shadowAngle, s.values.bloom, s.values.effectLights, s.values.sky, s.values.rayTracing, s.values.camera, s.values.parallax, s.values.stageGround, s.values.hdr, s.values.hdrBrightness, s.values.hdrOutput};
     for (int i = 0; i < shownRows; ++i) {
         const Row r = rows[i];
         const float y = 100.0f + pitch * screenRow(i);
@@ -1784,14 +1806,15 @@ void drawOverlay()
                               ((r == RowSmaa || r == RowBloom || r == RowEffectLights || r == RowSky || r == RowRayTracing) && s.values.newRenderer != 0) ||   // SMAA, BLOOM: the new renderer's
                               (r == RowRayTracing && !ps2x::native::Scene::rayTracingSupported()) ||
                               (r == RowParallax && (s.values.newRenderer != 0 || s.values.world != 0)) ||
-                              (r == RowStageGround && (s.values.newRenderer != 0 || s.values.world != 0));   // issue 133: needs WORLD   // issue 126: needs WORLD   // issue 116: a GPU without ray tracing
+                              (r == RowStageGround && (s.values.newRenderer != 0 || s.values.world != 0)) ||
+                              (r == RowHdrBrightness && s.values.hdr == 0 && !ps2x::native::Scene::hdrDisplay());   // on an HDR screen it sets paper white   // issue 148: HDR BRIGHTNESS acts with LIGHTING HDR   // issue 133: needs WORLD   // issue 126: needs WORLD   // issue 116: a GPU without ray tracing
         const ImU32 labelTint = inactive ? IM_COL32(96, 96, 96, 255) : i == s.row ? IM_COL32_WHITE : IM_COL32(160, 160, 160, 255);
         if (r == RowDefault) { image(dl, m, A.labelDefault, 24, y, float(A.labelDefault.w), 28, labelTint); separator(dl, mPage, y + 27 * kRowText, 136, 184); continue; }
         image(dl, m, A.label[r], 24 - 4, y, float(A.label[r].w), 28, labelTint);
         separator(dl, mPage, y + 27 * kRowText, 448, 496);
         float x = valueX;
-        if (r == RowFov || r == RowC1Speed || r == RowRunSpeed) {      // one value at a time
-            const Tex &t = r == RowFov ? A.fov[values[r]] : A.percent[values[r]];
+        if (r == RowFov || r == RowC1Speed || r == RowRunSpeed || r == RowHdrBrightness) {      // one value at a time
+            const Tex &t = r == RowFov ? A.fov[values[r]] : r == RowHdrBrightness ? A.hdrBright[values[r]] : A.percent[values[r]];
             image(dl, m, t, x, y + 4, 12.0f * float(t.w) / 16.0f, 20);
             continue;
         }
@@ -1815,6 +1838,12 @@ void drawOverlay()
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowStageGround) {                 // issue 133: GAME / FULL, built words
                 const Tex &t = A.stageGroundWords[v][cur];
+                image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
+            } else if (r == RowHdrOutput) {                   // issue 148 M3: AUTO (a built word) / OFF (the OFF picture)
+                if (v == 0) { const Tex &t = A.autoWord[cur]; image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12; }
+                else { const Tex &t = A.onOff[1][cur]; image(dl, m, t, x, y, float(t.w), 28); x += float(t.w) + 12; }
+            } else if (r == RowHdr) {                         // issue 148: GAME / HDR, built words
+                const Tex &t = A.hdrWords[v][cur];
                 image(dl, m, t, x - 4, y, float(t.w), 28); x += float(t.w) - 8 + 12;
             } else if (r == RowSky || r == RowCamera) {       // issue 114: GAME / NEW; issue 124: FREE / FOLLOW (built words)
                 const Tex &t = r == RowSky ? A.skyWords[v][cur] : A.cameraWords[v][cur];

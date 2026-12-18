@@ -66,9 +66,26 @@ struct DrawPush
     float sunGain;        // issue 145 (SUNLIGHT): the sun part's gain (1 GAME)
     uint32_t sun;         // bit 31 record each lit pixel's sun share for the traced shadows, bits 0-22 the frame
     uint32_t sunBase;     // where those records start in the records buffer (uvec4s)
-    uint32_t sunPad;
+    uint32_t picFlags;    // issue 148: bit 0 the pictures hold linear light, bit 1 LIGHTING HDR
+    float hdrSun[4];      // issue 148 (LIGHTING HDR): the sun part's and the shade part's colour scales
+    float hdrSky[4];
 };
-static_assert(sizeof(DrawPush) == 48, "DrawPush must match native_draw.vert/.frag");
+// Issue 148: LIGHTING HDR's scales (linear light): the sun warm and strong, the shade lit by a bluish sky
+// (DW5XL-DEBUG PS2X_HDR_SUN / PS2X_HDR_SKY multiply them, PS2X_HDR_EXPOSURE the tonemap's exposure)
+void hdrScales(DrawPush &push)
+{
+    static const float sun = [] { const char *e = std::getenv("PS2X_HDR_SUN"); return e ? float(std::atof(e)) : 2.4f; }();
+    static const float sky = [] { const char *e = std::getenv("PS2X_HDR_SKY"); return e ? float(std::atof(e)) : 0.8f; }();
+    const bool hdr = ps2x::native::Scene::hdrLighting();
+    if (hdr) push.picFlags |= 2u;
+    const float sunTint[3] = {1.0f, 0.96f, 0.88f}, skyTint[3] = {0.80f, 0.93f, 1.18f};
+    for (int k = 0; k < 3; ++k)
+    {
+        push.hdrSun[k] = sun * sunTint[k];
+        push.hdrSky[k] = sky * skyTint[k];
+    }
+}
+static_assert(sizeof(DrawPush) == 80, "DrawPush must match native_draw.vert/.frag");
 
 // The load/store shaders' push constants (native_common.h Registers).
 struct VramPush
@@ -143,6 +160,40 @@ ResourceLayout objectsLayout()
     return l;
 }
 
+// Issue 148: the picture format (RGBA16F with float pictures, else RGBA8)
+// Issue 148: the effect passes' specialization constant 0 (kLinearPicture): float pictures hold linear light
+Vulkan::ResourceLayout withPictureConstant(Vulkan::ResourceLayout l)
+{
+    l.spec_constant_mask |= 1u;
+    return l;
+}
+void pictureConstants(Vulkan::CommandBuffer &cmd)
+{
+    cmd.set_specialization_constant_mask(1u);
+    cmd.set_specialization_constant(0, ps2x::native::Scene::pictureMode());
+}
+VkFormat pictureFormat()
+{
+    return ps2x::native::Scene::floatPictures() ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+}
+// Issue 148: native_picture_words.comp (a float picture to and from the PS2's colour words in the scratch plane)
+struct WordsPush
+{
+    uint32_t size[2];
+    uint32_t toPicture;
+    uint32_t linear;   // the picture holds linear light
+};
+ResourceLayout wordsLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_image_mask = 1u;
+    l.sets[0].fp_mask = 1u;
+    l.sets[0].storage_buffer_mask = 2u;
+    l.sets[0].meta[0].array_size = 1;
+    l.sets[0].meta[1].array_size = 1;
+    l.push_constant_size = sizeof(WordsPush);
+    return l;
+}
 ResourceLayout computeLayout()
 {
     ResourceLayout l{};
@@ -558,6 +609,7 @@ struct SkyPhotoFile
 struct NativeRenderer::Impl
 {
     Device &device;
+    Program *words = nullptr, *tonemapProgram = nullptr;   // issue 148
     Program *load = nullptr, *store = nullptr, *draw = nullptr, *shadowDraw = nullptr, *shadowApply = nullptr, *ao = nullptr, *gi = nullptr, *lights = nullptr, *sky = nullptr, *sunFx = nullptr;
     Program *skyBake = nullptr;   // issue 121: the battle's sky panorama (native_sky_bake.comp)
     ImageHandle skyPano;          // issue 121: 4096 x 1024 rgba16f, the upper half of the sky (made on first use)
@@ -953,7 +1005,7 @@ struct NativeRenderer::Impl
         ImageCreateInfo info{};
         info.width = s.W;
         info.height = s.H;
-        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.format = pictureFormat();   // issue 148
         info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
         info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -979,6 +1031,42 @@ struct NativeRenderer::Impl
         return vp;
     }
     float depthCam[2] = {0.0f, 0.0f};   // issue 142: the last decoded mesh's za, zb (its layer's camera); zb 0: none yet
+    // Issue 148 (LIGHTING HDR): AgX over the picture (native_tonemap.comp)
+    void tonemap(CommandBuffer &cmd, Surface &s)
+    {
+        static const float exposure = [] { const char *e = std::getenv("PS2X_HDR_EXPOSURE"); return e ? float(std::atof(e)) : 1.0f; }();
+        // HDR BRIGHTNESS: the exposure on an SDR window; an HDR window's paper white instead (issue 148 M3)
+        const float white = native::Scene::hdrHeadroom();
+        static const float s_knee = [] { const char *e = std::getenv("PS2X_HDR_KNEE"); return e ? std::max(float(std::atof(e)), 0.02f) : 0.25f; }();   // DW5XL-DEBUG
+        static const float s_from = [] { const char *e = std::getenv("PS2X_HDR_LIFT_FROM"); return e ? std::max(float(std::atof(e)), 0.0f) : 0.5f; }();   // DW5XL-DEBUG
+        struct { uint32_t size[2]; float exposure; uint32_t linear; float white, scale, from; } tp{
+            {s.W, s.H}, exposure * (white > 1.001f ? 1.0f : native::Scene::hdrBrightness()), native::Scene::linearPictures() ? 1u : 0u,
+            white, s_knee, s_from};
+        barrierAll(cmd);
+        cmd.set_program(tonemapProgram);
+        cmd.enable_subgroup_size_control(false);
+        cmd.set_subgroup_size_log2(false, 0, 0);
+        cmd.set_specialization_constant_mask(0);
+        cmd.set_storage_texture(0, 0, s.color->get_view());
+        cmd.push_constants(&tp, 0, sizeof(tp));
+        cmd.dispatch((s.W + 7u) / 8u, (s.H + 7u) / 8u, 1u);
+        barrierAll(cmd);
+    }
+    // Issue 148: a float picture to (toPicture) or from the colour words at the start of the scratch buffer
+    void pictureWords(CommandBuffer &cmd, Surface &s, bool toPicture)
+    {
+        WordsPush wp{};
+        wp.size[0] = s.W; wp.size[1] = s.H;
+        wp.toPicture = toPicture ? 1u : 0u;
+        wp.linear = native::Scene::linearPictures() ? 1u : 0u;
+        cmd.set_program(words);
+        cmd.enable_subgroup_size_control(false);
+        cmd.set_storage_texture(0, 0, s.color->get_view());
+        cmd.set_storage_buffer(0, 1, *scratch);
+        cmd.push_constants(&wp, 0, sizeof(wp));
+        cmd.dispatch((s.W + 7u) / 8u, (s.H + 7u) / 8u, 1u);
+        barrierAll(cmd);
+    }
     // VRAM -> the picture (each high-resolution pixel takes the sample nearest to it)
     void loadSurface(CommandBuffer &cmd, const ParallelGS::GSInterface::NativePass &pass, Surface &s)
     {
@@ -994,7 +1082,10 @@ struct NativeRenderer::Impl
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {s.W, s.H, 1};
-        cmd.copy_buffer_to_image(*s.color, *scratch, 1, &copy);
+        if (native::Scene::floatPictures())
+            pictureWords(cmd, s, true);   // issue 148
+        else
+            cmd.copy_buffer_to_image(*s.color, *scratch, 1, &copy);
         copy.bufferOffset = plane;
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         cmd.copy_buffer_to_image(*s.depth, *scratch, 1, &copy);
@@ -1016,7 +1107,10 @@ struct NativeRenderer::Impl
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {s.W, s.H, 1};
-        cmd.copy_image_to_buffer(*scratch, *s.color, 1, &copy);
+        if (native::Scene::floatPictures())
+            pictureWords(cmd, s, false);   // issue 148
+        else
+            cmd.copy_image_to_buffer(*scratch, *s.color, 1, &copy);
         copy.bufferOffset = plane;
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         cmd.copy_image_to_buffer(*scratch, *s.depth, 1, &copy);
@@ -1093,6 +1187,16 @@ struct NativeRenderer::Impl
         const ResourceLayout cl = computeLayout(), vl = vertexLayout(), fl = fragmentLayout();
         load = device.request_program(device.request_shader(k_native_load_comp, sizeof(k_native_load_comp), &cl));
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
+        const ResourceLayout wl = wordsLayout();
+        words = device.request_program(device.request_shader(k_native_picture_words_comp, sizeof(k_native_picture_words_comp), &wl));
+        {
+            ResourceLayout tl{};
+            tl.sets[0].storage_image_mask = 1u;
+            tl.sets[0].fp_mask = 1u;
+            tl.sets[0].meta[0].array_size = 1;
+            tl.push_constant_size = 28;
+            tonemapProgram = device.request_program(device.request_shader(k_native_tonemap_comp, sizeof(k_native_tonemap_comp), &tl));
+        }
         const ResourceLayout dl = decodeLayout();
         texDecode = device.request_program(device.request_shader(k_native_texdecode_comp, sizeof(k_native_texdecode_comp), &dl));
         ResourceLayout gl{};   // issue 138: jobs, output vertices, output indices
@@ -1108,10 +1212,12 @@ struct NativeRenderer::Impl
         objects = device.request_program(device.request_shader(k_native_objects_comp, sizeof(k_native_objects_comp), &ol));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
-        const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
+        // issue 148: hand-written layouts carry no reflection, so the picture's constant 0 (linear light) is named
+        // here, else Granite leaves it at the shader's default
+        const ResourceLayout el = withPictureConstant(effectsLayout()), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
         ao = device.request_program(device.request_shader(k_native_ao_comp, sizeof(k_native_ao_comp), &el));
         gi = device.request_program(device.request_shader(k_native_gi_comp, sizeof(k_native_gi_comp), &el));
-        const ResourceLayout ll = lightsLayout();   // issue 118: with the shiny pixels' records
+        const ResourceLayout ll = withPictureConstant(lightsLayout());   // issue 118: with the shiny pixels' records
         lights = device.request_program(device.request_shader(k_native_lights_comp, sizeof(k_native_lights_comp), &ll));   // issue 112
         sky = device.request_program(device.request_shader(k_native_sky_comp, sizeof(k_native_sky_comp), &el));   // issue 114
         sunFx = device.request_program(device.request_shader(k_native_sunfx_comp, sizeof(k_native_sunfx_comp), &el));
@@ -1125,9 +1231,9 @@ struct NativeRenderer::Impl
                         f.vk12_features.bufferDeviceAddress;
             if (rtCapable)
             {
-                const ResourceLayout rl = rtLayout();
+                const ResourceLayout rl = withPictureConstant(rtLayout());
                 rt = device.request_program(device.request_shader(k_native_rt_comp, sizeof(k_native_rt_comp), &rl));
-                const ResourceLayout rll = lightsRtLayout();   // issue 122
+                const ResourceLayout rll = withPictureConstant(lightsRtLayout());   // issue 122
                 lightsRt = device.request_program(device.request_shader(k_native_lights_rt_comp, sizeof(k_native_lights_rt_comp), &rll));
                 rtCapable = rt && lightsRt;
             }
@@ -1305,7 +1411,7 @@ struct NativeRenderer::Impl
         }
         if (!pipeColor)
         {
-            ImageCreateInfo info = ImageCreateInfo::render_target(1, 1, VK_FORMAT_R8G8B8A8_UNORM);
+            ImageCreateInfo info = ImageCreateInfo::render_target(1, 1, pictureFormat());   // issue 148: as the pictures
             info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
             info.layout = ImageLayout::General;
             pipeColor = device.create_image(info);
@@ -5114,7 +5220,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.set_program(program);
         cmd.enable_subgroup_size_control(false);
         cmd.set_subgroup_size_log2(false, 0, 0);
-        cmd.set_specialization_constant_mask(0);
+        pictureConstants(cmd);   // issue 148
         cmd.set_storage_texture(0, 0, s.color->get_view());
         cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
         std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
@@ -5162,7 +5268,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
         cmd.set_program(program);
         cmd.enable_subgroup_size_control(false);
         cmd.set_subgroup_size_log2(false, 0, 0);
-        cmd.set_specialization_constant_mask(0);
+        pictureConstants(cmd);   // issue 148
         cmd.set_storage_texture(0, 0, s.color->get_view());
         cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
         std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
@@ -5213,7 +5319,8 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
                          m_rtVerts.size() / 12u, m_rtPrevVerts.size() / 12u, m_rtStates.size());
         // issue 145: 0x800 = the lit pixels' sun shares are recorded: the shadow takes the sun part only
         const uint32_t rays = (denoise ? 0x401u : uint32_t(std::clamp(native::Scene::shadowQuality(), 1, 4))) |
-                              (s_view ? 0x100u : 0u) | (native::Scene::sunlightGain() > 1.0f ? 0x800u : 0u);
+                              (s_view ? 0x100u : 0u) | (native::Scene::sunlightGain() > 1.0f || native::Scene::hdrLighting() ? 0x800u : 0u) |
+                              (native::Scene::hdrLighting() ? 0x4000u : 0u);   // issue 148: the sun part in linear light
         rtPass(impl.rt, 0u, rays, sp);
         if (denoise)
         {
@@ -5815,6 +5922,11 @@ void NativeRenderer::runSky(void *command, void *surface)
         }
         p[34] = st.bakeDone ? std::clamp(float(int64_t(field - st.bakeDoneField)) / 30.0f, 0.0f, 1.0f) : 0.0f;   // fades in over 0.5 s
         p[35] = float(st.bakeLook);
+        // issue 148 M3 (LIGHTING HDR): the sky's and the sun disc's scene light (DW5XL-DEBUG PS2X_HDR_SKY_GAIN, PS2X_HDR_DISC_GAIN)
+        static const float s_skyGain = [] { const char *e = std::getenv("PS2X_HDR_SKY_GAIN"); return e ? float(std::atof(e)) : 1.4f; }();
+        static const float s_discGain = [] { const char *e = std::getenv("PS2X_HDR_DISC_GAIN"); return e ? float(std::atof(e)) : 6.0f; }();
+        p[37] = s_skyGain;
+        p[38] = s_discGain;
         // issue 144: the photo keeps its own moon (the night photo): no disc of ours over it
         p[36] = (st.bakeDone && st.bakePhoto[0] > 0.5f && (impl.skyPhotoInfo.flags & 2u)) ? 1.0f : 0.0f;
     }
@@ -5863,7 +5975,7 @@ void NativeRenderer::runSky(void *command, void *surface)
     cmd.set_program(impl.sky);
     cmd.enable_subgroup_size_control(false);
     cmd.set_subgroup_size_log2(false, 0, 0);
-    cmd.set_specialization_constant_mask(0);
+    pictureConstants(cmd);   // issue 148
     cmd.set_storage_texture(0, 0, s.color->get_view());
     cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
     std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(block)), &block, sizeof(block));
@@ -6007,7 +6119,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             cmd.set_program(program);
             cmd.enable_subgroup_size_control(false);
             cmd.set_subgroup_size_log2(false, 0, 0);
-            cmd.set_specialization_constant_mask(0);
+            pictureConstants(cmd);   // issue 148 (the shadow pass reads and writes the picture)
         };
         finishCascades();   // issue 109 step 6: the helper's cascades (waits only if it has not finished)
         ShadowBlock block{};
@@ -6071,6 +6183,12 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // issue 105 (A2): the HUD's group: occlusion and bounce light over the finished 3D scene first
         if (m_fx.atGroupStart && t.fbp == m_fx.fbp && t.fbw == m_fx.fbw && t.fpsm == m_fx.fpsm)
             runEffects(&pass, &s, gpuTimes() ? &marks : nullptr);
+        // issue 148 (LIGHTING HDR): the finished 3D scene tonemapped (AgX) before the HUD draws over it
+        if (m_sceneDoneFbp == t.fbp && native::Scene::hdrLighting())
+        {
+            impl.tonemap(cmd, s);
+            ++native::counters().hdrTonemaps;
+        }
         if (ground && cascades)
         {
             // issue 106: the cascades' maps, then the ground against them
@@ -6164,7 +6282,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             {
                 if (!s.shown || s.shown->get_width() != src->W || s.shown->get_height() != src->H)
                 {
-                    ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(src->W, src->H, VK_FORMAT_R8G8B8A8_UNORM);
+                    ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(src->W, src->H, pictureFormat());   // issue 148
                     info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
                     info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
                     info.layout = ImageLayout::General;
@@ -6323,8 +6441,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         // issue 116: shine-mapped draws record their pixels when the reflections are traced
         // (issue 145: then the lit pixels' sun shares, two in 16 bytes)
         impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u + (VkDeviceSize(s.W) * s.H + 1u) / 2u * 16u);
-        const float sunGain = native::Scene::sunlightGain();
-        const uint32_t sunBits = sunGain > 1.0f && impl.rtCapable && native::Scene::rayTraced(native::Scene::RtShadows)
+        const bool hdrLit = native::Scene::hdrLighting();   // issue 148: also records the sun shares
+        const float sunGain = hdrLit ? 1.0f : native::Scene::sunlightGain();
+        const uint32_t sunBits = (sunGain > 1.0f || hdrLit) && impl.rtCapable && native::Scene::rayTraced(native::Scene::RtShadows)
                                      ? 0x80000000u | (uint32_t(m_frameSeq) & 0x7FFFFFu) : 0u;
         // (issue 118: also for SPECULAR PBR, whose effect lights take their highlights from the records)
         const uint32_t reflectBits = native::Scene::specular() && ((impl.rtCapable && native::Scene::rayTraced(native::Scene::RtReflections)) ||
@@ -6456,6 +6575,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 push.sunGain = sunGain;   // issue 145
                 push.sun = sunBits;
                 push.sunBase = s.W * s.H;
+                push.picFlags = native::Scene::linearPictures() ? 1u : 0u;   // issue 148
+                hdrScales(push);
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
                 const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));
@@ -6552,6 +6673,8 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 push.scale[0] = 2.0f / float(pw);
                 push.scale[1] = 2.0f / float(ph);
                 push.vramWords = pass.vram_size / 4u;
+                push.picFlags = native::Scene::linearPictures() ? 1u : 0u;   // issue 148 (the layer in linear light too)
+                hdrScales(push);
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 cmd.set_scissor({{X0, Y0}, {uint32_t(X1 - X0), uint32_t(Y1 - Y0)}});
                 const UiLayerBlend lb = uiLayerBlend(d.blend.blend, d.blend.src, d.blend.dst, d.blend.op);

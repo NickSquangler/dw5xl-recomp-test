@@ -50,7 +50,7 @@ layout(set = 1, binding = 14, rgba16f) uniform writeonly image2D o0;            
 layout(set = 1, binding = 15, r16f) uniform writeonly image2D o1;               // 1, 2, 3: the variance
 layout(set = 1, binding = 16, r16f) uniform writeonly image2D o2;               // 1: the sample count
 layout(set = 1, binding = 17, rgba16f) uniform writeonly image2D o3;            // 1: the average per tile
-layout(set = 1, binding = 18, rgba8) uniform writeonly image2D o4;              // 0: the surface
+layout(set = 1, binding = 18) uniform writeonly image2D o4;                // 0: the surface
 layout(set = 1, binding = 19, r32f) uniform writeonly image2D o5;               // 0: the depth
 layout(std140, set = 1, binding = 20) uniform Params
 {

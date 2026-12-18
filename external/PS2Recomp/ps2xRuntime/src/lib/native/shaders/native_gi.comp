@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_shader_image_load_formatted : require
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 101 phase 2 (A1: on the high-resolution picture): screen-space global illumination (one bounce)
 // over what has been drawn so far this frame: each pixel gathers the colour of the nearby surfaces it faces (positions
@@ -31,15 +32,15 @@ void main()
 			{
 				const vec4 kept = unpackUnorm4x8(scratch.data[linear]);
 				const uint state = uint(kept.a * 255.0 + 0.5);
-				imageStore(uColor, X, state == 3u ? vec4(kept.rgb, 1.0) : view_marker(state == 2u));
+				picture_store( X, state == 3u ? vec4(kept.rgb, 1.0) : view_marker(state == 2u));
 			}
 			return;
 		}
 		vec3 bounce = unpackUnorm4x8(scratch.data[linear]).rgb;
 		if (all(lessThan(bounce, vec3(1.0 / 255.0))))
 			return;
-		vec4 c = imageLoad(uColor, X);
-		imageStore(uColor, X, vec4(min(c.rgb + bounce * c.rgb * 2.0, vec3(1.0)), c.a));   // tinted by its own colour
+		vec4 c = picture_load( X);
+		picture_store( X, vec4(picture_cap(c.rgb + bounce * c.rgb * 2.0), c.a));   // tinted by its own colour
 		return;
 	}
 
@@ -87,7 +88,7 @@ void main()
 		float facing = max(dot(n, v), 0.0);   // the other surface lies in front of this one
 		facingCount += facing > 0.0 ? 1u : 0u;
 		float falloff = 1.0 - smoothstep(0.0, registers.gi_radius * 1.5, dist);
-		gathered += imageLoad(uColor, clamp_pixel(q)).rgb * facing * falloff;
+		gathered += picture_load( clamp_pixel(q)).rgb * facing * falloff;
 	}
 	vec3 bounce = gathered / float(kCount) * registers.gi_strength;
 	if (viewing)
@@ -109,7 +110,7 @@ void main()
 		if (!all(lessThan(kept, vec3(1.0 / 255.0))))
 		{
 			atomicAdd(stats.v[kGiVisible], 1u);
-			const vec3 c = imageLoad(uColor, X).rgb;
+			const vec3 c = picture_load( X).rgb;
 			if (changes8(c, min(c + kept * c * 2.0, vec3(1.0))))
 				atomicAdd(stats.v[kGiChanged], 1u);
 		}

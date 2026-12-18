@@ -226,6 +226,42 @@ namespace ps2x::native
     namespace { std::atomic<int> g_sunlight{1}; }   // issue 145: STRONG by default (owner 2026-12-18)
     int Scene::sunlight() { return g_sunlight.load(std::memory_order_relaxed); }
     void Scene::setSunlight(int mode) { g_sunlight.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
+    bool Scene::floatPictures()
+    {
+        static const bool s_on = [] { const char *e = std::getenv("PS2X_FLOAT_PICTURES"); return !(e && *e == '0'); }();
+        return s_on;
+    }
+    bool Scene::linearPictures()
+    {
+        static const bool s_on = [] { const char *e = std::getenv("PS2X_LINEAR_PICTURES"); return floatPictures() && !(e && *e == '0'); }();
+        return s_on;
+    }
+    namespace { std::atomic<int> g_lighting{0}; }   // issue 148: GAME until the owner's check
+    int Scene::lighting()
+    {
+        static const int s_env = [] { const char *e = std::getenv("PS2X_LIGHTING"); return !e ? -1 : std::strcmp(e, "hdr") == 0 ? 1 : 0; }();
+        return s_env >= 0 ? s_env : g_lighting.load(std::memory_order_relaxed);
+    }
+    void Scene::setLighting(int mode) { g_lighting.store(std::clamp(mode, 0, 1), std::memory_order_relaxed); }
+    namespace { std::atomic<float> g_hdrBrightness{1.0f}; }
+    float Scene::hdrBrightness() { return g_hdrBrightness.load(std::memory_order_relaxed); }
+    void Scene::setHdrBrightness(float k) { g_hdrBrightness.store(std::clamp(k, 0.5f, 2.0f), std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_hdrOutput{1}; std::atomic<bool> g_hdrDisplay{false}; std::atomic<float> g_hdrHeadroom{1.0f}; }
+    int Scene::hdrOutput()
+    {
+        // DW5XL-DEBUG PS2X_HDR_OUTPUT=0|1 wins over the setting
+        static const int s_env = [] { const char *e = std::getenv("PS2X_HDR_OUTPUT"); return e && *e ? (*e == '0' ? 0 : 1) : -1; }();
+        return s_env >= 0 ? s_env : g_hdrOutput.load(std::memory_order_relaxed);
+    }
+    void Scene::setHdrOutput(int mode) { g_hdrOutput.store(std::clamp(mode, 0, 1), std::memory_order_relaxed); }
+    void Scene::setHdrDisplay(bool on, float headroom)
+    {
+        g_hdrHeadroom.store(std::max(headroom, 1.0f), std::memory_order_relaxed);
+        g_hdrDisplay.store(on, std::memory_order_relaxed);
+    }
+    bool Scene::hdrDisplay() { return g_hdrDisplay.load(std::memory_order_relaxed) && floatPictures(); }
+    float Scene::hdrHeadroom() { return hdrDisplay() ? g_hdrHeadroom.load(std::memory_order_relaxed) : 1.0f; }
+    bool Scene::hdrLighting() { return lighting() == 1 && floatPictures(); }
     float Scene::sunlightGain()
     {
         static const float s_env = [] { const char *e = std::getenv("PS2X_SUN_GAIN"); return e ? float(std::atof(e)) : 0.0f; }();   // DW5XL-DEBUG

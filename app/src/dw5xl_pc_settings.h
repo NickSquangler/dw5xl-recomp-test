@@ -19,19 +19,21 @@ namespace dw5xl::pcsettings {
 // needs NEW RENDERER), DEFAULT (its page only). Values are indices into those lists.
 enum Row { RowVsync, RowScale, RowAntiAliasing, RowDisplay, RowShowFps, RowAspect, RowFov, RowUpscaler, RowC1Speed, RowRunSpeed,
            RowNewRenderer, RowLighting, RowShadows, RowOcclusion, RowBounce, RowWorld, RowFilter, RowSpecular, RowDrawDistance, RowSmaa,
-           RowShadowAngle, RowBloom, RowEffectLights, RowSky, RowRayTracing, RowCamera, RowParallax, RowStageGround, RowDefault };   // STAGE GROUND (issue 133): GAME, FULL   // GROUND DEPTH (issue 126): ON, OFF   // CAMERA (issue 124): FREE, FOLLOW   // EFFECT LIGHTS (issue 112): OFF, LIGHTS, NEW FIRE
+           RowShadowAngle, RowBloom, RowEffectLights, RowSky, RowRayTracing, RowCamera, RowParallax, RowStageGround, RowHdr, RowHdrBrightness, RowHdrOutput, RowDefault };   // STAGE GROUND (issue 133): GAME, FULL   // GROUND DEPTH (issue 126): ON, OFF   // CAMERA (issue 124): FREE, FOLLOW   // EFFECT LIGHTS (issue 112): OFF, LIGHTS, NEW FIRE
    // RAY TRACING (issue 116): ON, OFF (shadows, occlusion, bounce light and the effect lights' shadows traced; needs a GPU with ray tracing)
    // SKY (issue 114): GAME, NEW (a moving sky with clouds, sun or moon, light shafts and a lens flare)
    // SHADOW ANGLE (issue 110 step 2): GAME, 45, 60 (degrees); BLOOM (issue 111): OFF, LOW, MEDIUM, HIGH
 constexpr int kRows = RowDefault + 1, kLabelRows = RowDefault, kFovValues = 11, kFovDefault = 4;
+constexpr int kHdrBrightValues = 16, kHdrBrightDefault = 5;   // issue 148: HDR BRIGHTNESS 50 %..200 % in 10 % steps, 100 %
+inline int hdrBrightPercent(int index) { return 50 + index * 10; }
 constexpr int kC1Values = 21, kC1Default = 5, kRunValues = 11, kRunDefault = 4;   // 125 %, 120 %
 inline int speedPercent(int index) { return 100 + index * 5; }
 enum Page { PageMenu, PageGraphics, PageDisplay, PageGameplay, PageRenderer };
 constexpr int kPageRows = 12, kMenuChoices = 4;
 // A page lists its rows up to DEFAULT; the rest repeats DEFAULT and is not shown.
 // RENDERER: the fork's native renderer (issue 101)
-constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowSmaa, RowBloom, RowSky, RowFilter, RowFov, RowDrawDistance, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},   // ANTI-ALIASING (the old renderer's super-sampling) is no row (owner 2026-12-18)   // UPSCALER too (owner 2026-12-17)   // owner 2026-12-17: GROUND and STAGE GROUND are no rows any more (dw5xl.ini ground= / stage_ground= still read)
-                                                 {RowDisplay, RowAspect, RowVsync, RowShowFps, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
+constexpr Row kPages[kMenuChoices][kPageRows] = {{RowScale, RowSmaa, RowBloom, RowSky, RowHdr, RowHdrBrightness, RowFilter, RowFov, RowDrawDistance, RowDefault, RowDefault, RowDefault},   // LIGHTING, HDR BRIGHTNESS (issue 148)   // ANTI-ALIASING (the old renderer's super-sampling) is no row (owner 2026-12-18)   // UPSCALER too (owner 2026-12-17)   // owner 2026-12-17: GROUND and STAGE GROUND are no rows any more (dw5xl.ini ground= / stage_ground= still read)
+                                                 {RowDisplay, RowAspect, RowVsync, RowShowFps, RowHdrOutput, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
                                                  {RowC1Speed, RowRunSpeed, RowCamera, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault},
                                                  {RowSpecular, RowShadows, RowShadowAngle, RowOcclusion, RowBounce, RowEffectLights, RowRayTracing, RowDefault, RowDefault, RowDefault, RowDefault, RowDefault}};   // NEW RENDERER and SHADING are no rows: always on (owner 2026-12-18)   // WORLD is no row: always on with NEW RENDERER (owner 2026-12-17)
 constexpr int pageRows(int page)
@@ -40,13 +42,14 @@ constexpr int pageRows(int page)
     while (n < kPageRows && kPages[page - 1][n] != RowDefault) ++n;
     return n + 1;
 }
-static_assert(pageRows(PageGraphics) == 8 && pageRows(PageDisplay) == 5 && pageRows(PageGameplay) == 4 &&
+static_assert(pageRows(PageGraphics) == 10 && pageRows(PageDisplay) == 6 && pageRows(PageGameplay) == 4 &&
               pageRows(PageRenderer) == 8);
 static_assert(kRunValues <= kC1Values, "RUN SPEED uses the C1 SPEED value pictures");
 // defaults (vsync off for now; 2x with the UPSCALER, 16:9)
 struct Values { int vsync = 1, resolution = 0, antiAliasing = 0, display = 0, showFps = 1, aspect = 1, fov = kFovDefault, upscaler = 0,
                 c1Speed = kC1Default, runSpeed = kRunDefault, newRenderer = 0, lighting = 0, shadows = 2, occlusion = 0, bounce = 0, world = 0, filter = 3, specular = 0, drawDistance = 0,
-                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0, rayTracing = 1, camera = 0, parallax = 1, stageGround = 0; };   // owner 2026-12-17: the floor materials are the default (parallax 1 = MODERN)   // GROUND GAME until the owner has looked (issue 131; parallax: 0 GAME, 1 MODERN)   // STAGE GROUND GAME until the owner has looked (issue 133)   // GROUND DEPTH OFF until the owner has looked (issue 126)   // CAMERA FREE (issue 124, owner 2026-12-16)   // SKY GAME until the owner has looked (issue 114)
+                smaa = 0, shadowAngle = 1, bloom = 0, effectLights = 0, sky = 0, rayTracing = 1, camera = 0, parallax = 1, stageGround = 0,
+                hdr = 0, hdrBrightness = kHdrBrightDefault, hdrOutput = 0; };   // HDR OUTPUT (issue 148 M3): 0 AUTO, 1 OFF   // issue 148: LIGHTING GAME until the owner has looked (0 GAME, 1 HDR)   // owner 2026-12-17: the floor materials are the default (parallax 1 = MODERN)   // GROUND GAME until the owner has looked (issue 131; parallax: 0 GAME, 1 MODERN)   // STAGE GROUND GAME until the owner has looked (issue 133)   // GROUND DEPTH OFF until the owner has looked (issue 126)   // CAMERA FREE (issue 124, owner 2026-12-16)   // SKY GAME until the owner has looked (issue 114)
    // RAY TRACING OFF (index 1) until the owner has looked (issue 116)
    // EFFECT LIGHTS OFF until the owner has looked (issue 112)
    // BLOOM OFF until the owner has looked (issue 111)   // SHADOW ANGLE index: 0 GAME, 1 45 (default), 2 60   // SMOOTHING (index = Scene::antiAliasing: OFF, SMAA, TAA) OFF until the owner chooses

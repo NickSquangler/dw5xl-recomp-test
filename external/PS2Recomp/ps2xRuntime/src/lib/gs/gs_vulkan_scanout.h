@@ -49,6 +49,7 @@ struct VulkanGsScanoutState
         int8_t fieldTarget = -1; // issue 023 step 2K: the field the picture was drawn for, -1 if not known
         bool pending = false;
         std::shared_ptr<GpuSharedPicture> shared;   // issue 101 A3.3: the picture copied on the GPU instead of buf
+        Vulkan::ImageHandle converted;              // issue 148: a float picture made RGBA8 for the window (clamped)
     };
     std::array<RbSlot, 3> slots{};
     uint32_t ringIndex = 0;

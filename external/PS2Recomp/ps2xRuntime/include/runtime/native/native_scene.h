@@ -320,6 +320,7 @@ namespace ps2x::native
         std::atomic<uint64_t> gpuNs[5] = {}, gpuGroups{0};
         // Issue 101 M3: SMAA passes over a picture (one per game frame in battle, before the HUD), and their GPU time
         std::atomic<uint64_t> aaPasses{0}, gpuAaNs{0};
+        std::atomic<uint64_t> hdrTonemaps{0};   // issue 148: LIGHTING HDR's tonemap passes
         // Issue 105 (A2): GPU time of occlusion and bounce light (ns, totals; no longer in gpuNs[2]), and where the
         // passes ran: at the HUD, before a draw reading the scene, at the next frame's start, at a write-back
         enum EffectsAt : uint32_t { EffectsAtHud = 0, EffectsAtRead, EffectsAtFrameEnd, EffectsAtWriteBack, EffectsAtCount };
@@ -476,6 +477,32 @@ namespace ps2x::native
         static int sunlight();
         static void setSunlight(int mode);
         static float sunlightGain();
+        // Issue 148: the native renderer's pictures are RGBA16F (linear light later) instead of RGBA8; chosen once at
+        // start (DW5XL-DEBUG PS2X_FLOAT_PICTURES=0: RGBA8 as before, for A/B)
+        static bool floatPictures();
+        // Issue 148: float pictures hold linear light (blending in linear light) instead of the PS2's display-encoded
+        // colours (blending as the PS2 does, values above 1 kept for HDR); linear by default (owner 2026-12-18),
+        // DW5XL-DEBUG PS2X_LINEAR_PICTURES=0 blends as the PS2
+        static bool linearPictures();
+        // Issue 148: LIGHTING 0 GAME, 1 HDR (the lit 3D in linear light: strong sun, the shade lit by the sky, AgX at
+        // the HUD start; needs float pictures); dw5xl.ini lighting=game|hdr, DW5XL-DEBUG PS2X_LIGHTING=game|hdr wins
+        static int lighting();
+        static void setLighting(int mode);
+        static bool hdrLighting();   // HDR and float pictures
+        // issue 148 M3: the passes' picture constant: bit 0 linear light, bit 1 LIGHTING HDR (above white kept)
+        static uint32_t pictureMode() { return linearPictures() ? (hdrLighting() ? 3u : 1u) : 0u; }
+        // HDR BRIGHTNESS (issue 148): the tonemap's exposure, 0.5..2 (dw5xl.ini hdr_brightness=<percent>, 100)
+        static float hdrBrightness();
+        static void setHdrBrightness(float k);
+        // HDR OUTPUT (issue 148 M3): 0 OFF, 1 AUTO (an HDR swapchain where Windows HDR is on for the window's display;
+        // dw5xl.ini hdr_output=auto|off, default auto)
+        static int hdrOutput();
+        static void setHdrOutput(int mode);
+        // set by the window each frame: the window shows scRGB, and the 3D may reach `headroom` times paper white
+        // (the display's peak over paper white; paper white = Windows' SDR white times HDR BRIGHTNESS)
+        static void setHdrDisplay(bool on, float headroom);
+        static bool hdrDisplay();
+        static float hdrHeadroom();
         static void newSkyBattle();
         // Issue 116: RAY TRACING (default off): the existing effects traced against the frame's decoded geometry where
         // the GPU can (ray query). The mask holds each effect's own switch (dw5xl.ini rt_shadows ... rt_reflections,

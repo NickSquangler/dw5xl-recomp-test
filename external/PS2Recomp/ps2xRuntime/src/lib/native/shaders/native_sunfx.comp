@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_shader_image_load_formatted : require
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 114 (2026-12-16): light shafts and a lens flare from the sun (SKY NEW), over the finished 3D scene
 // before the HUD (run with occlusion and bounce light, after them).
@@ -112,6 +113,6 @@ void main()
 	}
 	if (all(lessThan(add, vec3(1.0 / 512.0))))
 		return;
-	vec4 col = imageLoad(uColor, X);
-	imageStore(uColor, X, vec4(min(col.rgb + add, vec3(1.0)), col.a));
+	vec4 col = picture_load( X);
+	picture_store( X, vec4(picture_cap(col.rgb + add), col.a));
 }

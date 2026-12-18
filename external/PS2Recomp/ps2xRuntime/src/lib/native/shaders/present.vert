@@ -3,6 +3,8 @@
 layout(push_constant) uniform Registers
 {
     vec2 uv_scale;   // the picture's part of its image (source size / image size)
+    uint mode;       // (issue 148 M3: the fragment shader's)
+    float paper;
 } registers;
 layout(location = 0) out vec2 v_uv;
 void main()

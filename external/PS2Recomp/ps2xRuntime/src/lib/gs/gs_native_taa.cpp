@@ -61,7 +61,8 @@ namespace ps2x::gs
 {
 NativeTaa::NativeTaa(Device &device) : m_device(device)
 {
-    const ResourceLayout l = taaLayout();
+    ResourceLayout l = taaLayout();
+    l.spec_constant_mask |= 1u;   // issue 148: constant 0, the picture holds linear light (no reflection here)
     m_program = device.request_program(device.request_shader(k_native_taa_comp, sizeof(k_native_taa_comp), &l));
 }
 NativeTaa::~NativeTaa() = default;
@@ -173,7 +174,8 @@ bool NativeTaa::resolve(CommandBuffer &cmd, uint32_t fbp, const ImageHandle &col
     cmd.set_program(m_program);
     cmd.enable_subgroup_size_control(false);
     cmd.set_subgroup_size_log2(false, 0, 0);
-    cmd.set_specialization_constant_mask(0);
+    cmd.set_specialization_constant_mask(1u);   // issue 148: constant 0, the picture holds linear light
+    cmd.set_specialization_constant(0, ps2x::native::Scene::pictureMode());
     cmd.set_texture(0, 0, copy->get_view(), StockSampler::NearestClamp);
     cmd.set_texture(0, 1, depth->get_view(), StockSampler::NearestClamp);
     cmd.set_texture(0, 2, (b.savedValid ? b.savedDepth : depth)->get_view(), StockSampler::NearestClamp);

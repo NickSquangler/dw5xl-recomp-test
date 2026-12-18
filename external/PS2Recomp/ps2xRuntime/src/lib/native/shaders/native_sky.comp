@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_shader_image_load_formatted : require
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 114 (2026-12-16): the battle sky drawn natively in place of the game's flat sky picture (SKY NEW).
 // The game draws its sky first in a battle frame (a full-screen quad of a 256x256 cloud picture), resets the depth and
@@ -46,7 +47,7 @@ void main()
 
 	if (P(32u) > 0.5 && P(32u) < 1.5)
 	{
-		imageStore(uColor, X, vec4(1.0, 0.0, 1.0, P(26u)));
+		picture_store( X, vec4(1.0, 0.0, 1.0, P(26u)));
 		return;
 	}
 	vec3 v = normalize(view_position(gs_position(X) + 0.5 / vec2(registers.kx, registers.ky), 1.0));
@@ -87,11 +88,27 @@ void main()
 	vec3 col = sky_pass(sky, vec3(dUp.x, max(dUp.y, 0.0), dUp.z), sUp, look, t, P(36u));
 	float disc = sky_sun_disc(dot(dUp, sUp));
 
+	// issue 148 M3 (LIGHTING HDR): the sun disc apart from the rest, to be stored in scene light below
+	vec3 discPart = vec3(0.0);
+	if ((kLinearPicture & 2u) != 0u && P(36u) < 0.5)
+	{
+		const vec3 rest = sky_pass(sky, vec3(dUp.x, max(dUp.y, 0.0), dUp.z), sUp, look, t, 1.0);
+		discPart = max(col - rest, vec3(0.0));
+		col = rest;
+	}
+
 	// haze at the horizon, in the colour the world fades to (a thin band, issue 121: the game camera mostly sees the
 	// first few degrees of sky, where the clouds are); below the horizon only the haze
-	col = mix(col, haze, 1.0 - smoothstep(0.0, 0.06, elevation));
+	const float hazed = 1.0 - smoothstep(0.0, 0.06, elevation);
+	col = mix(col, haze, hazed);
 
 	if (P(32u) > 1.5)   // DW5XL-DEBUG issue 121 (PS2X_SKY_KEY=2): the sun disc alone, white on black (the disc test)
 		col = vec3(disc > 0.0 ? 1.0 : 0.0);
-	imageStore(uColor, X, vec4(clamp(col, 0.0, 1.0), P(26u)));
+	if ((kLinearPicture & 2u) != 0u && P(32u) < 0.5)
+	{
+		// scene light (the tonemap follows): the sky times P(37), the sun disc times P(38), above white kept
+		imageStore(uColor, X, vec4(srgb_decode(clamp(col, 0.0, 1.0)) * P(37u) + discPart * ((1.0 - hazed) * P(38u)), P(26u)));
+		return;
+	}
+	picture_store( X, vec4(clamp(col, 0.0, 1.0), P(26u)));
 }

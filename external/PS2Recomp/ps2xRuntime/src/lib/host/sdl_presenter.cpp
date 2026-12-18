@@ -8,9 +8,13 @@
 #include "../gs/vulkan_pipeline_cache.h"
 #include "../gs/vulkan_pipeline_hooks.h"
 #include "runtime/gs/vulkan_pipeline_stats.h"
+#include <algorithm>
+#include <cmath>
+#include <chrono>
 #include <map>
 #include <unordered_map>
 #include "runtime/host_window.h"
+#include "runtime/native/native_scene.h"   // issue 148 M3: HDR output
 #include "host_window_sdl.h"
 #ifdef PS2X_HAS_IMGUI
 #include "imgui.h"
@@ -109,6 +113,11 @@ struct SdlPresenter::Impl
         VkSampler sampler = VK_NULL_HANDLE;
     };
     std::unordered_map<uint64_t, OverlayPicture> overlayTextures;   // by ImGui descriptor set
+    // Issue 148 M3: the window shows scRGB (Windows HDR on, HDR OUTPUT AUTO); ImGui is then drawn into its own
+    // picture and laid over the game's at paper white
+    bool hdrActive = false;
+    float hdrPaper = 0.0f, hdrHeadroom = 0.0f;   // last logged
+    Vulkan::ImageHandle overlay;
 };
 
 #ifdef PS2X_HAS_IMGUI
@@ -419,11 +428,12 @@ bool SdlPresenter::init(SDL_Window *window, bool vsync, std::shared_ptr<GSVulkan
     impl->pipelineCache = !(software && software[0] == '1') || ps2x::vulkan_cache::explicitDir();
     if (impl->pipelineCache) ps2x::vulkan_cache::load(device, "vulkan-pipelines-window.bin");   // issue 101 (perf)
     Vulkan::ResourceLayout vl{}, fl{};
-    vl.push_constant_size = 8;
+    vl.push_constant_size = 16;   // issue 148 M3: uv scale, mode, paper white
     fl.sets[0].sampled_image_mask = 1u;
     fl.sets[0].fp_mask = 1u;
     fl.sets[0].meta[0].array_size = 1;
     fl.output_mask = 1u;
+    fl.push_constant_size = 16;
     impl->program = device.request_program(device.request_shader(k_present_vert, sizeof(k_present_vert), &vl),
                                            device.request_shader(k_present_frag, sizeof(k_present_frag), &fl));
     const auto &gpu = device.get_gpu_properties();
@@ -450,9 +460,10 @@ bool SdlPresenter::receive(GpuSharedPicture &shared)
     if (!impl->sharedDevice || !shared.image)
         return false;
     auto &device = impl->wsi.get_device();
-    if (!impl->picture || impl->picture->get_width() != shared.width || impl->picture->get_height() != shared.height)
+    if (!impl->picture || impl->picture->get_width() != shared.width || impl->picture->get_height() != shared.height ||
+        impl->picture->get_format() != shared.format)
     {
-        auto info = Vulkan::ImageCreateInfo::immutable_2d_image(shared.width, shared.height, VK_FORMAT_R8G8B8A8_UNORM);
+        auto info = Vulkan::ImageCreateInfo::immutable_2d_image(shared.width, shared.height, shared.format);   // issue 148 M3
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         impl->picture = device.create_image(info);
@@ -488,8 +499,9 @@ bool SdlPresenter::readPicture(std::vector<uint8_t> &rgba, uint32_t &width, uint
     auto &device = impl->wsi.get_device();
     width = impl->picture->get_width();
     height = impl->picture->get_height();
+    const bool isFloat = impl->picture->get_format() == VK_FORMAT_R16G16B16A16_SFLOAT;   // issue 148 M3: an HDR window's
     Vulkan::BufferCreateInfo info{};
-    info.size = VkDeviceSize(width) * height * 4u;
+    info.size = VkDeviceSize(width) * height * (isFloat ? 8u : 4u);
     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     info.domain = Vulkan::BufferDomain::CachedHost;
     auto buffer = device.create_buffer(info);
@@ -506,7 +518,50 @@ bool SdlPresenter::readPicture(std::vector<uint8_t> &rgba, uint32_t &width, uint
     const auto *mapped = static_cast<const uint8_t *>(device.map_host_buffer(*buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
     if (!mapped)
         return false;
-    rgba.assign(mapped, mapped + info.size);
+    if (!isFloat)
+        rgba.assign(mapped, mapped + info.size);
+    else
+    {
+        // linear light, paper white 1.0: display colours for the shot (above paper white clipped); the brightest
+        // value is logged (DW5XL-DEBUG issue 148: the sunlit ground above paper white)
+        static float s_lut[4096];
+        static const bool s_lutReady = [] {
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float c = float(i) / 4095.0f;
+                s_lut[i] = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+            }
+            return true;
+        }();
+        (void)s_lutReady;
+        auto half = [](uint16_t h) {
+            const uint32_t sign = uint32_t(h >> 15) << 31, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+            uint32_t bits;
+            if (exp == 0) { if (!man) bits = sign; else { float v = std::ldexp(float(man), -24); return sign ? -v : v; } }
+            else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
+            else bits = sign | ((exp + 112u) << 23) | (man << 13);
+            float v; std::memcpy(&v, &bits, 4); return v;
+        };
+        const auto *h = reinterpret_cast<const uint16_t *>(mapped);
+        rgba.resize(size_t(width) * height * 4u);
+        float peak = 0.0f;
+        size_t above = 0;
+        for (size_t i = 0, n = size_t(width) * height; i < n; ++i)
+        {
+            float lum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+            {
+                const float v = half(h[i * 4 + k]);
+                if (k < 3) lum += v * (k == 0 ? 0.2126f : k == 1 ? 0.7152f : 0.0722f);
+                const float c = std::clamp(v, 0.0f, 1.0f);
+                rgba[i * 4 + k] = uint8_t(std::lround((k < 3 ? s_lut[int(c * 4095.0f + 0.5f)] : c) * 255.0f));
+            }
+            peak = std::max(peak, lum);
+            above += lum > 1.0f;
+        }
+        std::fprintf(stderr, "[hdr:shot] %ux%u brightest %.2f x paper white, %.1f %% of pixels above it\n", width, height,
+                     peak, 100.0 * double(above) / double(std::max<size_t>(size_t(width) * height, 1)));
+    }
     device.unmap_host_buffer(*buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
     return true;
 }
@@ -524,8 +579,54 @@ void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t 
 {
     ps2x::vkpipe::Scope pipelineScope(ps2x::vkpipe::Window);   // issue 103 (A4): the window's draws and ImGui's
     impl->platform.checkSize();
-    if (!impl->wsi.begin_frame()) return;
+    // Issue 148 M3: an scRGB swapchain while Windows HDR is on for the window's display (HDR OUTPUT AUTO, float
+    // pictures, the renderer's device); paper white = Windows' SDR white level times HDR BRIGHTNESS
+    const SDL_PropertiesID props = SDL_GetWindowProperties(impl->window);
+    const bool hdrWindow = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    const float sdrWhite = std::max(SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f), 1.0f);
+    const float headroom = std::max(SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f), 1.0f);
+    const bool wantHdr = impl->sharedDevice && hdrWindow && ps2x::native::Scene::hdrOutput() == 1 &&
+                         ps2x::native::Scene::floatPictures();
+    const Vulkan::BackbufferFormat wantFormat = wantHdr ? Vulkan::BackbufferFormat::scRGB : Vulkan::BackbufferFormat::UNORM;
+    if (impl->wsi.get_backbuffer_format() != wantFormat) impl->wsi.set_backbuffer_format(wantFormat);
+    const auto beginAt = std::chrono::steady_clock::now();   // DW5XL-DEBUG issue 148 M3: the frame start's wait
+    const bool begun = impl->wsi.begin_frame();
+    {
+        static double s_ms = 0.0, s_max = 0.0;
+        static int s_frames = 0, s_reports = 0;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beginAt).count();
+        s_ms += ms; s_max = std::max(s_max, ms);
+        if (++s_frames == 300 && s_reports++ < 20)
+        {
+            std::fprintf(stderr, "[window:sdl] begin_frame %.2f ms average, %.2f ms longest over 300 frames (%s)\n", s_ms / 300.0, s_max,
+                         impl->wsi.get_backbuffer_color_space() == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? "scRGB" : "SDR");
+            s_ms = s_max = 0.0; s_frames = 0;
+        }
+        if (s_frames == 0 && s_reports >= 20) s_frames = 1;
+    }
+    if (!begun)
+    {
+        static int s_failed = 0;   // DW5XL-DEBUG issue 148 M3
+        if (s_failed++ < 3) std::fprintf(stderr, "[window:sdl] begin_frame failed (%s swapchain)\n", wantHdr ? "scRGB" : "UNORM");
+        return;
+    }
     auto &device = impl->wsi.get_device();
+    const bool hdr = impl->wsi.get_backbuffer_color_space() == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+    const float brightness = ps2x::native::Scene::hdrBrightness();
+    const float paper = sdrWhite * brightness;   // scRGB: 1.0 = 80 nits
+    ps2x::native::Scene::setHdrDisplay(hdr, headroom / brightness);
+    if (hdr != impl->hdrActive || (hdr && (std::fabs(paper - impl->hdrPaper) > 1e-3f || std::fabs(headroom - impl->hdrHeadroom) > 1e-3f)))
+    {
+        if (hdr)
+            std::fprintf(stderr, "[window:sdl] HDR output: scRGB, paper white %.0f nits (Windows SDR white %.0f x %.0f %%), peak %.0f nits\n",
+                         paper * 80.0f, sdrWhite * 80.0f, brightness * 100.0f, sdrWhite * headroom * 80.0f);
+        else
+            std::fprintf(stderr, "[window:sdl] HDR output: off (%s)\n", !wantHdr ? (!hdrWindow ? "Windows HDR is off for this display" :
+                         ps2x::native::Scene::hdrOutput() == 0 ? "HDR OUTPUT OFF" : "no float pictures or own device") : "no scRGB swapchain");
+        impl->hdrActive = hdr;
+        impl->hdrPaper = paper;
+        impl->hdrHeadroom = headroom;
+    }
     auto cmd = device.request_command_buffer();
     if (pixels && imageWidth && imageHeight)
     {
@@ -545,26 +646,9 @@ void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t 
                            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
-    auto rp = device.get_swapchain_render_pass(Vulkan::SwapchainRenderPass::ColorOnly);
-    rp.clear_attachments = 1u;
-    std::memset(&rp.clear_color[0], 0, sizeof(rp.clear_color[0]));
-    cmd->begin_render_pass(rp);
-    if (impl->picture && rect[2] > 0.0f && rect[3] > 0.0f)
-    {
-        cmd->set_quad_state();
-        cmd->set_program(impl->program);
-        cmd->set_texture(0, 0, impl->picture->get_view(),
-                         smooth ? Vulkan::StockSampler::LinearClamp : Vulkan::StockSampler::NearestClamp);
-        const float scale[2] = {float(sourceWidth) / float(impl->picture->get_width()),
-                                float(sourceHeight) / float(impl->picture->get_height())};
-        cmd->push_constants(scale, 0, sizeof(scale));
-        cmd->set_viewport({rect[0], rect[1], rect[2], rect[3], 0.0f, 1.0f});
-        cmd->draw(3);
-    }
 #ifdef PS2X_HAS_IMGUI
-    if (impl->imguiFrame)
-    {
-        // ImGui sets its own viewport (the whole window) and pipeline: nothing of Granite's is drawn after it
+    // ImGui's draw data into the render pass begun on cmd (the pipeline made for that pass)
+    auto renderImgui = [&](Vulkan::CommandBufferHandle &cmd) {
         Vulkan::DeferredPipelineCompile state{};
         cmd->extract_pipeline_state(state);   // the pass Granite began (its compatible form)
         const VkRenderPass pass = state.compatible_render_pass ? state.compatible_render_pass->get_render_pass() : VK_NULL_HANDLE;
@@ -581,7 +665,83 @@ void SdlPresenter::present(const uint8_t *pixels, uint32_t imageWidth, uint32_t 
         if (impl->imguiPass != VK_NULL_HANDLE)
             ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd->get_command_buffer());
         impl->imguiFrame = false;
+    };
+    // Issue 148 M3: on an HDR window ImGui draws into a picture of its own (display colours), laid over at paper white
+    bool overlayDrawn = false;
+    static const bool s_overlayPicture = [] { const char *e = std::getenv("PS2X_HDR_OVERLAY"); return !(e && *e == '0'); }();   // DW5XL-DEBUG
+    if (hdr && impl->imguiFrame && s_overlayPicture)
+    {
+        const Vulkan::Image &back = device.get_swapchain_view().get_image();
+        if (!impl->overlay || impl->overlay->get_width() != back.get_width() || impl->overlay->get_height() != back.get_height())
+        {
+            auto info = Vulkan::ImageCreateInfo::render_target(back.get_width(), back.get_height(), VK_FORMAT_R8G8B8A8_UNORM);
+            info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+            info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            impl->overlay = device.create_image(info);
+        }
+        if (impl->overlay)
+        {
+            // its own command buffer, submitted first: ImGui binds the classic way, and on drivers where Granite uses
+            // descriptor heaps (VK_EXT_descriptor_heap) Granite's later draws in the same buffer would find their
+            // bindings gone (validation VUID-vkCmdDraw-None-11308; device lost, run11)
+            auto cmd = device.request_command_buffer();
+            cmd->image_barrier(*impl->overlay, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            Vulkan::RenderPassInfo orp;
+            orp.num_color_attachments = 1;
+            orp.color_attachments[0] = &impl->overlay->get_view();
+            orp.clear_attachments = 1u;
+            orp.store_attachments = 1u;
+            std::memset(&orp.clear_color[0], 0, sizeof(orp.clear_color[0]));
+            cmd->begin_render_pass(orp);
+            cmd->set_program(impl->program);   // (Granite gives the pass's pipeline state only with a program bound)
+            renderImgui(cmd);
+            cmd->end_render_pass();
+            cmd->image_barrier(*impl->overlay, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            device.submit(cmd);   // before the frame's buffer (same queue, in order)
+            overlayDrawn = true;
+        }
     }
+#endif
+    auto rp = device.get_swapchain_render_pass(Vulkan::SwapchainRenderPass::ColorOnly);
+    rp.clear_attachments = 1u;
+    std::memset(&rp.clear_color[0], 0, sizeof(rp.clear_color[0]));
+    cmd->begin_render_pass(rp);
+    if (impl->picture && rect[2] > 0.0f && rect[3] > 0.0f)
+    {
+        cmd->set_quad_state();
+        cmd->set_program(impl->program);
+        cmd->set_texture(0, 0, impl->picture->get_view(),
+                         smooth ? Vulkan::StockSampler::LinearClamp : Vulkan::StockSampler::NearestClamp);
+        const bool linear = impl->picture->get_format() == VK_FORMAT_R16G16B16A16_SFLOAT;   // issue 148 M3
+        struct { float scale[2]; uint32_t mode; float paper; } push{{float(sourceWidth) / float(impl->picture->get_width()),
+                                                                     float(sourceHeight) / float(impl->picture->get_height())},
+                                                                    hdr ? (linear ? 2u : 1u) : (linear ? 4u : 0u), paper};
+        cmd->push_constants(&push, 0, sizeof(push));
+        cmd->set_viewport({rect[0], rect[1], rect[2], rect[3], 0.0f, 1.0f});
+        cmd->draw(3);
+    }
+#ifdef PS2X_HAS_IMGUI
+    if (overlayDrawn)
+    {
+        // issue 148 M3: ImGui's picture over the game's at paper white (premultiplied: ONE, ONE_MINUS_SRC_ALPHA)
+        const Vulkan::Image &back = device.get_swapchain_view().get_image();
+        cmd->set_quad_state();
+        cmd->set_program(impl->program);
+        cmd->set_blend_enable(true);
+        cmd->set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+        cmd->set_blend_op(VK_BLEND_OP_ADD);
+        cmd->set_texture(0, 0, impl->overlay->get_view(), Vulkan::StockSampler::NearestClamp);
+        struct { float scale[2]; uint32_t mode; float paper; } push{{1.0f, 1.0f}, 3u, paper};
+        cmd->push_constants(&push, 0, sizeof(push));
+        cmd->set_viewport({0.0f, 0.0f, float(back.get_width()), float(back.get_height()), 0.0f, 1.0f});
+        cmd->draw(3);
+    }
+    else if (impl->imguiFrame)
+        renderImgui(cmd);   // ImGui sets its own viewport (the whole window) and pipeline: nothing of Granite's is drawn after it
 #endif
     cmd->end_render_pass();
     device.submit(cmd);

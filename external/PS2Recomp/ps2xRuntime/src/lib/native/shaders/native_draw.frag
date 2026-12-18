@@ -113,7 +113,9 @@ layout(push_constant) uniform Registers
 	float sun_gain;     // issue 145 (SUNLIGHT): the sun part's gain (1 GAME: today's picture exactly)
 	uint sun;           // bit 31: record each lit pixel's sun share for the traced shadows, bits 0-22 the frame
 	uint sun_base;      // where those records start in binding 7 (uvec4s: the picture's pixels; two records each)
-	uint sun_pad;
+	uint pic_flags;     // issue 148: bit 0 the pictures hold linear light (float pictures), bit 1 LIGHTING HDR
+	vec4 hdr_sun;       // issue 148 (LIGHTING HDR): the sun part's colour scale (linear)
+	vec4 hdr_sky;       // the shade part's (the sky's light) colour scale
 } registers;
 // issue 116: one record per picture pixel (native_rt.h rt_reflect)
 layout(std430, set = 0, binding = 7) writeonly buffer Reflect { uvec4 r[]; } reflectRecords;
@@ -127,6 +129,7 @@ vec2 oct_encode(vec3 n)
 }
 
 layout(location = 0) out vec4 FragColor;
+#include "native_color.h"
 
 // issue 145: a soft shoulder: colours (0..) at or below 0.7 kept, above it approaching 1 smoothly instead of clipping
 vec3 sun_shoulder(vec3 x)
@@ -137,6 +140,17 @@ vec3 sun_shoulder(vec3 x)
 
 #define ST states.s[vState]
 bool flag(uint bit) { return (ST.flags & (1u << bit)) != 0u; }
+// issue 148: a texel read from a picture (flag 25): back to the PS2's display-encoded colours
+vec3 g_overWhite = vec3(1.0);   // issue 148 M3: the picture texel's part above white, in linear light (HDR)
+vec4 picture_texel(vec4 v)
+{
+	if (flag(25) && (registers.pic_flags & 1u) != 0u)
+	{
+		g_overWhite = max(v.rgb, vec3(1.0));
+		v.rgb = srgb_encode(clamp(v.rgb, 0.0, 1.0));
+	}
+	return v;
+}
 
 #include "native_texel.h"
 
@@ -645,6 +659,8 @@ void main()
 	}
 	vec4 cv = vColor * 255.0;
 	float sunShare = -1.0;    // issue 145: the sun's share of a lit pixel's light (-1: not a lit draw)
+	vec3 hdrShade = vec3(-1.0);   // issue 148: the lit colour's shade part over the whole (per channel, PS2 units)
+	bool hdrDone = false;
 	vec3 specN = vec3(0.0);   // specular highlights (flag 26): the unit normal and the lit share (N.L, 0 in shadow)
 	float specLit = 0.0;
 	// Issue 118 (SPECULAR PBR, flag 30; flag 31: the map is a .pbr map: roughness, metalness, normal x, y)
@@ -689,10 +705,15 @@ void main()
 			specN = pbrMap ? normalize(n) : vNormal / len;
 			specLit = min(nl, 1.0);
 		}
+		if ((registers.pic_flags & 2u) != 0u)   // issue 148: the same formula without the sun (N.L 0)
+			hdrShade = flag(18) ? min(floor(cv.rgb * ST.ambient.rgb), ST.max_color.rgb)
+			                    : floor(min(ST.ambient.rgb, ST.max_color.rgb) + 0.5);
 		if (flag(18))   // phase 3, world programs: min(floor(colour * (ambient + light colour * N.L)), 255)
 			cv.rgb = min(floor(cv.rgb * (ST.ambient.rgb + ST.light_color.rgb * nl)), ST.max_color.rgb);
 		else
 			cv.rgb = floor(min(ST.light_color.rgb * nl + ST.ambient.rgb, ST.max_color.rgb) + 0.5);
+		if (hdrShade.x >= 0.0)
+			hdrShade = clamp(hdrShade / max(cv.rgb, vec3(1e-3)), 0.0, 1.0);
 	}
 	vec4 c = cv;
 	vec4 shineMap = vec4(0.0);   // issue 116: the shine map's value and the texel, for the reflection record
@@ -711,7 +732,7 @@ void main()
 		{
 			// M2: filtered (mip levels, anisotropic), from the unsnapped coordinates and their screen-space change
 			if (flag(20))
-				ct = roundEven(textureGrad(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw) * 255.0);
+				ct = roundEven(picture_texel(textureGrad(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, tdx / ST.hd_rect.zw, tdy / ST.hd_rect.zw)) * 255.0);
 			else if (flag(29))
 				ct = sample_hardware(t, tdx, tdy, size);
 			else
@@ -746,7 +767,7 @@ void main()
 			}
 			if (!flag(27))
 				t = (floor(t * 16.0 + 1.0 / 64.0) + 16.0 / 1024.0) * 0.0625;
-			ct = roundEven(textureLod(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0) * 255.0);
+			ct = roundEven(picture_texel(textureLod(HD_TEXTURE, (t - ST.hd_rect.xy) / ST.hd_rect.zw, 0.0)) * 255.0);
 		}
 		else
 		{
@@ -785,6 +806,7 @@ void main()
 				ct.rgb = min(mix(ct.rgb, low.rgb, groundNear) * (groundMix >= 0.0 ? mix(groundDetail, groundDetailOther, groundMix) : groundDetail), 255.0);
 			}
 		}
+		ct = clamp(ct, 0.0, 255.0);   // issue 148: a float picture read as a texture can hold more than white or less than black
 		uint tfx = (ST.flags >> 1u) & 3u;
 		bool tcc = flag(3);
 		if (tfx == 0u)
@@ -853,16 +875,29 @@ void main()
 	}
 	if (flag(15))
 		c.rgb = min(c.rgb * relief, 255.0);   // issue 126: the relief's light and shade
+	// issue 148 (LIGHTING HDR): the lit colour split in linear light into its shade part (the game's ambient: the
+	// sky's light, tinted) and its sun part (strong, its shadow taken from it alone); kept above white
+	if (hdrShade.x >= 0.0)
+	{
+		const vec3 whole = srgb_decode(c.rgb / 255.0), shadePart = srgb_decode(c.rgb * hdrShade / 255.0);
+		const float sh = flag(17) && flag(19) ? shadow_lit() : 1.0;
+		const vec3 sun = max(whole - shadePart, vec3(0.0)) * registers.hdr_sun.rgb * sh;
+		const vec3 sky = shadePart * registers.hdr_sky.rgb;
+		const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+		sunShare = clamp(dot(sun, lw) / max(dot(sun + sky, lw), 1e-6), 0.0, 1.0);
+		c.rgb = srgb_encode(sun + sky) * 255.0;
+		hdrDone = true;
+	}
 	// issue 145 (SUNLIGHT STRONG / VERY STRONG): the sun part times the gain, a soft shoulder (never darker than GAME);
 	// the share from here on is the gained one
-	if (registers.sun_gain > 1.0 && sunShare > 0.0)
+	if (!hdrDone && registers.sun_gain > 1.0 && sunShare > 0.0)
 	{
 		const vec3 x0 = c.rgb / 255.0;
 		const vec3 x = x0 * (1.0 + (registers.sun_gain - 1.0) * sunShare);
 		c.rgb = 255.0 * max(sun_shoulder(x), min(x0, vec3(1.0)));
 		sunShare = sunShare * registers.sun_gain / (sunShare * registers.sun_gain + 1.0 - sunShare);
 	}
-	if (flag(17) && (!flag(16) || flag(19)))
+	if (flag(17) && (!flag(16) || flag(19)) && !hdrDone)
 	{
 		if (registers.sun_gain > 1.0 && sunShare >= 0.0)   // issue 145: the shadow takes the sun part only (floor 25 %)
 			c.rgb *= max(1.0 - sunShare * (1.0 - shadow_lit()), 0.25);
@@ -930,6 +965,8 @@ void main()
 	}
 	else
 		FragColor = vec4(c.rgb, stored_alpha) / 255.0;
+	if ((registers.pic_flags & 1u) != 0u)   // issue 148: linear light in the picture (blended there in linear light)
+		FragColor.rgb = srgb_decode(FragColor.rgb) * g_overWhite;   // issue 148 M3: a picture above white (HDR) keeps that part
 	// DW5XL-DEBUG issue 118 (PS2X_SHINE_ID_VIEW): a shine-mapped draw paints its map's number (pad2[1] high half) and
 	// a marker (blue 171) instead, opaque; tests measure each texture's pixels
 	if ((registers.reflect & 0x40000000u) != 0u && flag(26))

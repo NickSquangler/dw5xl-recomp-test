@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+// Issue 148 (float pictures): a float picture to and from the PS2's 32-bit colour words (the scratch plane
+// native_load.comp fills and native_store.comp reads): words -> picture after a load from VRAM, picture -> words
+// (clamped to 0..1, as the GS's colour clamp) before a write-back.
+layout(local_size_x = 8, local_size_y = 8) in;
+#include "native_color.h"
+layout(set = 0, binding = 0) uniform image2D uPicture;
+layout(std430, set = 0, binding = 1) buffer Scratch { uint data[]; } scratch;
+layout(push_constant) uniform Registers
+{
+	uvec2 size;
+	uint toPicture;   // 1: words -> picture, 0: picture -> words
+	uint linear;      // the picture holds linear light
+} registers;
+
+void main()
+{
+	const uvec2 X = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(X, registers.size)))
+		return;
+	const uint i = X.y * registers.size.x + X.x;
+	if (registers.toPicture != 0u)
+	{
+		vec4 c = unpackUnorm4x8(scratch.data[i]);
+		if (registers.linear != 0u) c.rgb = srgb_decode(c.rgb);   // the PS2's colours: linear light
+		imageStore(uPicture, ivec2(X), c);
+	}
+	else
+	{
+		vec4 c = imageLoad(uPicture, ivec2(X));
+		if (registers.linear != 0u) c.rgb = srgb_encode(c.rgb);
+		scratch.data[i] = packUnorm4x8(clamp(c, 0.0, 1.0));
+	}
+}

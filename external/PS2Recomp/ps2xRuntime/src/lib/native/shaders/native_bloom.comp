@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
 // DW5XL fork, issue 111: bloom for the game's light effects, without HDR. The glow is what the frame's additive draws
 // (Cs * As + Cd, its fire, sparks and musou effects) added to the picture: max(picture - copy, 0), the copy taken at
 // the first such draw after the 3D. It is blurred over a chain of half-size steps and added back before the HUD.
@@ -20,7 +22,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uA;   // 0: the picture; 1: the level above; 2: the smaller result; 3: level 0's result
 layout(set = 0, binding = 1) uniform sampler2D uB;   // 0: the copy; 2: this level (down)
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uOut;   // 0-2
-layout(set = 0, binding = 3, rgba8) uniform image2D uPicture;           // 3
+layout(set = 0, binding = 3) uniform image2D uPicture;              // 3
+layout(constant_id = 0) const uint kLinearPicture = 0u;             // issue 148: the picture holds linear light
+#include "native_color.h"
 
 layout(push_constant, std430) uniform Registers
 {
@@ -80,7 +84,10 @@ void main()
 	else
 	{
 		vec4 c = imageLoad(uPicture, X);
+		if (kLinearPicture != 0u) c.rgb = srgb_encode(c.rgb);
 		vec3 g = textureLod(uA, uv, 0.0).rgb * registers.strength;
-		imageStore(uPicture, X, vec4(min(c.rgb + g, vec3(1.0)), c.a));
+		c.rgb = (kLinearPicture & 2u) != 0u ? c.rgb + g : min(c.rgb + g, vec3(1.0));   // issue 148 M3: kept above white under LIGHTING HDR
+		if (kLinearPicture != 0u) c.rgb = srgb_decode(c.rgb);
+		imageStore(uPicture, X, c);
 	}
 }

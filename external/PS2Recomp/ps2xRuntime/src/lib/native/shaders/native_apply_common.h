@@ -3,7 +3,24 @@
 // frame buffer's picture (colour, a storage image) and its depth (Z / 2^32, sampled), at the picture's resolution:
 // hires pixel X stands for the GS position X / k (as the draws map it).
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0, rgba8) uniform image2D uColor;
+layout(set = 0, binding = 0) uniform image2D uColor;   // (issue 148: RGBA8 or RGBA16F)
+// Issue 148: 1 = the picture holds linear light (float pictures): the passes read and write it display-encoded as
+// before (set by the renderer; 0 for RGBA8 pictures)
+layout(constant_id = 0) const uint kLinearPicture = 0u;
+#include "native_color.h"
+vec4 picture_load(ivec2 p)
+{
+	vec4 v = imageLoad(uColor, p);
+	if (kLinearPicture != 0u) v.rgb = srgb_encode(v.rgb);
+	return v;
+}
+// issue 148 M3: light added to the picture stops at white, except under LIGHTING HDR (bit 1: the tonemap follows)
+vec3 picture_cap(vec3 v) { return (kLinearPicture & 2u) != 0u ? max(v, vec3(0.0)) : min(v, vec3(1.0)); }
+void picture_store(ivec2 p, vec4 v)
+{
+	if (kLinearPicture != 0u) v.rgb = srgb_decode(v.rgb);
+	imageStore(uColor, p, v);
+}
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
 #define SHADOW_CMP_BINDING 6
 #include "native_shadow_cascades.h"   // issue 106: the shadow block (binding 2) and SHADOW QUALITY's cascades

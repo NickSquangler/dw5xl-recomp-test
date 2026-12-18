@@ -1,0 +1,66 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_image_load_formatted : require
+// Issue 148 (LIGHTING HDR): the finished 3D scene, lit above white, tonemapped once where the HUD starts: AgX (Troy
+// Sobotka's AgX; the polynomial fit and matrices of Benjamin Wrensch's "Minimal AgX implementation", MIT) at an
+// exposure, back into the picture's display-encoded colours (or linear light) for the HUD to draw over.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform image2D uColor;
+layout(push_constant) uniform Registers
+{
+	uvec2 size;
+	float exposure;
+	uint linear;   // the picture holds linear light (else display-encoded)
+	float white;   // issue 148 M3: on an HDR window the display's peak over paper white (1: an SDR window)
+	float scale;   // the lift's knee: how fast light above `from` climbs to the peak (larger = slower)
+	float from;    // the scene light (luminance) where the lift above the SDR picture starts
+} registers;
+#include "native_color.h"
+
+vec3 agx_contrast(vec3 x)
+{
+	const vec3 x2 = x * x, x4 = x2 * x2;
+	return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+vec3 agx(vec3 c)
+{
+	const mat3 toAgx = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+	                        0.0784335999999992, 0.878468636469772, 0.0784336,
+	                        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+	const mat3 fromAgx = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+	                          -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+	                          -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+	const float lo = -12.47393, hi = 4.026069;
+	vec3 x = toAgx * max(c, vec3(1e-10));
+	x = (clamp(log2(x), lo, hi) - lo) / (hi - lo);
+	x = agx_contrast(x);
+	// the "punchy" look of the same fit (power 1.35, saturation 1.4): sunlit colours keep their warmth
+	x = pow(max(x, vec3(0.0)), vec3(1.35));
+	const float luma = dot(x, vec3(0.2126, 0.7152, 0.0722));
+	x = luma + 1.4 * (x - luma);
+	x = fromAgx * x;
+	return pow(max(x, vec3(0.0)), vec3(2.2));   // linear light, 0..1
+}
+
+void main()
+{
+	const ivec2 X = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(uvec2(X), registers.size)))
+		return;
+	vec4 c = imageLoad(uColor, X);
+	const vec3 scene = (registers.linear != 0u ? c.rgb : srgb_decode(c.rgb)) * registers.exposure;
+	// HDR window: the same curve stretched to the display's peak (W * AgX(x * k / W)), mid grey kept
+	vec3 shown = agx(scene);
+	if (registers.white > 1.001)
+	{
+		// issue 148 M3, HDR window: the SDR picture up to paper white; light above paper white in the scene is lifted
+		// towards the display's peak (white, in paper whites), its colour kept (scale: the knee, larger = slower)
+		const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
+		const float ls = dot(shown, lw), over = max(dot(scene, lw) - registers.from, 0.0);
+		const float extra = (registers.white - 1.0) * over / (over + registers.white * registers.scale);
+		shown *= (ls + extra) / max(ls, 1e-4);
+	}
+	c.rgb = registers.linear != 0u ? shown : srgb_encode(shown);
+	imageStore(uColor, X, c);
+}

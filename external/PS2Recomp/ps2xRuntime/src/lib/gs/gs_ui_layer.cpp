@@ -199,7 +199,7 @@ void UiLayer::beginGroup(CommandBuffer &cmd, uint32_t fbp, const Image &color, c
     if (!s.layer || s.layer->get_width() != w || s.layer->get_height() != h)
     {
         const VkImageUsageFlags copyable = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        s.scene = makeImage(m_impl->device, w, h, VK_FORMAT_R8G8B8A8_UNORM, copyable);
+        s.scene = makeImage(m_impl->device, w, h, color.get_format(), copyable);   // (issue 148: as the picture)
         // 16-bit floats: the see-through share and the added colour without 8-bit steps
         s.layer = makeImage(m_impl->device, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, copyable | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         s.depth = makeImage(m_impl->device, w, h, VK_FORMAT_D32_SFLOAT, copyable | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
@@ -240,7 +240,7 @@ void UiLayer::composeCopy(CommandBuffer &cmd, uint32_t dst)
     Impl::Shown &out = m_impl->shown[dst];
     const uint32_t w = s.layer->get_width(), h = s.layer->get_height();
     if (!out.picture || out.picture->get_width() != w || out.picture->get_height() != h)
-        out.picture = makeImage(m_impl->device, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+        out.picture = makeImage(m_impl->device, w, h, s.scene->get_format(),   // (issue 148: as the picture)
                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     barrierAll(cmd);

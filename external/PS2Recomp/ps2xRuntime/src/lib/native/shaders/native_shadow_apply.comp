@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_shader_image_load_formatted : require
 #extension GL_GOOGLE_include_directive : require
 // DW5XL fork, issue 101 phase 2 (A1: on the high-resolution picture): the casters' shadows on what has been drawn so
 // far this frame (the ground): each picture pixel's 3D position comes from its depth and the game camera, the shadow
@@ -35,6 +36,6 @@ void main()
 	float f = lit(gs_position(X), gs_z(X));
 	if (f >= 1.0)
 		return;
-	vec4 c = imageLoad(uColor, X);
-	imageStore(uColor, X, vec4(c.rgb * f, c.a));
+	vec4 c = picture_load( X);
+	picture_store( X, vec4(c.rgb * f, c.a));
 }

@@ -48,7 +48,8 @@ namespace ps2x::gs
 {
 NativeBloom::NativeBloom(Device &device) : m_device(device)
 {
-    const ResourceLayout l = bloomLayout();
+    ResourceLayout l = bloomLayout();
+    l.spec_constant_mask |= 1u;   // issue 148: constant 0, the picture holds linear light (no reflection here)
     m_program = device.request_program(device.request_shader(k_native_bloom_comp, sizeof(k_native_bloom_comp), &l));
 }
 NativeBloom::~NativeBloom() = default;
@@ -124,7 +125,8 @@ void NativeBloom::dispatch(CommandBuffer &cmd, uint32_t mode, const ImageHandle 
     cmd.set_program(m_program);
     cmd.enable_subgroup_size_control(false);
     cmd.set_subgroup_size_log2(false, 0, 0);
-    cmd.set_specialization_constant_mask(0);
+    cmd.set_specialization_constant_mask(1u);   // issue 148: constant 0, the picture holds linear light
+    cmd.set_specialization_constant(0, ps2x::native::Scene::pictureMode());
     cmd.set_texture(0, 0, a->get_view(), mode == 0u ? StockSampler::NearestClamp : StockSampler::LinearClamp);
     cmd.set_texture(0, 1, bImg->get_view(), StockSampler::NearestClamp);
     cmd.set_storage_texture(0, 2, out->get_view());
