@@ -480,6 +480,12 @@ private:
     void updateShadowAnchor(bool moved, const float motion[3][4]);
     void noteShadowLight(const native::Batch &mesh);   // DW5XL-DEBUG issue 110 step 0
     void shadowLight(const native::Batch &mesh, float out[3]) const;   // issue 110 step 2: SHADOW ANGLE applied
+    // issue 145 (one sun): the light the surfaces and the sky use: the shadows' light (SHADOW ANGLE applied); an unlit
+    // batch (no light) keeps none; one per batch and game frame (cached)
+    void sunLight(const native::Batch &mesh, float out[3]) const;
+    mutable float m_sunKey[9] = {};   // the light and camera it was worked out for (batches come from a pool)
+    mutable uint64_t m_sunFrame = ~0ull;
+    mutable float m_sun[3] = {};
     void buildCascades(const native::Batch &mesh, int quality);
     void drawCascadeMaps(Vulkan::CommandBuffer &cmd, const void *nativePass);   // a ParallelGS::GSInterface::NativePass
     void cascadeBlock(float *block) const;   // the cascades' part of the shadow block (ShadowBlock after params)

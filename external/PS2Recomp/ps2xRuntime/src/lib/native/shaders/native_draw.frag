@@ -107,6 +107,10 @@ layout(push_constant) uniform Registers
 	uint reflect;       // issue 116: bit 31 record shiny pixels (flag 26) for the traced reflections, bits 0-23 the frame;
 	                    // bit 30 (DW5XL-DEBUG issue 118): the shine-map number view
 	uint reflect_width; // the picture's width (the records' row length)
+	float sun_gain;     // issue 145 (SUNLIGHT): the sun part's gain (1 GAME: today's picture exactly)
+	uint sun;           // bit 31: record each lit pixel's sun share for the traced shadows, bits 0-22 the frame
+	uint sun_base;      // where those records start in binding 7 (uvec4s: the picture's pixels; two records each)
+	uint sun_pad;
 } registers;
 // issue 116: one record per picture pixel (native_rt.h rt_reflect)
 layout(std430, set = 0, binding = 7) writeonly buffer Reflect { uvec4 r[]; } reflectRecords;
@@ -120,6 +124,13 @@ vec2 oct_encode(vec3 n)
 }
 
 layout(location = 0) out vec4 FragColor;
+
+// issue 145: a soft shoulder: colours (0..) at or below 0.7 kept, above it approaching 1 smoothly instead of clipping
+vec3 sun_shoulder(vec3 x)
+{
+	const float k = 0.7;
+	return mix(x, k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k))), greaterThan(x, vec3(k)));
+}
 
 #define ST states.s[vState]
 bool flag(uint bit) { return (ST.flags & (1u << bit)) != 0u; }
@@ -553,6 +564,7 @@ void main()
 		aligned = c + floor(roundEven((tq - q) * 16.0) * (1.0 / 16.0));
 	}
 	vec4 cv = vColor * 255.0;
+	float sunShare = -1.0;    // issue 145: the sun's share of a lit pixel's light (-1: not a lit draw)
 	vec3 specN = vec3(0.0);   // specular highlights (flag 26): the unit normal and the lit share (N.L, 0 in shadow)
 	float specLit = 0.0;
 	// Issue 118 (SPECULAR PBR, flag 30; flag 31: the map is a .pbr map: roughness, metalness, normal x, y)
@@ -586,6 +598,12 @@ void main()
 		float nl = max(dot(n, ST.light.xyz), 0.0);
 		if (flag(17) && !flag(19))
 			nl *= shadow_lit();   // in a shadow: the program's ambient light only
+		{
+			// issue 145: the sun's share of this pixel's light (luminance of light colour x N.L against the whole)
+			const vec3 lw = vec3(0.3, 0.59, 0.11);
+			const float sunL = dot(ST.light_color.rgb * nl, lw), allL = sunL + dot(ST.ambient.rgb, lw);
+			sunShare = allL > 1e-4 ? clamp(sunL / allL, 0.0, 1.0) : 0.0;
+		}
 		if (flag(26) && len > 1e-6)
 		{
 			specN = pbrMap ? normalize(n) : vNormal / len;
@@ -753,8 +771,22 @@ void main()
 	}
 	if (flag(15))
 		c.rgb = min(c.rgb * relief, 255.0);   // issue 126: the relief's light and shade
+	// issue 145 (SUNLIGHT STRONG / VERY STRONG): the sun part times the gain, a soft shoulder (never darker than GAME);
+	// the share from here on is the gained one
+	if (registers.sun_gain > 1.0 && sunShare > 0.0)
+	{
+		const vec3 x0 = c.rgb / 255.0;
+		const vec3 x = x0 * (1.0 + (registers.sun_gain - 1.0) * sunShare);
+		c.rgb = 255.0 * max(sun_shoulder(x), min(x0, vec3(1.0)));
+		sunShare = sunShare * registers.sun_gain / (sunShare * registers.sun_gain + 1.0 - sunShare);
+	}
 	if (flag(17) && (!flag(16) || flag(19)))
-		c.rgb *= mix(shadow.params.x, 1.0, shadow_lit());   // corner colours, and the world (19): darkened as the ground is
+	{
+		if (registers.sun_gain > 1.0 && sunShare >= 0.0)   // issue 145: the shadow takes the sun part only (floor 25 %)
+			c.rgb *= max(1.0 - sunShare * (1.0 - shadow_lit()), 0.25);
+		else
+			c.rgb *= mix(shadow.params.x, 1.0, shadow_lit());   // corner colours, and the world (19): darkened as the ground is
+	}
 	c = floor(c);   // the GS works in whole 8-bit steps
 
 	if (flag(4))
@@ -795,6 +827,16 @@ void main()
 		                            packUnorm4x8(vec4(shineTexel / 255.0, clamp(shineMap.r, 0.0, 1.0))),
 		                            0x80000000u | (uint(clamp(shineMap.a, 0.0, 1.0) * 127.0) << 24u) | (pbrMap ? 0x800000u : 0u) |
 		                            (registers.reflect & 0x7FFFFFu));   // issue 118: bit 23 a .pbr map, 23 bits of frame
+	}
+
+	// issue 145: a lit pixel drawn (not blended): its sun share and depth, for the traced shadows (native_rt.comp
+	// sun_record; a pixel drawn over later is told apart there by its depth)
+	if ((registers.sun & 0x80000000u) != 0u && sunShare >= 0.0 && registers.pass == 0u)
+	{
+		const uint i = uint(gl_FragCoord.y) * registers.reflect_width + uint(gl_FragCoord.x);
+		const uvec2 v = uvec2(floatBitsToUint(vView.z), 0x80000000u | ((registers.sun & 0x7FFFFFu) << 8u) | uint(sunShare * 255.0 + 0.5));
+		if ((i & 1u) == 0u) reflectRecords.r[registers.sun_base + (i >> 1u)].xy = v;
+		else reflectRecords.r[registers.sun_base + (i >> 1u)].zw = v;
 	}
 
 	float stored_alpha = flag(10) ? float(uint(c.a) | 0x80u) : c.a;

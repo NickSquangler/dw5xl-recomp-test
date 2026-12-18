@@ -63,8 +63,12 @@ struct DrawPush
     uint32_t vramWords;
     uint32_t reflect;     // issue 116: bit 31 record shiny pixels for the traced reflections, bits 0-23 the frame
     uint32_t reflectWidth;
+    float sunGain;        // issue 145 (SUNLIGHT): the sun part's gain (1 GAME)
+    uint32_t sun;         // bit 31 record each lit pixel's sun share for the traced shadows, bits 0-22 the frame
+    uint32_t sunBase;     // where those records start in the records buffer (uvec4s)
+    uint32_t sunPad;
 };
-static_assert(sizeof(DrawPush) == 32, "DrawPush must match native_draw.vert/.frag");
+static_assert(sizeof(DrawPush) == 48, "DrawPush must match native_draw.vert/.frag");
 
 // The load/store shaders' push constants (native_common.h Registers).
 struct VramPush
@@ -1972,6 +1976,29 @@ void NativeRenderer::shadowLight(const native::Batch &mesh, float out[3]) const
     shadows::steepenLight(game, up, float(degrees), out);
 }
 
+void NativeRenderer::sunLight(const native::Batch &mesh, float out[3]) const
+{
+    if (mesh.light[0] == 0.0f && mesh.light[1] == 0.0f && mesh.light[2] == 0.0f)
+    {
+        for (int k = 0; k < 3; ++k) out[k] = 0.0f;
+        return;
+    }
+    const float key[9] = {mesh.light[0], mesh.light[1], mesh.light[2], mesh.camera.fx, mesh.camera.fy, mesh.camera.cx,
+                          mesh.camera.cy, mesh.camera.za, mesh.camera.zb};
+    if (std::memcmp(key, m_sunKey, sizeof(key)) != 0 || m_sunFrame != m_gameFrame.id)
+    {
+        shadowLight(mesh, m_sun);
+        // the shading's N.L wants the game light's length (unit in practice): the raised one scaled to it
+        const float g = std::sqrt(mesh.light[0] * mesh.light[0] + mesh.light[1] * mesh.light[1] + mesh.light[2] * mesh.light[2]);
+        const float s = std::sqrt(m_sun[0] * m_sun[0] + m_sun[1] * m_sun[1] + m_sun[2] * m_sun[2]);
+        if (s > 1e-9f) for (float &v : m_sun) v *= g / s;
+        else for (int k = 0; k < 3; ++k) m_sun[k] = mesh.light[k];
+        std::memcpy(m_sunKey, key, sizeof(key));
+        m_sunFrame = m_gameFrame.id;
+    }
+    for (int k = 0; k < 3; ++k) out[k] = m_sun[k];
+}
+
 // DW5XL-DEBUG issue 110 step 0: the shadow light (view space, towards the light) in world coordinates, from the frame
 // record's camera, for [native:shadow]
 void NativeRenderer::noteShadowLight(const native::Batch &mesh)
@@ -2701,7 +2728,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             m_fx.ao = ao; m_fx.gi = gi;
             m_fx.lights = lights; m_fx.fire = fire;
             m_fx.sun = sun;
-            std::memcpy(m_fx.light, mesh->light, sizeof(m_fx.light));
+            sunLight(*mesh, m_fx.light);   // issue 145: one sun
             for (int k = 0; k < 3; ++k) m_fx.lightColor[k] = mesh->lightColor[k] / 255.0f;
             m_fx.view = int(native::Scene::effectView());
             m_fx.ofx = c.xyoffset.ofx / 16.0f;
@@ -2715,7 +2742,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_shadow.ao = m_shadow.gi = false;
         m_shadow.view = 0;
         if (!shadows) m_shadow.groundPending = false;
-        std::memcpy(m_light, mesh->light, sizeof(m_light));
+        sunLight(*mesh, m_light);   // issue 145: one sun
         // issue 114: for the next frame's sky: this frame's camera, light, and the world's rotation (its first piece of
         // ground is drawn in world coordinates: its model-to-view is world-to-view; else the game's last record)
         if (mesh->camera.fx != 0.0f)
@@ -2724,7 +2751,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             v.valid = true;
             const float cam[6] = {mesh->camera.fx, mesh->camera.fy, mesh->camera.cx, mesh->camera.cy, mesh->camera.za, mesh->camera.zb};
             std::memcpy(v.camera, cam, sizeof(cam));
-            std::memcpy(v.light, mesh->light, sizeof(v.light));
+            sunLight(*mesh, v.light);   // issue 145: one sun (the sky's disc where the shadows' light is)
             for (int k = 0; k < 3; ++k) { v.lightColor[k] = mesh->lightColor[k] / 255.0f; v.ambient[k] = mesh->ambient[k] / 255.0f; }
             // the game's frame record (arrives with or without the frame queue) first, else a piece of ground
             float record[3][4];
@@ -3062,9 +3089,9 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     {
         flags |= 1u << 16;
         if (worldLight) flags |= 1u << 18;
+        sunLight(*mesh, st.light);   // issue 145: one sun
         for (int k = 0; k < 3; ++k)
         {
-            st.light[k] = mesh->light[k];
             st.lightColor[k] = mesh->lightColor[k];
             st.ambient[k] = mesh->ambient[k];
             st.maxColor[k] = mesh->maxColor[k];
@@ -3137,7 +3164,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
             const uint32_t depth = uint32_t(std::lround(std::min(native::Scene::parallaxDepth(), 127.0f) * 256.0f));   // (bit 31: issue 131's materials)
             st.pad[1] = (m_impl->hdSlot(map) & 0xFFFFu) | (std::min(depth, 0xFFFFu) << 16);
             const bool unlit = mesh->light[0] == 0.0f && mesh->light[1] == 0.0f && mesh->light[2] == 0.0f;
-            for (int k = 0; k < 3; ++k) st.light[k] = unlit ? m_light[k] : mesh->light[k];
+            if (unlit) for (int k = 0; k < 3; ++k) st.light[k] = m_light[k];
+            else sunLight(*mesh, st.light);   // issue 145: one sun
             ++native::counters().parallaxDraws;
         }
     }
@@ -3283,7 +3311,8 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     flags |= 1u << 15;
                     st.pad[1] = 0x80000000u | uint32_t(m_grounds.size() - 1u);
                     const bool unlit = mesh->light[0] == 0.0f && mesh->light[1] == 0.0f && mesh->light[2] == 0.0f;
-                    for (int k = 0; k < 3; ++k) st.light[k] = unlit ? m_light[k] : mesh->light[k];
+                    if (unlit) for (int k = 0; k < 3; ++k) st.light[k] = m_light[k];
+                    else sunLight(*mesh, st.light);   // issue 145: one sun
                     ++native::counters().groundMaterialDraws;
                 }
             }
@@ -3326,13 +3355,15 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         flags = join.flags;
         if (join.texMode == 2) markVramPages();
         if (flags & (1u << 16))   // lit per pixel: this batch's own light (the non-terrain kinds set nothing else from it)
+        {
+            sunLight(*mesh, st.light);   // issue 145: one sun
             for (int k = 0; k < 3; ++k)
             {
-                st.light[k] = mesh->light[k];
                 st.lightColor[k] = mesh->lightColor[k];
                 st.ambient[k] = mesh->ambient[k];
                 st.maxColor[k] = mesh->maxColor[k];
             }
+        }
         if (!sameLight) ++native::counters().meshJoinWhy[5];   // DW5XL-DEBUG: joined with another light
         if (flags & (1u << 26))
         {
@@ -5099,8 +5130,9 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             std::fprintf(stderr, "[rt] shadow light=%.3f,%.3f,%.3f game=%.3f,%.3f,%.3f triangles=%zu prev=%zu states=%zu\n",
                          fx.shadowLight[0], fx.shadowLight[1], fx.shadowLight[2], fx.light[0], fx.light[1], fx.light[2],
                          m_rtVerts.size() / 12u, m_rtPrevVerts.size() / 12u, m_rtStates.size());
+        // issue 145: 0x800 = the lit pixels' sun shares are recorded: the shadow takes the sun part only
         const uint32_t rays = (denoise ? 0x401u : uint32_t(std::clamp(native::Scene::shadowQuality(), 1, 4))) |
-                              (s_view ? 0x100u : 0u);
+                              (s_view ? 0x100u : 0u) | (native::Scene::sunlightGain() > 1.0f ? 0x800u : 0u);
         rtPass(impl.rt, 0u, rays, sp);
         if (denoise)
         {
@@ -5212,7 +5244,7 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             ap.lightStrength = 1.0f;
             if (native::Scene::specular() && native::Scene::specularPbr())   // issue 118: highlights from the records
                 ap.lightFlags |= 8u | ((uint32_t(m_frameSeq) & 0x7FFFFFu) << 9);
-            impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u);
+            impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u + (VkDeviceSize(s.W) * s.H + 1u) / 2u * 16u);
             cmd.set_storage_buffer(0, 12, *impl.reflect);
             mark(4);
             if (rt & native::Scene::RtLights)
@@ -6206,7 +6238,11 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
         rp.op_flags = RENDER_PASS_OP_LOAD_DEPTH_STENCIL_BIT | RENDER_PASS_OP_STORE_DEPTH_STENCIL_BIT;
         rp.render_area = {{0, 0}, {s.W, s.H}};
         // issue 116: shine-mapped draws record their pixels when the reflections are traced
-        impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u);
+        // (issue 145: then the lit pixels' sun shares, two in 16 bytes)
+        impl.ensureReflect(VkDeviceSize(s.W) * s.H * 16u + (VkDeviceSize(s.W) * s.H + 1u) / 2u * 16u);
+        const float sunGain = native::Scene::sunlightGain();
+        const uint32_t sunBits = sunGain > 1.0f && impl.rtCapable && native::Scene::rayTraced(native::Scene::RtShadows)
+                                     ? 0x80000000u | (uint32_t(m_frameSeq) & 0x7FFFFFu) : 0u;
         // (issue 118: also for SPECULAR PBR, whose effect lights take their highlights from the records)
         const uint32_t reflectBits = native::Scene::specular() && ((impl.rtCapable && native::Scene::rayTraced(native::Scene::RtReflections)) ||
                                                                    native::Scene::specularPbr())
@@ -6334,6 +6370,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 push.vramWords = pass.vram_size / 4u;
                 push.reflect = reflectBits | idViewBit;
                 push.reflectWidth = s.W;
+                push.sunGain = sunGain;   // issue 145
+                push.sun = sunBits;
+                push.sunBase = s.W * s.H;
                 cmd.set_viewport({0.0f, 0.0f, float(W), float(H), 0.0f, 1.0f});
                 const int32_t X0 = int32_t(std::ceil(float(sx0) * kx)), Y0 = int32_t(std::ceil(float(sy0) * ky));
                 const int32_t X1 = std::min(int32_t(W), int32_t(std::ceil(float(sx1 + 1) * kx)));

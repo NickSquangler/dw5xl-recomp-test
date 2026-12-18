@@ -536,6 +536,8 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("bloom", text))   // issue 111: off, low, medium, high
         ps2x::native::Scene::setBloom(text == "low" ? 1 : text == "medium" ? 2 : text == "high" ? 3 : 0);
     if (ps2x::settings::loadText("sky", text)) ps2x::native::Scene::setSkyMode(text == "new" ? 1 : 0);   // issue 114: game, new
+    if (ps2x::settings::loadText("sunlight", text))   // issue 145: game, strong (default), very_strong
+        ps2x::native::Scene::setSunlight(text == "game" ? 0 : text == "very_strong" ? 2 : 1);
     if (ps2x::settings::loadText("ray_tracing", text)) ps2x::native::Scene::setRayTracing(text == "on");   // issue 116: on, off
     {
         // issue 116: each traced effect's own switch (A/B; default on)

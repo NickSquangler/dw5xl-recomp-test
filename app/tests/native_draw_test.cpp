@@ -5340,6 +5340,112 @@ void rtChecks()
     Scene::setRayTracing(false);
 }
 
+// Issue 145 (SUNLIGHT): a lit ground mesh (view depth 16) under a lit quad (depth 8.9), both lit as characters (light
+// 100, ambient 30: the sun's share 0.77), the light leaning right as in shadowChecks; sunlight mode 0 GAME, 1 STRONG.
+// Returns the picture (PS2 pixels).
+std::vector<uint32_t> sunlightFrame(int mode, bool rt)
+{
+    using ps2x::native::Scene;
+    Scene::setSunlight(mode);
+    Scene::setShadowQuality(1);
+    Scene::setAmbientOcclusion(false);
+    Scene::setGlobalIllumination(false);
+    Scene::setPerPixelLighting(true);
+    Scene::setRayTracing(rt);
+    ps2x::gs::NativeDenoise::setEnabled(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    std::vector<uint32_t> out;
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return out; }
+    const uint32_t fb = 0, zb = 100;
+    const std::vector<StripVertex> ground = {{0.f, 0.f, 500000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                             {0.f, 192.f, 500000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                             {256.f, 0.f, 500000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                             {256.f, 192.f, 500000u, 128, 128, 128, 128, 0, 0, 1, 255, false}};
+    const std::vector<StripVertex> quad = {{100.f, 60.f, 900000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                           {100.f, 120.f, 900000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                           {160.f, 60.f, 900000u, 128, 128, 128, 128, 0, 0, 1, 255, false},
+                                           {160.f, 120.f, 900000u, 128, 128, 128, 128, 0, 0, 1, 255, false}};
+    for (uint64_t field = 1; field <= 3; ++field)
+    {
+        for (const auto *shape : {&ground, &quad})
+        {
+            auto mesh = std::make_shared<ps2x::native::Batch>(*meshFor(*shape));
+            mesh->field = field;
+            mesh->light[0] = 0.05f; mesh->light[1] = 0.0f; mesh->light[2] = -0.99875f;
+            for (int c = 0; c < 3; ++c) { mesh->lightColor[c] = 100.0f; mesh->ambient[c] = 30.0f; mesh->maxColor[c] = 255.0f; }
+            mesh->maxColor[3] = 128.0f;
+            GSNativeDraw draw;
+            draw.mesh = mesh;
+            for (uint16_t e : {uint16_t(2), uint16_t(3)})
+            {
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb, zb);
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex((*shape)[e - 2 + i]);
+                draw.triangles.push_back(p);
+                draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+            }
+            CHECK(b.SubmitNative(draw));
+        }
+        b.Flush();
+    }
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    out.resize(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    ps2x::gs::NativeDenoise::setEnabled(true);
+    Scene::setRayTracing(false);
+    Scene::setPerPixelLighting(false);
+    Scene::setSunlight(0);
+    return out;
+}
+
+// Issue 145 criteria 2 (in the small) and 3: STRONG makes sunlit pixels >= 1.35x brighter without white; with ray
+// tracing the ground in the quad's shadow loses >= 80 % of its (gained) sun part and keeps >= 25 % of its lit colour;
+// GAME's traced shadow stays today's (60 % of the whole colour).
+void sunlightChecks()
+{
+    using ps2x::native::Scene;
+    const std::vector<uint32_t> game = sunlightFrame(0, false), strong = sunlightFrame(1, false);
+    if (game.empty() || strong.empty()) return;
+    auto red = [](uint32_t p) { return float(p & 0xFFu); };
+    // open ground, away from the quad and its shadow
+    const float g0 = red(game[170u * 256u + 220u]), s0 = red(strong[170u * 256u + 220u]);
+    std::printf("sunlight: open ground GAME %.0f, STRONG %.0f (x%.2f)\n", g0, s0, g0 > 0.0f ? s0 / g0 : 0.0f);
+    CHECK(g0 > 100.0f && s0 >= g0 * 1.35f && s0 < 250.0f);
+    Scene::setRayTracing(true);
+    const bool traced = Scene::rayTracingSupported();
+    Scene::setRayTracing(false);
+    if (!traced) { std::printf("sunlight: no ray tracing, shadow checks skipped\n"); return; }
+    const std::vector<uint32_t> gameRt = sunlightFrame(0, true), strongRt = sunlightFrame(1, true);
+    if (gameRt.empty() || strongRt.empty()) return;
+    // the quad's shadow on the ground: x and y 38..62 (see shadowChecks)
+    double lost = 0.0, sunPart = 0.0, gameRatio = 0.0;
+    uint32_t n = 0, belowFloor = 0;
+    const float share = 0.769f * 1.6f / (0.769f * 1.6f + 0.231f);   // the gained sun share
+    for (uint32_t y = 42; y <= 58; ++y)
+        for (uint32_t x = 42; x <= 58; ++x)
+        {
+            const float lit = s0, shaded = red(strongRt[y * 256u + x]);   // (lit: the open ground; the frames without
+                                                                          // ray tracing have the shadow maps' shadow)
+            lost += lit - shaded;
+            sunPart += lit * share;
+            belowFloor += shaded + 1.0f < lit * 0.25f;
+            gameRatio += red(gameRt[y * 256u + x]) / std::max(g0, 1.0f);
+            ++n;
+        }
+    const double lostShare = sunPart > 0.0 ? lost / sunPart : 0.0;
+    gameRatio /= double(n);
+    std::printf("sunlight: traced shadow STRONG loses %.0f %% of the sun part, %u below the floor; GAME keeps %.2f\n",
+                lostShare * 100.0, belowFloor, gameRatio);
+    CHECK(lostShare >= 0.8 && belowFloor == 0u);
+    CHECK(gameRatio > 0.55 && gameRatio < 0.68);
+}
+
 // Issue 125: the ray-traced sun shadows over frames, the denoiser on or off. The scene of shadowChecks (a quad 7.1
 // units over the ground, the light leaning right) for `frames` frames with a still camera; from frame `moveAt` on the
 // quad stands 2 units further right (its old shadow uncovered). Returns each frame's picture (frames 2.. with ground).
@@ -5674,6 +5780,7 @@ bool vulkanAvailable()
 int main()
 {
     ps2x::native::setGroundNear(false);   // (issue 138: on by default in the game; the checks that want it turn it on)
+    ps2x::native::Scene::setSunlight(0);   // (issue 145: STRONG by default in the game; sunlightChecks turns it on)
 #ifdef _WIN32
     _putenv_s("PS2X_NATIVE_SCENE", "2");
     _putenv_s("PS2X_GS_SYNCREADBACK", "1");   // pictures read back at once (the sprite alignment checks show them)
@@ -5737,6 +5844,7 @@ int main()
         effectViewChecks();   // issue 105 (A1)
         effectsAfterSceneChecks();   // issue 105 (A2)
         rtChecks();                  // issue 116
+        sunlightChecks();            // issue 145
         denoiseChecks();             // issue 125
         reflectDenoiseChecks();      // issue 125 M4
         for (int aa : {1, 2})   // issue 101 M3: the same checks with SMAA and with TAA on (one HUD start for all of them)

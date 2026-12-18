@@ -223,6 +223,16 @@ namespace ps2x::native
     namespace { std::atomic<uint32_t> g_skyBattle{0}; }   // issue 144
     uint32_t Scene::skyBattle() { return g_skyBattle.load(std::memory_order_relaxed); }
     void Scene::newSkyBattle() { g_skyBattle.fetch_add(1, std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_sunlight{1}; }   // issue 145: STRONG by default (owner 2026-12-18)
+    int Scene::sunlight() { return g_sunlight.load(std::memory_order_relaxed); }
+    void Scene::setSunlight(int mode) { g_sunlight.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
+    float Scene::sunlightGain()
+    {
+        static const float s_env = [] { const char *e = std::getenv("PS2X_SUN_GAIN"); return e ? float(std::atof(e)) : 0.0f; }();   // DW5XL-DEBUG
+        if (s_env > 0.0f) return s_env;
+        static const float gains[3] = {1.0f, 1.6f, 2.2f};
+        return gains[sunlight()];
+    }
     // issue 116: RAY TRACING off until judged; each effect's own switch on (A/B); the renderer says whether the GPU can
     namespace { std::atomic<bool> g_rayTracing{false}, g_rtSupported{false}; std::atomic<uint32_t> g_rtMask{Scene::RtAll}; }
     bool Scene::rayTracing() { return g_rayTracing.load(std::memory_order_relaxed); }

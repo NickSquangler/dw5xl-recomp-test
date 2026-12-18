@@ -471,6 +471,10 @@ namespace ps2x::native
         // Issue 144: battles started (the game set its cameras up); 0 = never signalled (replays): the sky then
         // starts a battle after a gap without sky draws
         static uint32_t skyBattle();
+        // Issue 145: SUNLIGHT 0 GAME, 1 STRONG (default), 2 VERY STRONG; the sun part's gain 1.0 / 1.6 / 2.2
+        static int sunlight();
+        static void setSunlight(int mode);
+        static float sunlightGain();
         static void newSkyBattle();
         // Issue 116: RAY TRACING (default off): the existing effects traced against the frame's decoded geometry where
         // the GPU can (ray query). The mask holds each effect's own switch (dw5xl.ini rt_shadows ... rt_reflections,

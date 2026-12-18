@@ -68,6 +68,24 @@ void shadow_trace(ivec2 X)
 	scratch.data[plane1(X)] = floatBitsToUint(1.0 - blocked / float(rays));
 }
 
+// issue 145: a lit pixel's sun share as its draw recorded it (native_draw.frag), or -1 (none, an older frame's, or
+// something else drawn there now); after the shiny pixels' records (two a uvec4)
+float sun_record(ivec2 X)
+{
+	const uint i = plane0(X);
+	const uvec4 r = rt_reflect.r[registers.size.x * registers.size.y + (i >> 1u)];
+	const uvec2 v = (i & 1u) == 0u ? r.xy : r.zw;
+	if ((v.y & 0x80000000u) == 0u)
+		return -1.0;
+	const uint seq = (v.y >> 8u) & 0x7FFFFFu, now = registers.rt_info.y & 0x7FFFFFu;
+	if (seq != now && ((seq + 1u) & 0x7FFFFFu) != now)
+		return -1.0;
+	const float z = uintBitsToFloat(v.x), d = view_depth(gs_z(X));
+	if (gs_z(X) <= 1.5 || abs(z - d) > max(4.0, d * 0.01))
+		return -1.0;
+	return float(v.y & 255u) / 255.0;
+}
+
 void shadow_apply(ivec2 X)
 {
 	const float own = uintBitsToFloat(scratch.data[plane1(X)]);
@@ -83,7 +101,14 @@ void shadow_apply(ivec2 X)
 	if (share <= 0.0)
 		return;
 	const float lit = denoised() ? own : smooth1(X, own, view_depth(gs_z(X)));
-	const float f = mix(1.0, registers.light_strength, (1.0 - lit) * share);
+	float f = mix(1.0, registers.light_strength, (1.0 - lit) * share);
+	if ((registers.rt_info.z & 0x800u) != 0u)
+	{
+		// issue 145 (SUNLIGHT STRONG / VERY STRONG): the shadow takes the pixel's sun part only, down to 25 % of it
+		const float sun = sun_record(X);
+		if (sun >= 0.0)
+			f = max(1.0 - sun * (1.0 - lit), 0.25);
+	}
 	if (f >= 0.999)
 		return;
 	vec4 c = imageLoad(uColor, X);
