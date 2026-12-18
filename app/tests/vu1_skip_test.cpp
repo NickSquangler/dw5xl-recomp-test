@@ -4,7 +4,10 @@
 //    the program runs as before;
 // 2. DW5's character builder on made-up inputs: header, ST, colour, XYZF2 and the vertices the program leaves out.
 // The builder against the real program (captured runs, game data): dw5xl_vu1_lift_test skipcheck <capture>.
+// 3. issue 139: runs the stage copy draws (STAGE OBJECTS / STAGE GROUND FULL) are not executed; the rules for the runs kept.
 #include "runtime/native/native_scene.h"
+#include "runtime/native/native_stage_ground.h"    // issue 139
+#include "runtime/native/native_stage_objects.h"   // issue 139
 #include "../src/dw5xl_native_decoders.h"
 #include "runtime/ps2_vu1.h"
 #include "ps2_runtime.h"
@@ -161,6 +164,115 @@ void runtimeSkip()
     ps2x::native::Scene::setMeshDirect(true);
 }
 
+// Issue 139: runs the stage copy draws are skipped. A made-up object program at 0x400 (kind Prop; its model key and
+// Z mapping from data qword 0) and a made-up ground-patch program at 0x500 (layout from data qword 1.x, one A+D write).
+bool objMatch(const uint8_t *code, uint32_t pc, uint64_t, Kind &kind)
+{
+    uint32_t marker;
+    std::memcpy(&marker, code + 0x3F0, 4);
+    if (marker != kMarker || (pc != 0x400 && pc != 0x500)) return false;
+    kind = pc == 0x400 ? Kind::Prop : Kind::Terrain;
+    return true;
+}
+bool objDecode(const uint8_t *, const VU1State &, Kind kind, Batch &out) { out.kind = kind; out.vertices.resize(3); return true; }
+bool objSkipInfo(const uint8_t *data, const VU1State &state, Kind kind, ps2x::native::SkipInfo &out)
+{
+    uint64_t key;
+    float za;
+    std::memcpy(&key, data, 8);
+    std::memcpy(&za, data + 8, 4);
+    out.za = za;
+    out.adCount = 0;
+    out.groundLayout = 0;
+    if (kind == Kind::Terrain)
+    {
+        uint32_t layout;
+        std::memcpy(&layout, data + 16, 4);
+        out.groundLayout = uint8_t(layout);
+        out.adCount = 1;
+        out.ad[0][0] = 0x1234;   // TEX0_1
+        out.ad[0][1] = 0x06;
+        return true;
+    }
+    out.modelKey = key;
+    return state.pc == 0x400;
+}
+void replacedRuns()
+{
+    PS2Runtime rt;
+    check(rt.memory().initialize(), "memory");
+    uint8_t *code = rt.memory().getVU1Code();
+    uint8_t *data = rt.memory().getVU1Data();
+    writeProgram(code, 0x400);
+    writeProgram(code, 0x500);
+    std::memcpy(code + 0x3F0, &kMarker, 4);
+    rt.memory().write8(0x11008000u, code[0]);
+    ps2x::native::registerProgramDecoder({&objMatch, &objDecode, nullptr, nullptr, nullptr, &objSkipInfo});
+    auto &vu = rt.vu1();
+    auto &n = ps2x::native::counters();
+    const uint64_t key = 0x1234567890ABCDEFull;
+    const auto setRun = [&](uint64_t k, float za, uint32_t layout) {
+        std::memcpy(data, &k, 8);
+        std::memcpy(data + 8, &za, 4);
+        std::memcpy(data + 16, &layout, 4);
+    };
+    const auto ran = [&](uint32_t pc) {
+        const uint64_t before = vu.state().cycles;
+        vu.execute(code, 16384, data, 16384, rt.gs(), &rt.memory(), pc, 0, 0, 100000);
+        return vu.state().cycles > before;
+    };
+    auto objects = std::make_shared<ps2x::native::StageObjects>();
+    objects->runKeys = {key};
+    ps2x::native::setStageObjects(objects);
+    ps2x::native::setStageGround(std::make_shared<ps2x::native::StageGround>());
+    ps2x::native::Scene::setDrawNative(true);
+    rt.memory().gs().vsyncTick.store(100);
+
+    ps2x::native::Scene::setStageObjectsFull(false);
+    ps2x::native::Scene::setStageGroundFull(false);
+    setRun(0, -300.0f, 1);
+    check(ran(0x500), "GAME: the ground pass's first grid patch runs");
+    setRun(0, -300.0f, 3);
+    check(ran(0x500), "GAME: a ground patch runs");
+    setRun(key, -300.0f, 0);
+    check(ran(0x400) && ran(0x400), "GAME: object runs run");
+    check(n.replacedSkipped[0] == 0 && n.replacedSkipped[1] == 0, "GAME: nothing skipped");
+
+    ps2x::native::Scene::setStageObjectsFull(true);
+    ps2x::native::Scene::setStageGroundFull(true);
+    ++n.objectFrames;        // the copies were drawn
+    ++n.stageGroundFrames;
+    rt.memory().gs().vsyncTick.store(101);
+    ps2x::native::replacedOtherRun();   // another program: a new ground pass follows
+    setRun(0, -300.0f, 3);
+    check(ran(0x500) == false && n.replacedSkipped[1] == 1, "FULL: a block patch before the pass's first grid patch is skipped");
+    setRun(0, -300.0f, 1);
+    check(ran(0x500) && n.replacedKept[1] >= 1, "FULL: the pass's first grid patch runs");
+    check(ran(0x500) && n.replacedSkipped[1] == 1, "FULL: the pass's next grid patch runs too (a frame's first is known on the GS side only)");
+    setRun(0, -300.0f, 4);
+    check(ran(0x500) == false && n.replacedSkipped[1] == 2, "FULL: a block patch after it is skipped");
+    setRun(key, -300.0f, 0);
+    check(ran(0x400), "FULL: the field's first object run runs (the look)");
+    check(ran(0x400) == false && n.replacedSkipped[0] == 1, "FULL: the next object run of a stage model is skipped");
+    setRun(key + 1, -300.0f, 0);
+    check(ran(0x400), "FULL: a run of another model runs");
+    setRun(key, -60.0f, 0);
+    check(ran(0x400) && n.replacedKept[3] >= 1, "FULL: a run with another camera (the far view) runs");
+    rt.memory().gs().vsyncTick.store(200);   // the copies not drawn for many fields
+    setRun(key, -300.0f, 0);
+    check(ran(0x400), "FULL: a new field's look run runs");
+    check(ran(0x400) && n.replacedKept[2] >= 1, "FULL: copies not drawn lately: object runs run");
+    ps2x::native::replacedOtherRun();
+    setRun(0, -300.0f, 1);
+    ran(0x500);
+    setRun(0, -300.0f, 3);
+    check(ran(0x500), "FULL: ground not drawn lately: patches run");
+    ps2x::native::Scene::setStageObjectsFull(false);
+    ps2x::native::Scene::setStageGroundFull(false);
+    ps2x::native::setStageObjects(nullptr);
+    ps2x::native::setStageGround(nullptr);
+}
+
 // Character program inputs: header at TOP (4 quadwords, the vertex count in the 4th), then per vertex
 // (u, v, flag word, bones) and per bone (normal, bone base) and position; a bone's clip matrix (columns) at
 // base + 296, its three light rows at base + 16.
@@ -246,6 +358,7 @@ int main()
     setenv("PS2X_NATIVE_SCENE", "2", 1);
     runtimeSkip();
     characterBuilder();
+    replacedRuns();   // issue 139
     std::printf("%s (%d failed)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;
 }

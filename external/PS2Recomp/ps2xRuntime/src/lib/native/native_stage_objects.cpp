@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -51,6 +52,98 @@ namespace ps2x::native
     bool isStageObjectRun(const StageObjects &objects, uint64_t modelKey)
     {
         return modelKey && std::binary_search(objects.runKeys.begin(), objects.runKeys.end(), modelKey);
+    }
+
+    // Issue 139: the VU1 thread's view of the frame (one VU1 thread: thread_local keeps it free of locks)
+    namespace
+    {
+        struct SkipThread
+        {
+            float nearZa = 0.0f;          // the near layer's Z mapping, from the last kept grid patch
+            bool nearKnown = false;
+            bool groundPass = false;      // the last decoded run was a ground patch
+            bool gridKept = false;        // this ground pass's first grid patch ran
+            uint64_t keptField[2] = {~0ull, ~0ull};   // props, buildings: the field whose look run ran
+            uint64_t objectFrames = 0, objectField = 0, groundFrames = 0, groundField = 0;
+        };
+        thread_local SkipThread t_skip;
+        bool skipSwitch(const char *compareVar)
+        {
+            const char *off = std::getenv("PS2X_SKIP_REPLACED");
+            if (off && *off == '0') return false;
+            const char *cmp = std::getenv(compareVar);
+            return !(cmp && *cmp && *cmp != '0');
+        }
+        // the stage copy drew within the last fields (its counter moved); the GS worker can be a few fields behind
+        bool drawnLately(uint64_t now, uint64_t field, uint64_t &seen, uint64_t &seenField)
+        {
+            if (now != seen) { seen = now; seenField = field; }
+            return seen != 0 && field - seenField <= 8u;
+        }
+    }
+    void replacedOtherRun() { t_skip.groundPass = false; }
+    bool skipReplacedRun(const ProgramDecoder &decoder, const uint8_t *vuData, const VU1State &state, Kind kind,
+                         uint64_t field, SkipInfo &info)
+    {
+        static const bool objectsOn = skipSwitch("PS2X_STAGE_OBJECTS_COMPARE");
+        static const bool groundOn = skipSwitch("PS2X_STAGE_GROUND_COMPARE");
+        SkipThread &t = t_skip;
+        info.adCount = 0;
+        info.groundLayout = 0;
+        if (!decoder.skipInfo || (kind != Kind::Terrain && kind != Kind::Prop && kind != Kind::Building) ||
+            !decoder.skipInfo(vuData, state, kind, info))
+        {
+            t.groundPass = false;
+            return false;
+        }
+        auto &n = counters();
+        if (info.groundLayout)
+        {
+            // grid patches (layouts 1, 2) always run: the stage ground and the objects are built at a game frame's first
+            // one, and which grid patch is a frame's first is known only on the GS side (the frame records reach it in GS
+            // order; a pass's first patch fell in the frame before in 2.6 % of frames: out/139/on1, compare.log)
+            if (!t.groundPass) t.gridKept = false;
+            t.groundPass = true;
+            if (info.groundLayout == 1 || info.groundLayout == 2)
+            {
+                t.gridKept = true;   // runs: the stage ground is built at it, and it names the stage
+                t.nearZa = info.za;
+                t.nearKnown = true;
+                ++n.replacedKept[1];
+                return false;
+            }
+            if (!groundOn || !Scene::drawNative() || !Scene::stageGroundFull() || !stageGround()) return false;
+            if (!drawnLately(n.stageGroundFrames.load(std::memory_order_relaxed), field, t.groundFrames, t.groundField))
+            {
+                ++n.replacedKept[2];
+                return false;
+            }
+            ++n.replacedSkipped[1];
+            return true;
+        }
+        t.groundPass = false;
+        if (!objectsOn || !Scene::drawNative() || !Scene::stageObjectsFull()) return false;
+        const auto objects = stageObjects();
+        if (!objects || !isStageObjectRun(*objects, info.modelKey)) return false;
+        if (!t.nearKnown || std::fabs(info.za - t.nearZa) > 0.01f * std::fabs(t.nearZa) + 1.0f)
+        {
+            ++n.replacedKept[3];   // (the backend's rule: another camera's runs stay the game's)
+            return false;
+        }
+        const int k = kind == Kind::Building ? 1 : 0;
+        if (t.keptField[k] != field)
+        {
+            t.keptField[k] = field;   // one run of the kind per field runs: the renderer keeps the look from it
+            ++n.replacedKept[0];
+            return false;
+        }
+        if (!drawnLately(n.objectFrames.load(std::memory_order_relaxed), field, t.objectFrames, t.objectField))
+        {
+            ++n.replacedKept[2];
+            return false;
+        }
+        ++n.replacedSkipped[0];
+        return true;
     }
 
     void noteObjectRun(const GSNativeDraw &draw, const float (*stageToView)[4], StageObjectsLooks &looks)

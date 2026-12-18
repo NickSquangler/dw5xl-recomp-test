@@ -1,6 +1,7 @@
 #include "runtime/ps2_vu1.h"
 #include "../capture_key.h"
 #include "runtime/native/native_scene.h"
+#include "runtime/native/native_stage_objects.h"   // issue 139
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
@@ -2250,6 +2251,24 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     {
         m_nativeBatch.reset();
         m_nativeEntryPc = m_state.pc;
+        // Issue 139: a run the stage copy draws (STAGE OBJECTS / STAGE GROUND FULL) is not executed and sends no
+        // packet; a ground patch's A+D register writes still go to the GS, so its registers are left as the run would
+        {
+            thread_local ps2x::native::SkipInfo info;
+            if (ps2x::native::skipReplacedRun(*decoder, vuData, m_state, kind, memory->gs().vsyncTick.load(std::memory_order_acquire), info))
+            {
+                if (info.adCount)
+                {
+                    uint8_t packet[16 * 17];
+                    const uint64_t tag[2] = {uint64_t(info.adCount) | (1ull << 15) | (1ull << 60), 0xEull};   // PACKED, EOP, A+D
+                    std::memcpy(packet, tag, 16);
+                    std::memcpy(packet + 16, info.ad, 16u * info.adCount);
+                    memory->submitGifPacket(GifPathId::Path1, packet, 16u * (info.adCount + 1u));
+                }
+                m_lastRunLifted = false;
+                return;
+            }
+        }
         const bool wanted = kind == ps2x::native::Kind::Character || kind == ps2x::native::Kind::Weapon ? true
                             : kind == ps2x::native::Kind::Terrain  ? ps2x::native::Scene::nativeTerrain()
                             : kind == ps2x::native::Kind::Prop     ? ps2x::native::Scene::nativeProps()
@@ -2316,8 +2335,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 ps2x::native::Scene::instance().add(std::move(batch));
         }
     }
-    else if (m_unit == Unit::VU1 && m_state.pc != m_nativeEntryPc)
-        m_nativeBatch.reset(); // another program: its packets stay on the PS2 path
+    else if (m_unit == Unit::VU1)
+    {
+        ps2x::native::replacedOtherRun();   // issue 139: ends a ground pass
+        if (m_state.pc != m_nativeEntryPc)
+            m_nativeBatch.reset(); // another program: its packets stay on the PS2 path
+    }
     m_lastRunLifted = false;
     if (!m_verifyShadow && runLiftedChecked(vuCode, codeSize, vuData, dataSize, gs, memory))
     {

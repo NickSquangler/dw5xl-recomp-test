@@ -163,6 +163,15 @@ namespace ps2x::native
     // without running it (equal in what the GS uses: GIF tags, register values, ADC), and the CLIP register the run
     // leaves (later runs of other programs read it). With PS2X_SKIP_NATIVE_VU1=1 (Scene::skipVu1) such runs are not
     // executed: the built packet goes to the GS with the batch. false: the program runs.
+    // Issue 139: see ProgramDecoder::skipInfo
+    struct SkipInfo
+    {
+        uint64_t modelKey = 0;
+        float za = 0.0f;
+        uint8_t groundLayout = 0;   // 1-4: a near ground patch (issue 129), 0 other
+        uint32_t adCount = 0;       // A+D writes (data, address) the run's packet makes, in order
+        uint64_t ad[16][2] = {};
+    };
     struct ProgramDecoder
     {
         bool (*match)(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind) = nullptr;
@@ -176,6 +185,10 @@ namespace ps2x::native
         // Issue 135 step 8b (optional): `decode` and `direct` in one walk over the run, with the same results; false
         // where `decode` would refuse. Used instead of the two when the run is drawn direct (PS2X_ONE_PASS=0: the two).
         bool (*decodeDirect)(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &batch, uint32_t &clip) = nullptr;
+        // Issue 139 (optional): what deciding to skip a run needs, cheaply from its inputs: the model key `decode` would
+        // give, the camera's Z mapping, a ground patch's layout and the A+D register writes its packet carries (the
+        // header's). false: not such a run (it runs as before).
+        bool (*skipInfo)(const uint8_t *vuData, const VU1State &state, Kind kind, SkipInfo &out) = nullptr;
     };
     void registerProgramDecoder(const ProgramDecoder &decoder);   // at start, before VU1 runs
     const ProgramDecoder *findProgramDecoder(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind);
@@ -254,6 +267,10 @@ namespace ps2x::native
         // the game's look yet, host time to build the jobs; DW5XL-DEBUG compare (PS2X_STAGE_OBJECTS_COMPARE=1) as 133's
         std::atomic<uint64_t> objectFrames{0}, objectInstances{0}, objectNear{0}, objectFar{0}, objectCulled{0}, objectJobs{0},
             objectVertices{0}, objectTriangles{0}, objectUploads{0}, objectLeftOut{0}, objectNoLook{0}, objectBuildNs{0};
+        // issue 139: VU1 runs not executed because the stage copy draws them (objects, ground patches), and runs kept:
+        // [0] a look refresh (one object run per kind and field), [1] a grid patch (they run), [2] the copy
+        // not drawn lately, [3] another camera (the far view)
+        std::atomic<uint64_t> replacedSkipped[2] = {}, replacedKept[4] = {};
         std::atomic<uint64_t> objectCompared{0}, objectGamePixels{0}, objectCovered{0}, objectDepthOk{0};
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the

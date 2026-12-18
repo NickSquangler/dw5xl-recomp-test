@@ -895,6 +895,12 @@ namespace ps2x_dev
                                  int(ps2x::native::Scene::skipVu1()), (unsigned long long)n.skipped[0].load(),
                                  (unsigned long long)n.skipped[1].load(), (unsigned long long)n.skipped[2].load(),
                                  (unsigned long long)n.skipped[3].load());
+                // Issue 139: runs the stage copy draws, not executed; kept: look / first grid patch / copy not drawn / other camera
+                if (ps2x::native::Scene::enabled())
+                    std::fprintf(stderr, "[native:replaced] skipped objects=%llu ground=%llu kept look/grid/notDrawn/otherCamera=%llu/%llu/%llu/%llu\n",
+                                 (unsigned long long)n.replacedSkipped[0].load(), (unsigned long long)n.replacedSkipped[1].load(),
+                                 (unsigned long long)n.replacedKept[0].load(), (unsigned long long)n.replacedKept[1].load(),
+                                 (unsigned long long)n.replacedKept[2].load(), (unsigned long long)n.replacedKept[3].load());
                 // Issue 135 step 1: runs not executed and sent as values without a packet (PS2X_MESH_DIRECT, default on)
                 if (ps2x::native::Scene::enabled())
                     std::fprintf(stderr, "[native:direct] on=%d runs chars=%llu terrain=%llu buildings=%llu props=%llu weapons=%llu drawn direct=%llu packetMade=%llu joined=%llu notJoined=%llu (none/group/kind/texture/state %llu/%llu/%llu/%llu/%llu) joinedOtherLight=%llu\n",

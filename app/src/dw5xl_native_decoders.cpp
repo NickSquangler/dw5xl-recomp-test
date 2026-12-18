@@ -161,6 +161,28 @@ namespace ps2x::native
         return true;
     }
 
+    namespace
+    {
+        // A2 step 2: a key for a world run's model-space data (positions of its first batch's first vertices as sent)
+        uint64_t worldModelKey(const uint8_t *vuData, uint32_t top, Kind kind)
+        {
+            const uint32_t first = top + 2u;   // the first batch's positions
+            uint64_t key = 0xcbf29ce484222325ull;
+            const uint32_t n0 = uint32_t(qw(vuData, top + 1u).i[0]) & 0x7FFFu;
+            for (uint32_t i = 0; i < std::min<uint32_t>(n0, 4u); ++i)
+            {
+                const Q pos = qw(vuData, first + i);
+                for (int k = 0; k < 3; ++k)
+                {
+                    uint32_t bits;
+                    std::memcpy(&bits, &pos.f[k], 4);
+                    key = (key ^ bits) * 0x100000001b3ull;
+                }
+            }
+            return (key ^ uint64_t(kind)) * 0x100000001b3ull | 1u;
+        }
+    }
+
     bool decodeWorldBatch(const uint8_t *vuData, const VU1State &state, Kind kind, Batch &out)
     {
         float m[4][4]; // the clip matrix: vf1-vf4 are its columns
@@ -212,22 +234,7 @@ namespace ps2x::native
             for (int k = 0; k < 3; ++k) out.modelToView[r][k] = s.sr[r][k];
             out.modelToView[r][3] = s.t[r];
         }
-        {
-            const uint32_t first = top + 2u;   // the first batch's positions
-            uint64_t key = 0xcbf29ce484222325ull;
-            const uint32_t n0 = uint32_t(qw(vuData, top + 1u).i[0]) & 0x7FFFu;
-            for (uint32_t i = 0; i < std::min<uint32_t>(n0, 4u); ++i)
-            {
-                const Q pos = qw(vuData, first + i);
-                for (int k = 0; k < 3; ++k)
-                {
-                    uint32_t bits;
-                    std::memcpy(&bits, &pos.f[k], 4);
-                    key = (key ^ bits) * 0x100000001b3ull;
-                }
-            }
-            out.modelKey = (key ^ uint64_t(kind)) * 0x100000001b3ull | 1u;
-        }
+        out.modelKey = worldModelKey(vuData, top, kind);
         // The light in model space (vf5-vf7, x) turned into view space: the program lights with N.L in model space,
         // the same number in view space (the rotation keeps lengths and angles).
         const bool lit = kind != Kind::Prop;   // props: colour = floor(vertex colour * vf11), no light
@@ -286,6 +293,8 @@ namespace ps2x::native
             }
         }
     } // namespace
+
+    static int groundLayoutMatched() { return t_groundLayout; }   // issue 139 (skip info, below)
 
     bool isGroundPatchProgram(const uint8_t *vuCode, uint32_t pc, uint64_t codeGeneration, Kind &kind)
     {
@@ -974,12 +983,70 @@ bool decodeWeapon(const uint8_t *data, const VU1State &state, Kind, ps2x::native
 }
 } // namespace
 
+// Issue 139: what skipping a run needs (ProgramDecoder::skipInfo). Objects (props, buildings): the model key and the
+// camera's Z mapping, as decodeWorldBatch gives them; their packets carry no A+D writes (issue 135 shapes). Ground
+// patches: the layout, the Z mapping and the header's A+D writes (TEX1, TEX0, MIPTBP1, CLAMP, per pass), which the
+// skipped run still sends.
+namespace
+{
+    bool cameraZa(const VU1State &state, float &za)
+    {
+        float m[4][4];
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r)
+                m[r][c] = state.vf[1 + c][r];
+        const ps2x::native::Split s = ps2x::native::splitClip(m);
+        za = s.cam.za;
+        return s.ok;
+    }
+    bool worldSkipInfo(const uint8_t *vuData, const VU1State &state, ps2x::native::Kind kind, ps2x::native::SkipInfo &out)
+    {
+        if (kind != ps2x::native::Kind::Prop && kind != ps2x::native::Kind::Building) return false;
+        if (!cameraZa(state, out.za)) return false;
+        out.modelKey = ps2x::native::worldModelKey(vuData, state.top & 0x3FFu, kind);
+        out.groundLayout = 0;
+        out.adCount = 0;
+        return true;
+    }
+    bool groundSkipInfo(const uint8_t *vuData, const VU1State &state, ps2x::native::Kind, ps2x::native::SkipInfo &out)
+    {
+        const int layout = ps2x::native::groundLayoutMatched();
+        if (layout < 1 || layout > 4 || !cameraZa(state, out.za)) return false;
+        const uint32_t top = state.top & 0x3FFu, header = layout == 2 || layout == 4 ? 10u : 5u;
+        out.groundLayout = uint8_t(layout);
+        out.modelKey = 0;
+        out.adCount = 0;
+        // the header: GIF tags of A+D writes (PACKED, one register, A+D), each followed by its writes
+        for (uint32_t q = 0; q < header;)
+        {
+            uint64_t lo, hi;
+            std::memcpy(&lo, vuData + ((top + q) & 0x3FFu) * 16u, 8);
+            std::memcpy(&hi, vuData + ((top + q) & 0x3FFu) * 16u + 8u, 8);
+            const uint32_t nloop = uint32_t(lo & 0x7FFFu), nreg = uint32_t(lo >> 60);
+            if (((lo >> 58) & 3u) != 0u || nreg != 1u || (hi & 0xFu) != 0xEu || q + 1u + nloop > header ||
+                out.adCount + nloop > 16u)
+                return false;
+            for (uint32_t k = 0; k < nloop; ++k)
+            {
+                const uint8_t *w = vuData + ((top + q + 1u + k) & 0x3FFu) * 16u;
+                std::memcpy(&out.ad[out.adCount][0], w, 8);
+                std::memcpy(&out.ad[out.adCount][1], w + 8, 8);
+                ++out.adCount;
+            }
+            q += 1u + nloop;
+        }
+        return out.adCount > 0;
+    }
+}
+
 void install()
 {
     ps2x::native::registerProgramDecoder({&matchCharacter, &decodeCharacter, &buildCharacter, &directCharacter, &decodeDirectCharacter});
-    ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch});
+    ps2x::native::registerProgramDecoder({&ps2x::native::isWorldProgram, &ps2x::native::decodeWorldBatch, nullptr, nullptr, nullptr,
+                                          &worldSkipInfo});   // issue 139: skipInfo
     ps2x::native::registerProgramDecoder({&matchWeapon, &decodeWeapon});
-    ps2x::native::registerProgramDecoder({&ps2x::native::isGroundPatchProgram, &ps2x::native::decodeGroundPatchBatch});   // issue 129
+    ps2x::native::registerProgramDecoder({&ps2x::native::isGroundPatchProgram, &ps2x::native::decodeGroundPatchBatch, nullptr,
+                                          nullptr, nullptr, &groundSkipInfo});   // issue 129; issue 139: skipInfo
 }
 } // namespace dw5xl::native_decoders
 

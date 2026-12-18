@@ -1847,6 +1847,28 @@ void run(const std::string &prefix, int count)
     long triDrawn[4] = {}, triDrawnNotInFront[4] = {}, triCulled[4] = {}, triBehind[4] = {}, triOffScreen[4] = {}, triOnScreen[4] = {},
          triAcrossNear[4] = {};
     std::map<std::string, long> adRegs;
+    // Issue 139 (PS2X_SKIPCHECK_REPLACED=<game folder>,<stage file entry>): skip only what the game skips with STAGE
+    // OBJECTS / STAGE GROUND FULL: object runs whose key is one of the stage file's models', and block ground patches
+    // (layouts 3, 4); characters and everything else run. A skipped ground patch sends its header's
+    // A+D writes (the decoder's skip info): compared with the registers its packet leaves.
+    std::set<uint64_t> replacedKeys;
+    const bool replaced = std::getenv("PS2X_SKIPCHECK_REPLACED") != nullptr;
+    if (replaced)
+    {
+        const std::string arg = std::getenv("PS2X_SKIPCHECK_REPLACED");
+        const size_t comma = arg.rfind(',');
+        require(comma != std::string::npos, "PS2X_SKIPCHECK_REPLACED=<game folder>,<entry>");
+        std::vector<uint8_t> file;
+        dw5xl::stage_objects::Objects objs;
+        require(dw5xl::stage_objects::readEntry(arg.substr(0, comma), std::atoi(arg.c_str() + comma + 1), file) &&
+                    dw5xl::stage_objects::parse(file.data(), file.size(), objs), "stage file");
+        for (const auto &m : objs.models)
+            for (int l = 0; l < 2; ++l)
+                for (uint64_t k : m.levels[l].runKeys) replacedKeys.insert(k);
+        dw5xl::native_decoders::install();
+    }
+    bool groundPass = false, gridKept = false;
+    long groundAdSame = 0, groundAdDiffer = 0, groundAdNone = 0, keptGrid = 0, objectsNotStage = 0;
     int shown = 0;
     const int maxShown = std::getenv("PS2X_SKIPCHECK_SHOW") ? std::atoi(std::getenv("PS2X_SKIPCHECK_SHOW")) : 10;
     // a bundle (<prefix> ending in .bundle: the F11 scene capture's one file) or one file per run
@@ -1897,8 +1919,15 @@ void run(const std::string &prefix, int count)
         }
         else
         {
-            for (size_t a = 0; a < 16384; ++a)
-                if (image[a] != realEndData[a]) simData[a] = image[a];
+            // a quadword the VIF wrote may keep some bytes the game's last run left (equal there by chance): a quadword
+            // with any changed byte is taken whole (issue 139: byte by byte, such bytes kept the skip world's value)
+            static const bool byBytes = std::getenv("PS2X_SKIPCHECK_BYTES") != nullptr;
+            for (size_t q = 0; q < 16384; q += 16)
+                if (std::memcmp(&image[q], &realEndData[q], 16) != 0)
+                {
+                    if (byBytes) { for (size_t a = q; a < q + 16; ++a) if (image[a] != realEndData[a]) simData[a] = image[a]; }
+                    else std::memcpy(&simData[q], &image[q], 16);
+                }
             VU1State next = initial, capCopy = initial, endCopy = realEnd, simCopy = simEnd;
             auto cap = registers(capCopy), end = registers(endCopy), s = registers(simCopy), n = registers(next);
             for (size_t r = 0; r < cap.size(); ++r)
@@ -1911,11 +1940,51 @@ void run(const std::string &prefix, int count)
         exec(code, image.data(), initial, gifReal, realEndData, realEnd);   // the game's run
         havePrev = true;
         Kind kind{};
-        bool mine = false;
-        if (ps2x::native::isCharacterProgram(code.data(), initial.pc, uint64_t(capture) + 1u)) { kind = Kind::Character; mine = true; }
+        bool mine = false, groundRun = false;
+        if (ps2x::native::isCharacterProgram(code.data(), initial.pc, uint64_t(capture) + 1u)) { kind = Kind::Character; mine = !replaced; }
         else if (ps2x::native::isWorldProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind)) mine = true;
+        else if (replaced && ps2x::native::isGroundPatchProgram(code.data(), initial.pc, uint64_t(capture) + 1u, kind))
+        {
+            groundRun = true;
+            ps2x::native::Kind k2{};
+            const ps2x::native::ProgramDecoder *dec = ps2x::native::findProgramDecoder(code.data(), initial.pc, uint64_t(capture) + 1u, k2);
+            ps2x::native::SkipInfo info;
+            if (!groundPass) gridKept = false;   // a new ground pass
+            groundPass = true;
+            if (dec && dec->skipInfo && dec->skipInfo(image.data(), initial, kind, info))
+            {
+                if (info.groundLayout == 1 || info.groundLayout == 2) { gridKept = true; ++keptGrid; }   // grid patches run
+                else
+                {
+                    mine = true;
+                    // the registers the game's packet leaves (last value per A+D address) against the skip's writes
+                    std::vector<uint8_t> g, d2;
+                    VU1State s2{};
+                    exec(code, image.data(), initial, g, d2, s2);
+                    std::map<uint32_t, uint64_t> game, ours;
+                    for (const auto &a : parse(g).ad) game[a.first] = a.second;
+                    for (uint32_t i = 0; i < info.adCount; ++i) ours[uint32_t(info.ad[i][1] & 0xFF)] = info.ad[i][0];
+                    (game == ours ? groundAdSame : groundAdDiffer)++;
+                }
+            }
+            else ++groundAdNone;
+        }
+        if (!groundRun) groundPass = false;
+        {   // PS2X_SKIPCHECK_REPLACED_ONLY=objects|ground: skip only that part
+            static const char *only = std::getenv("PS2X_SKIPCHECK_REPLACED_ONLY");
+            if (replaced && only && std::string(only) == (groundRun ? "objects" : "ground")) mine = false;
+        }
+        if (replaced && mine && !groundRun)
+        {
+            ps2x::native::Batch probe;
+            const bool object = kind == Kind::Prop || kind == Kind::Building;
+            mine = object && ps2x::native::decodeWorldBatch(image.data(), initial, kind, probe) && replacedKeys.count(probe.modelKey) != 0;
+            if (!mine && object) ++objectsNotStage;
+        }
         const auto decode = [&](const uint8_t *d, const VU1State &st, ps2x::native::Batch &b) {
-            return kind == Kind::Character ? ps2x::native::decodeCharacterBatch(d, st, b) : ps2x::native::decodeWorldBatch(d, st, kind, b);
+            return kind == Kind::Character ? ps2x::native::decodeCharacterBatch(d, st, b)
+                   : groundRun             ? ps2x::native::decodeGroundPatchBatch(d, st, kind, b)
+                                           : ps2x::native::decodeWorldBatch(d, st, kind, b);
         };
         char name[32];
         std::snprintf(name, sizeof(name), "pc %04x%s", initial.pc, mine ? " (decoded kind)" : "");
@@ -2090,6 +2159,14 @@ void run(const std::string &prefix, int count)
                             if (shown < maxShown)
                                 std::cout << "  first GS-visible difference at word " << w << " of " << va.size() << ": " << std::hex << va[w]
                                           << " vs " << vb[w] << std::dec << "\n";
+                            if (shown < maxShown)   // issue 139: which A+D registers differ
+                            {
+                                const Packet pa = parse(gifReal), pb = parse(gifSim);
+                                for (size_t i = 0; i < std::min(pa.ad.size(), pb.ad.size()); ++i)
+                                    if (pa.ad[i] != pb.ad[i])
+                                        std::cout << "    A+D " << std::hex << pa.ad[i].first << ": " << pa.ad[i].second << " vs " << pb.ad[i].first
+                                                  << ": " << pb.ad[i].second << std::dec << "\n";
+                            }
                             break;
                         }
                 }
@@ -2198,7 +2275,11 @@ void run(const std::string &prefix, int count)
     for (int k = 0; k < 5; ++k)
         std::cout << "  time " << (k < 4 ? kn[k] : "other programs") << ": runs " << execRuns[k] << ", program " << (execRuns[k] ? execNs[k] / execRuns[k] : 0)
                   << " ns/run" << (k < 4 ? ", decode " + std::to_string(execRuns[k] ? decodeNs[k] / execRuns[k] : 0) + " ns/run" : std::string()) << "\n";
-    std::cout << ((packetsDiffer == 0 && batchesDiffer == 0) ? "SAME" : "DIFFERENT")
+    if (replaced)
+        std::cout << "  replaced (issue 139): object runs of other models (run) " << objectsNotStage << ", grid patches (run) "
+                  << keptGrid << ", skipped ground patches whose A+D writes leave the registers as their packet " << groundAdSame
+                  << ", not " << groundAdDiffer << ", no skip info " << groundAdNone << "\n";
+    std::cout << ((packetsDiffer == 0 && batchesDiffer == 0 && groundAdDiffer == 0) ? "SAME" : "DIFFERENT")
               << " (the remaining runs' packets and the skipped runs' batches as in the game)\n";
 }
 } // namespace skipcheck

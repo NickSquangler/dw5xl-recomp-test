@@ -89,6 +89,16 @@ namespace ps2x::native
     // whether a run is one of the drawn models' (left out with FULL)
     bool isStageObjectRun(const StageObjects &objects, uint64_t modelKey);
 
+    // Issue 139 (VU1 thread): should this decoded run be skipped (not executed, no packet) because the stage copy draws
+    // it? Objects: STAGE OBJECTS FULL, the key a stage object run's, the near layer's camera, the copy drawn in the last
+    // fields, and not the first run of its kind in this field (that one runs: the look comes from it). Ground: STAGE
+    // GROUND FULL, the stage found and its ground drawn lately, and a block patch (layouts 3, 4): grid patches run (the
+    // stage ground and the objects are built at a game frame's first one, known only on the GS side). info.adCount > 0: the caller sends those A+D writes instead of the packet.
+    // PS2X_SKIP_REPLACED=0 off; off with PS2X_STAGE_OBJECTS_COMPARE / PS2X_STAGE_GROUND_COMPARE (they need the runs).
+    bool skipReplacedRun(const ProgramDecoder &decoder, const uint8_t *vuData, const VU1State &state, Kind kind,
+                         uint64_t field, SkipInfo &info);
+    void replacedOtherRun();   // a VU1 run of a program without a decoder (ends a ground pass)
+
     struct ObjectDrawGroup
     {
         uint32_t group = 0;
