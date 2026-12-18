@@ -79,6 +79,7 @@ namespace ps2x::native
         // so the stage ground can take its draw state from a grid patch. Not recorded.
         uint8_t groundLayout = 0;
         bool traceOnly = false;         // issue 138: only for the ray-traced scene (its triangles are not drawn)
+        bool groundSplat = false;       // issue 146: the full stage ground drawn from the stage's weight map (one pass)
         uint64_t groundUnderTex0 = 0;   // issue 137: a border quad of the full stage ground: the TEX0 of the floor texture under it (0: none)
         std::vector<Vertex> vertices;
         // Issue 135 step 1: what the program's packet carries after the 4 header qwords, per vertex ST, RGBAQ, XYZF2 in

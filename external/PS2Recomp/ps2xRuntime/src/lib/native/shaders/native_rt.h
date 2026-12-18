@@ -110,11 +110,18 @@ bool rt_trace(vec3 o, vec3 d, float tMin, float tMax, bool first, uint mask, out
 	bary = rayQueryGetIntersectionBarycentricsEXT(q, true);
 	return true;
 }
-// blocked by an object (the ground does not block: see the renderer's note on its part)
-bool rt_blocked(vec3 o, vec3 d, float tMin, float tMax)
+// Issue 143: the ground blocks rays too, but not the stretch right after a ray's start. The picture's ground can lie
+// off the traced ground under it (the relief of the fine near cells, up to about 8 view units; the depth's own
+// precision far away), so a ray counts the ground only once it has risen a clear height over its start's surface:
+// the distance along a ray d from a surface with normal n at view depth z until then.
+float rt_ground_from(vec3 n, vec3 d, float z) { return (10.0 + z * 0.0005) / max(dot(n, d), 0.05); }
+// blocked by an object, or by the ground from groundFrom on (a negative groundFrom: objects only)
+bool rt_blocked(vec3 o, vec3 d, float tMin, float tMax, float groundFrom)
 {
 	float t; uint prim; vec2 bary;
-	return rt_trace(o, d, tMin, tMax, true, kRtObjects, t, prim, bary);
+	if (rt_trace(o, d, tMin, tMax, true, kRtObjects, t, prim, bary))
+		return true;
+	return groundFrom >= 0.0 && groundFrom < tMax && rt_trace(o, d, max(tMin, groundFrom), tMax, true, kRtGround, t, prim, bary);
 }
 // the hit triangle's face direction (towards the ray's start)
 vec3 rt_normal(uint prim, vec3 d)

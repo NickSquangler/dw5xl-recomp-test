@@ -1038,6 +1038,24 @@ struct NativeRenderer::Impl
     // The HD replacements of the queued draws: one bindless array per group, a draw's state holds its index
     std::vector<ImageHandle> hdImages;
     std::unordered_map<const Image *, uint32_t> hdIndex;
+    // issue 146: the current stage's weight map (its layers side by side), made at its first floor draw
+    ImageHandle splatImage;
+    std::shared_ptr<const native::StageGround> splatStage;
+    const ImageHandle &splatMap(const std::shared_ptr<const native::StageGround> &stage)
+    {
+        if (splatStage == stage && splatImage) return splatImage;
+        splatStage = stage;
+        const uint32_t w = stage->weightW, h = stage->weightH, layers = stage->weightLayers;
+        std::vector<uint8_t> atlas(size_t(w) * layers * h * 4u);
+        for (uint32_t l = 0; l < layers; ++l)
+            for (uint32_t y = 0; y < h; ++y)
+                std::memcpy(&atlas[(size_t(y) * w * layers + size_t(l) * w) * 4u], &stage->weights[(size_t(l) * h + y) * w * 4u], size_t(w) * 4u);
+        auto info = ImageCreateInfo::immutable_2d_image(w * layers, h, VK_FORMAT_R8G8B8A8_UNORM);
+        ImageInitialData initial{};
+        initial.data = atlas.data();
+        splatImage = device.create_image(info, &initial);
+        return splatImage;
+    }
     BindlessAllocator bindless;
     uint32_t hdSlot(const ImageHandle &image)
     {
@@ -1440,7 +1458,9 @@ struct NativeRenderer::Impl
 
 NativeRenderer::NativeRenderer(Vulkan::Device &device)
     : m_impl(std::make_unique<Impl>(device)), m_taa(std::make_unique<NativeTaa>(device)),
-      m_bloom(std::make_unique<NativeBloom>(device)), m_denoise(std::make_unique<NativeDenoise>(device)) {}
+      m_bloom(std::make_unique<NativeBloom>(device)), m_denoise(std::make_unique<NativeDenoise>(device))
+{
+}
 void NativeRenderer::setPipelineKeyFile(const std::string &path) { m_impl->pipeKeyFile = path; }
 
 NativeRenderer::~NativeRenderer()
@@ -3279,7 +3299,50 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
                     // record goes first, this one points at it (flags bit 3; the draw's own alpha is then opaque).
                     // The builder asked groundMixable before; should the other be missing all the same, the
                     // material mixes with itself (the alpha is a share, never the draw's).
-                    if (mesh->groundUnderTex0)
+                    // Issue 146: the floor from the stage's weight map. The stage's floor textures' records lie in
+                    // a row (one per texture number; a texture without a material takes this draw's), this draw's
+                    // record names the row (under), the map (albedo), 1 / the stage's size (pad 0, 1) and the
+                    // number of textures (pad 2); flags bit 4.
+                    const std::shared_ptr<const native::StageGround> splatStage = mesh->groundSplat ? native::stageGround() : nullptr;
+                    if (splatStage && !splatStage->weights.empty())
+                    {
+                        if (!m_splatValid || std::memcmp(m_splatWorld, g.world, sizeof(g.world)) != 0)
+                        {
+                            m_splatBase = uint32_t(m_grounds.size());
+                            for (uint32_t t = 0; t < splatStage->weightTextures; ++t)
+                            {
+                                GroundInfo u = g;
+                                const uint64_t tex0 = t < splatStage->textureTex0.size() ? splatStage->textureTex0[t] : 0;
+                                if (tex0)
+                                    if (const GSTextureReplacer::GroundEntry *ue = textures->groundFor(tex0, texaBits(s.texa), c.clamp))
+                                        if (const GSTextureReplacer::GroundMaterial *um = textures->groundMaterial(m_impl->device, ue->material))
+                                        {
+                                            std::memcpy(u.mean, um->mean, sizeof(u.mean));
+                                            u.albedo = m_impl->hdSlot(um->albedo);
+                                            u.normal = m_impl->hdSlot(um->normal);
+                                            u.invSize = 1.0f / (um->size * ue->scale * sizeFactor);
+                                            u.depth = um->depth * depthFactor;
+                                            u.flags = um->regular ? 4u : 0u;
+                                            if (ue->tint[0] >= 0.0f)
+                                            {
+                                                u.flags |= 2u;
+                                                for (int k = 0; k < 3; ++k) u.tint[k] = ue->tint[k] / 255.0f;
+                                            }
+                                        }
+                                u.flags &= ~1u;
+                                m_grounds.push_back(u);
+                            }
+                            std::memcpy(m_splatWorld, g.world, sizeof(g.world));
+                            m_splatValid = true;
+                        }
+                        g.under = m_splatBase;
+                        g.flags = (g.flags & ~1u) | 16u;
+                        g.albedo = m_impl->hdSlot(m_impl->splatMap(splatStage));
+                        g.pad[0] = 1.0f / (float(splatStage->gridW - 1u) * splatStage->spacing);
+                        g.pad[1] = 1.0f / (float(splatStage->gridD - 1u) * splatStage->spacing);
+                        g.pad[2] = float(splatStage->weightTextures);
+                    }
+                    else if (mesh->groundUnderTex0)
                     {
                         GroundInfo u = g;
                         if (const GSTextureReplacer::GroundEntry *ue = textures->groundFor(mesh->groundUnderTex0, texaBits(s.texa), c.clamp))
@@ -4207,6 +4270,24 @@ NativeRenderer::Add NativeRenderer::addObjects(const std::shared_ptr<const nativ
 // its vertices and triangles are the jobs' (made at the flush by native_ground.comp, into the objects' output buffers).
 // Issue 141: can a floor draw of texture `own` mix the material of `other` in: both have a floor material whose
 // pictures are loaded (asked by the stage ground's builder before it makes a cell's alpha its share).
+bool NativeRenderer::groundSplatState(GSTextureReplacer *textures, const native::StageGround &ground, const GSTexaReg &texa,
+                                      native::StageGroundRegs &regs)
+{
+    if (!m_impl || !textures || !native::groundSplat() || !native::Scene::groundModern() || !textures->hasGroundMaterials()) return false;
+    if (ground.weights.empty() || !ground.weightLayers || ground.weightTextures > 64u) return false;
+    // the state of every floor draw: a chunk group's whose first texture has a material (its sampler state is the game's)
+    for (const native::StageGroundChunk &ch : ground.chunks)
+        for (const native::StageGroundGroup &g : ch.levels[0].groups)
+            if (g.regs[0].tex0)
+                if (const GSTextureReplacer::GroundEntry *e = textures->groundFor(g.regs[0].tex0, texaBits(texa), g.regs[0].clamp))
+                    if (textures->groundMaterial(m_impl->device, e->material))
+                    {
+                        regs = g.regs[0];
+                        return true;
+                    }
+    return false;
+}
+
 bool NativeRenderer::groundMixable(GSTextureReplacer *textures, uint64_t own, uint64_t ownClamp, uint64_t other, uint64_t otherClamp,
                                    const GSTexaReg &texa)
 {
@@ -5272,8 +5353,10 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
             ApplyPush bp = ap;
             bp.giRadius = 240.0f;
             bp.giStrength = ap.giStrength * 0.15f;
-            rtPass(impl.rt, 4u, 1u, bp);
-            rtPass(impl.rt, 5u, 1u, bp);
+            {
+                rtPass(impl.rt, 4u, 1u, bp);
+                rtPass(impl.rt, 5u, 1u, bp);
+            }
             ++native::counters().rtPasses[3];
         }
         else
@@ -6524,6 +6607,7 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_indices.clear();
     m_states.clear();
     m_grounds.clear();
+    m_splatValid = false;
     m_texPages.reset();
     m_writtenPages.reset();
     m_impl->hdImages.clear();

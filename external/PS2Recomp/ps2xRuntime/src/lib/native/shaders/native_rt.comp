@@ -63,7 +63,7 @@ void shadow_trace(ivec2 X)
 	for (uint i = 0u; i < rays; i++)
 	{
 		vec3 d = rt_around(L, rt_noise(X, i), rt_hash(X, i), registers.rt_light.w);
-		blocked += rt_blocked(o, d, 0.0, 1e5) ? 1.0 : 0.0;
+		blocked += rt_blocked(o, d, 0.0, 1e5, rt_ground_from(n, d, P.z)) ? 1.0 : 0.0;
 	}
 	scratch.data[plane1(X)] = floatBitsToUint(1.0 - blocked / float(rays));
 }
@@ -129,7 +129,16 @@ void ao_trace(ivec2 X)
 	{
 		vec3 d = rt_around(n, rt_noise(X, i + 3u), rt_hash(X, i + 3u), 1.0);
 		float t; uint prim; vec2 bary;
-		if (rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary))
+		bool hit = rt_trace(o, d, 0.0, R, false, kRtObjects, t, prim, bary);
+		// issue 143: the ground encloses too (a bank's foot, a dip), from where the ray is clear of its own surface
+		const float from = rt_ground_from(n, d, P.z);
+		float tg; uint pg; vec2 bg;
+		if (from < (hit ? t : R) && rt_trace(o, d, from, hit ? t : R, false, kRtGround, tg, pg, bg))
+		{
+			hit = true;
+			t = tg;
+		}
+		if (hit)
 			occluded += 1.0 - t / R;   // a near surface encloses more
 	}
 	if (denoised())
@@ -197,7 +206,7 @@ vec3 hit_light(vec3 o, vec3 d, float t, uint prim, vec2 bary)
 	const vec3 nh = rt_normal(prim, d);
 	const vec3 L = registers.rt_light.xyz;
 	float sun = max(dot(nh, L), 0.0);
-	if (sun > 0.0 && rt_blocked(H + nh * max(1.0, H.z * 0.002), L, 0.0, 1e5))
+	if (sun > 0.0 && rt_blocked(H + nh * max(1.0, H.z * 0.002), L, 0.0, 1e5, rt_ground_from(nh, L, H.z)))
 		sun = 0.0;
 	return rt_albedo(prim, bary) * (game_light() * sun + game_ambient()) * 2.0;
 }

@@ -42,6 +42,25 @@ namespace dw5xl::stage_ground
         float stepU = 0.0f, stepV = 0.0f;
     };
 
+    // Issue 144: a block, a ground piece with its own points (the game's ground layouts 3 and 4). A stage file's
+    // section 0 (offset at file +4): a table of (cells x / 5) * (cells z / 5) u32, then nodes: 16 bytes (0, kind,
+    // -1, -1), a bounding box (two x, y, z, 1), then groups as the stage objects' (16 bytes: the group's byte size
+    // or -1 for the node's last, texture number, program starts, second texture number; then VIF codes). A program
+    // start reads, from the first qword unpacked since the last start: x the block count, then per block a GIF tag
+    // (x: n points, strip), n positions, n colours (a: layer 2's alpha), n texture coordinates (twice with MSCAL
+    // 0x480, the two-texture program). Kind 0 is the ground: every block lies on grid points, nearly all on one
+    // cell; a cell the grid does not draw has bit 0 of its point's word +12 clear (73 US stage files:
+    // notes/issues/144-ground-blocks/work.md). Other kinds (2, 3, 4: drawn by other programs) are not read.
+    struct BlockPoint { float pos[3] = {}; uint8_t rgba[4] = {}; float uv[2][2] = {}; };
+    struct Block
+    {
+        uint32_t ix = 0, iz = 0;        // the cell of its lowest x, z
+        uint32_t textures[2] = {};
+        int layers = 1;
+        bool cellQuad = false;          // 4 points on the cell's corners in the grid's order
+        std::vector<BlockPoint> points; // a triangle strip
+    };
+
     struct Stage
     {
         int entry = -1;   // LINKDATA entry
@@ -54,6 +73,11 @@ namespace dw5xl::stage_ground
         uint32_t width() const { return cellsX + 1u; }
         uint32_t depth() const { return cellsZ + 1u; }
         const Point &at(uint32_t ix, uint32_t iz) const { return points[size_t(iz) * width() + ix]; }
+        // issue 144: blocks sorted by cell; cell (ix, iz)'s are blocks[cellBlocks[c] .. cellBlocks[c + 1]), c = iz * cellsX + ix
+        std::vector<Block> blocks;
+        std::vector<uint32_t> cellBlocks;
+        // does the grid draw this cell (else its blocks do, or nothing)? Without blocks read: every cell.
+        bool gridCell(uint32_t ix, uint32_t iz) const { return cellBlocks.empty() || (at(ix, iz).word12 & 1u) != 0u; }
     };
 
     // A stage file (unpacked) -> its ground; false when it is not one.
@@ -95,6 +119,8 @@ namespace dw5xl::stage_ground
         float uv[2][2];      // layer 1, layer 2
         uint8_t rgba[4];     // colour, and layer 2's alpha in a
         uint8_t share;       // issue 141: the group's other material's share at this point (0..128)
+        uint8_t flags;       // issue 144: 1 its height is its own (a block's point, not the grid's), 2 normal set
+        float normal[3];     // with flag 2: stage space, unit, up = -y
     };
     // edge: -1 the ground; 0..3 the skirt of the chunk's edge at z0, z1, x0, x1 (issue 133 M2: drawn only where the
     // neighbour across it is drawn at another level)
@@ -113,6 +139,28 @@ namespace dw5xl::stage_ground
         std::vector<uint32_t> indices;
         std::vector<Chunk> chunks;
     };
+    // Issue 146 (floor materials by a weight map). The strength of every floor texture at every grid point: the
+    // average, over the up to four cells around the point, of what the cell shows at that corner (its first
+    // texture times 1 - the second's strength, plus the second times its strength; a block's one-cell quad as a
+    // cell, any other block as its first texture). out: width * depth * (the count returned) floats, a point's
+    // add up to 1 (a point with no cell around it takes its neighbours' average).
+    uint32_t pointWeights(const Stage &s, std::vector<float> &out);
+
+    // The stage's weight map: kWeightTexels texels a cell, one byte per floor texture (4 a layer: texture t is
+    // byte t % 4 of layer t / 4), a texel's bytes add up to 255. The grid points' weights read smoothly (a cubic
+    // B-spline) at the texel's place pushed aside by a fixed noise, so borders wander off the grid's lines.
+    constexpr uint32_t kWeightTexels = 8;
+    struct WeightMap
+    {
+        uint32_t width = 0, height = 0, layers = 0, textures = 0;
+        std::vector<uint8_t> rgba;   // layers * height * width * 4
+        uint8_t at(uint32_t x, uint32_t z, uint32_t texture) const
+        {
+            return rgba[((size_t(texture / 4u) * height + z) * width + x) * 4u + texture % 4u];
+        }
+    };
+    void buildWeightMap(const Stage &s, WeightMap &out);
+
     void buildMesh(const Stage &s, Mesh &out);
     // Issue 133 M2: the mesh as the runtime draws it (normals from the grid, textures as the images' GS registers);
     // nullptr when an image a group uses is not known.

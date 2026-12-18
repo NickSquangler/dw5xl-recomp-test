@@ -4696,6 +4696,75 @@ void reliefChecks(uint32_t bandPage, const std::vector<uint32_t> &bandImg, uint3
     std::printf("ground gaps: 2 x 8 cells of two materials seen low (64, 32 and 16 steps): pixels inside the stage %u, not covered %u\n", inside, gaps);
     CHECK(inside > 3000u);
     CHECK(gaps == 0u);
+    // Issue 146 (the floor from the stage's weight map): the two columns of twoStage without shares, with a weight map
+    // (16 x 16 texels over the 2 x 2 cells): red left of texel 6, blue from texel 10 on, even steps between. Drawn
+    // into slots 4 (coarse cells), 6 (fine cells) and 5 (the switch off: the per-cell path, a hard line), which
+    // were read above. The two materials flow into each other over the map's ramp.
+    {
+        const auto rbOf = [&](const std::vector<uint8_t> &m, uint32_t slot, int x, int y) {
+            uint32_t w;
+            std::memcpy(&w, m.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), fbpOf(slot) * 32u, 4u, 0x00, uint32_t(m.size()) - 1u), 4);
+            return std::array<double, 2>{double(w & 255u), double((w >> 16) & 255u)};
+        };
+        const auto blueOf = [](const std::array<double, 2> &c) { return c[1] / std::max(c[0] + c[1], 1.0); };
+        const double red = blueOf(rbOf(mem, 4, 0, 96)), blue = blueOf(rbOf(mem, 4, 255, 96));   // each side's own material
+        const auto mapped = [&](int entry) {
+            auto g = twoStage(entry, false, false);
+            g->gridW = g->gridD = 3;
+            g->spacing = 500.0f;
+            g->weightW = g->weightH = 16;
+            g->weightLayers = 1;
+            g->weightTextures = 2;
+            g->weights.resize(16u * 16u * 4u, 0);
+            for (uint32_t z = 0; z < 16u; ++z)
+                for (uint32_t x = 0; x < 16u; ++x)
+                {
+                    const int bl = x < 6u ? 0 : x >= 10u ? 255 : int(x - 5u) * 51;
+                    g->weights[(z * 16u + x) * 4u + 0u] = uint8_t(255 - bl);
+                    g->weights[(z * 16u + x) * 4u + 1u] = uint8_t(bl);
+                }
+            return g;
+        };
+        const auto show = [&](uint32_t slot, const std::shared_ptr<n::StageGround> &g, bool fine) {
+            n::setGroundNear(fine);
+            n::setStageGround(g);
+            for (int tries = 0; tries < 4; ++tries) frame(slot, redPage, 500.0f, nullptr, true);
+        };
+        n::Scene::setStageGroundFull(true);
+        n::setGroundSplat(true);
+        show(4, mapped(1370), false);
+        show(6, mapped(1370), true);
+        n::setGroundSplat(false);
+        show(5, mapped(1370), false);
+        n::setGroundSplat(true);
+        n::setGroundNear(false);
+        n::Scene::setStageGroundFull(false);
+        n::setStageGround(nullptr);
+        std::vector<uint8_t> mem2;
+        b.SnapshotVram(mem2);
+        const auto share = [&](uint32_t slot, int x, int y) { return (blueOf(rbOf(mem2, slot, x, y)) - red) / std::max(blue - red, 1e-6); };
+        double hard = 0.0;
+        for (int x = 1; x < 256; ++x) hard = std::max(hard, std::fabs(share(5, x, 96) - share(5, x - 1, 96)));
+        for (const uint32_t slot : {4u, 6u})
+        {
+            double first = share(slot, 0, 96), last = share(slot, 255, 96), back = 0.0, step = 0.0, prev = first;
+            for (int x = 1; x < 256; ++x)
+            {
+                const double v = share(slot, x, 96);
+                back = std::max(back, prev - v);
+                step = std::max(step, std::fabs(v - prev));
+                prev = v;
+            }
+            std::printf("ground weight map (%s cells): blue share %.2f at the left edge, %.2f at the line, %.2f at the right edge; "
+                        "largest step back %.3f, largest step %.3f (per-cell path: %.3f)\n", slot == 4u ? "coarse" : "fine", first,
+                        share(slot, 128, 96), last, back, step, hard);
+            CHECK(first <= 0.05 && last >= 0.95);
+            CHECK(back <= 0.02);
+            CHECK(step <= 0.1);
+            CHECK(share(slot, 128, 96) >= 0.2 && share(slot, 128, 96) <= 0.8);
+        }
+        CHECK(hard >= 0.5);
+    }
 }
 
 void groundMaterialChecks()
@@ -5318,6 +5387,185 @@ void spriteAlignChecks(float k, bool hd = false)
 // Issue 116: the shadow, occlusion and bounce scenes again with RAY TRACING ON. A GPU with ray query traces them (each
 // pass counted, the same pictures' checks hold); one without (lavapipe) reports no support and traces nothing: the
 // shadow maps and screen-space passes run as before.
+// Issue 143 step 1: the ground in the traced shadow and occlusion rays. A scene at the game's scale (view units about
+// 1 cm, camera fx 1000): a floor facing the camera at view depth 5000 (a ground mesh), optionally a ridge (a ground
+// mesh too) 1000 units in front of it at x 800..1000, y 240..480, and the light `height` degrees over the floor, from
+// the right. pictureOff: the picture's floor (a plain draw over the ground mesh) lies that many units behind (+) or
+// in front (-) of the traced floor, as the displaced ground does (relief 8). wall: a ground wall standing on the
+// floor, edge-on (x 640, y 200..700, 300 high). Returns the picture; empty: no GPU.
+std::vector<uint32_t> groundRtFrame(int quality, bool ridge, float height, float pictureOff = 0.0f, bool ao = false, bool wall = false)
+{
+    namespace n = ps2x::native;
+    n::Scene::setShadowQuality(quality);
+    n::Scene::setAmbientOcclusion(ao);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setPerPixelLighting(false);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &) { return {}; }
+    const uint32_t fb = 0, zb = 100;
+    const float rad = height * 3.14159265f / 180.0f;
+    const float light[3] = {std::cos(rad), 0.0f, -std::sin(rad)};   // towards the light
+    // a ground mesh of 4 view-space points (a strip), grey
+    const auto ground = [&](uint64_t field, const float q[4][3], uint64_t key, uint8_t grey) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->modelKey = key;
+        m->field = field;
+        m->camera = {1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+        m->modelToView[0][0] = m->modelToView[1][1] = m->modelToView[2][2] = 1.0f;
+        std::copy(light, light + 3, m->light);
+        GSVertex gv[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            std::copy(q[i], q[i] + 3, mv.pos);
+            mv.normal[2] = -1.0f;
+            m->vertices.push_back(mv);
+            gv[i] = gsVertex({1000.0f * q[i][0] / q[i][2], 1000.0f * q[i][1] / q[i][2], 0u, grey, grey, grey, 128, 0, 0, 1, 255, false});
+            gv[i].z = 8.0e6f / q[i][2];
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        const uint16_t tri[2][3] = {{0, 1, 2}, {2, 1, 3}};
+        for (const auto &t : tri)
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(fb, zb);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[t[i]];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({t[0], t[1], t[2]});
+        }
+        CHECK(b.SubmitNative(draw));
+    };
+    for (uint64_t field = 1; field <= 3; ++field)
+    {
+        const float floorQ[4][3] = {{-200, -200, 5000}, {-200, 1200, 5000}, {1500, -200, 5000}, {1500, 1200, 5000}};
+        ground(field, floorQ, 0x143u, 120);
+        if (pictureOff != 0.0f)   // the picture's own floor: a plain draw, Z always
+        {
+            GSDrawState s = drawState(fb, zb);
+            s.context.test = (1ull << 16) | (1ull << 17);
+            s.prim.type = GS_PRIM_TRIANGLE;
+            const float z = 8.0e6f / (5000.0f + pictureOff);
+            const float c[4][2] = {{0, 0}, {256, 0}, {0, 192}, {256, 192}};
+            const int tris[2][3] = {{0, 1, 2}, {1, 3, 2}};
+            for (auto &t : tris)
+            {
+                GSPrimitiveBatch p{};
+                p.state = s;
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i)
+                {
+                    p.vertices[size_t(i)] = gsVertex({c[t[i]][0], c[t[i]][1], 0u, 120, 120, 120, 128});
+                    p.vertices[size_t(i)].z = z;
+                }
+                b.Submit(p);
+            }
+        }
+        if (ridge)
+        {
+            const float q[4][3] = {{800, 240, 4000}, {800, 480, 4000}, {1000, 240, 4000}, {1000, 480, 4000}};
+            ground(field, q, 0x144u, 90);
+        }
+        if (wall)
+        {
+            const float q[4][3] = {{640, 200, 5000}, {640, 700, 5000}, {640, 200, 4700}, {640, 700, 4700}};
+            ground(field, q, 0x145u, 90);
+        }
+        {   // a small character in the top right corner, 10 units over the floor: the effects start at a frame's
+            // first character (its own shadow stays in rows 0..19, which the checks leave out)
+            const uint32_t z = uint32_t(8.0e6f / 4990.0f);
+            const std::vector<StripVertex> c = {{244.f, 4.f, z, 60, 200, 60, 128, 0, 0, 1, 255, false}, {244.f, 10.f, z, 60, 200, 60, 128, 0, 0, 1, 255, false},
+                                                {250.f, 4.f, z, 60, 200, 60, 128, 0, 0, 1, 255, false}, {250.f, 10.f, z, 60, 200, 60, 128, 0, 0, 1, 255, false}};
+            auto mesh = std::make_shared<n::Batch>(*meshFor(c));
+            mesh->field = field;
+            std::copy(light, light + 3, mesh->light);
+            GSNativeDraw draw;
+            draw.mesh = mesh;
+            for (uint16_t e : {uint16_t(2), uint16_t(3)})
+            {
+                GSPrimitiveBatch p{};
+                p.state = drawState(fb, zb);
+                p.vertexCount = 3;
+                for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gsVertex(c[e - 2 + i]);
+                draw.triangles.push_back(p);
+                draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+            }
+            CHECK(b.SubmitNative(draw));
+        }
+        b.Flush();
+    }
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    std::vector<uint32_t> out(256u * 192u);
+    for (uint32_t y = 0; y < 192; ++y)
+        for (uint32_t x = 0; x < 256; ++x)
+            std::memcpy(&out[y * 256u + x], mem.data() + 4u * ParallelGS::swizzle_PS2(x, y, fb * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+    return out;
+}
+void groundRtChecks()
+{
+    using ps2x::native::Scene;
+    Scene::setRayTracing(true);
+    if (!Scene::rayTracingSupported()) { std::printf("traced ground: no ray tracing, skipped\n"); Scene::setRayTracing(false); return; }
+    // criterion 1a: the ridge's shadow. Light 60 degrees up from the right: the ridge (1000 over the floor) shadows
+    // floor x 223..423, y 240..480: pixels x 45..85, y 48..96
+    {
+        const auto off = groundRtFrame(0, true, 60.0f), on = groundRtFrame(1, true, 60.0f);
+        if (off.empty() || on.empty()) { Scene::setRayTracing(false); return; }
+        uint32_t dark = 0, region = 0, changedFar = 0;
+        for (uint32_t y = 0; y < 192; ++y)
+            for (uint32_t x = 0; x < 256; ++x)
+            {
+                const uint32_t a = off[y * 256u + x] & 0xFFu, c = on[y * 256u + x] & 0xFFu;
+                if (x >= 52 && x <= 78 && y >= 56 && y <= 88) { ++region; dark += c * 10u < a * 8u; }
+                if (y >= 130 || (x >= 110 && x <= 180)) changedFar += c * 100u < a * 98u;
+            }
+        std::printf("traced ground: behind the ridge %u/%u floor pixels shadowed, %u darkened away from it\n", dark, region, changedFar);
+        CHECK(dark * 10u >= region * 9u);
+        CHECK(changedFar == 0u);
+    }
+    // criterion 1b: a bare floor shadows nothing of itself, at any light height, the picture on, behind or before it
+    for (float pictureOff : {0.0f, 8.0f, -8.0f})
+    {
+        uint32_t worst = 0; float worstAt = 0.0f;
+        for (float height : {5.0f, 15.0f, 30.0f, 45.0f, 60.0f, 85.0f})
+        {
+            const auto off = groundRtFrame(0, false, height, pictureOff), on = groundRtFrame(1, false, height, pictureOff);
+            uint32_t darker = 0;
+            for (size_t i = 20u * 256u; i < on.size(); ++i) darker += (on[i] & 0xFFu) * 100u < (off[i] & 0xFFu) * 98u;
+            if (darker > worst) { worst = darker; worstAt = height; }
+        }
+        std::printf("traced ground: bare floor, picture %+.0f units off: most pixels darkened %u (light at %.0f degrees)\n",
+                    double(pictureOff), worst, double(worstAt));
+        CHECK(worst == 0u);
+    }
+    // criterion 2: occlusion. The foot of a ground wall is darker than open floor; a bare floor is unchanged
+    {
+        Scene::setShadowQuality(0);
+        const auto off = groundRtFrame(0, false, 60.0f, 0.0f, false, true), on = groundRtFrame(0, false, 60.0f, 0.0f, true, true);
+        const auto bareOff = groundRtFrame(0, false, 60.0f), bare = groundRtFrame(0, false, 60.0f, 0.0f, true);
+        // the wall's foot is at pixel x 128 (floor x 640); the floor left of it: x 120..126 (40..10 units away)
+        uint32_t foot = 0, footN = 0, open = 0, openN = 0, bareChanged = 0;
+        for (uint32_t y = 60; y <= 120; ++y)
+        {
+            for (uint32_t x = 123; x <= 126; ++x, ++footN) foot += (off[y * 256u + x] & 0xFFu) - std::min(off[y * 256u + x] & 0xFFu, on[y * 256u + x] & 0xFFu);
+            for (uint32_t x = 30; x <= 60; ++x, ++openN) open += (off[y * 256u + x] & 0xFFu) - std::min(off[y * 256u + x] & 0xFFu, on[y * 256u + x] & 0xFFu);
+        }
+        for (size_t i = 20u * 256u; i < bare.size(); ++i)
+            bareChanged += std::abs(int(bare[i] & 0xFFu) - int(bareOff[i] & 0xFFu)) > 1;
+        std::printf("traced ground: occlusion darkens the wall's foot by %.1f, open floor by %.1f (of 255); bare floor pixels changed %u\n",
+                    double(foot) / footN, double(open) / openN, bareChanged);
+        CHECK(double(foot) / footN >= double(open) / openN + 5.0);
+        CHECK(bareChanged == 0u);
+    }
+    Scene::setRayTracing(false);
+}
+
 void rtChecks()
 {
     using ps2x::native::Scene;
@@ -5590,6 +5838,7 @@ void denoiseChecks()
     CHECK(stale * 20u <= region);
 }
 
+
 // Issue 125 M4: the ray-traced reflections over frames, the denoiser on or off. A shiny quad (texture with a shine map:
 // shiny, half sharp, so its rays spread) at view depth 10 turned towards the right reflects a coloured quad at depth 9 on
 // its right; a still camera for `frames` frames. Returns each frame's picture (frames 2..). The reflections at 4x
@@ -5845,6 +6094,7 @@ int main()
         effectsAfterSceneChecks();   // issue 105 (A2)
         rtChecks();                  // issue 116
         sunlightChecks();            // issue 145
+        groundRtChecks();            // issue 143
         denoiseChecks();             // issue 125
         reflectDenoiseChecks();      // issue 125 M4
         for (int aa : {1, 2})   // issue 101 M3: the same checks with SMAA and with TAA on (one HUD start for all of them)

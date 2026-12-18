@@ -47,6 +47,11 @@ namespace ps2x::native
         uint32_t gridW = 0, gridD = 0;
         float spacing = 0.0f;
         std::vector<float> heights;
+        // Issue 146: the weight map. weightTextures floor textures, 4 a layer (texture t: byte t % 4 of layer t / 4),
+        // weightW x weightH texels over the whole grid, a texel's bytes add up to 255; layer after layer, RGBA8.
+        // Empty: none (the floor is drawn per cell texture, as before).
+        uint32_t weightW = 0, weightH = 0, weightLayers = 0, weightTextures = 0;
+        std::vector<uint8_t> weights;
     };
 
     // The game's current stage ground (nullptr: none known; the game's ground stays).
@@ -96,6 +101,10 @@ namespace ps2x::native
         float farFog[3] = {255.0f, 0.0f, 0.0f};   // a, b, floor
         // issue 141: can these two first-layer textures be mixed (both have a floor material ready)? unset: no mixing
         std::function<bool(const StageGroundRegs &own, const StageGroundRegs &other)> mixable;
+        // issue 146: one pass from the weight map: every cell is drawn once with this state (a floor texture of the
+        // stage with a material; the pixel shader takes the materials from the map), no second layer, no shares
+        bool splat = false;
+        StageGroundRegs splatRegs;
         bool rawColor = false;   // the renderer lights per pixel: vertices keep the stage's own colour
         bool traced = false;     // ray tracing is on: the fine cells' plain triangles go into the traced scene
     };
@@ -140,4 +149,7 @@ namespace ps2x::native
     // Issue 141: floor materials mixed where they meet (on by default; DW5XL-DEBUG PS2X_GROUND_MIX=0 off).
     bool groundMix();
     void setGroundMix(bool on);
+    // issue 146: the floor from the stage's weight map (DW5XL-DEBUG PS2X_GROUND_SPLAT=0: off, the per-cell path)
+    bool groundSplat();
+    void setGroundSplat(bool on);
 } // namespace ps2x::native

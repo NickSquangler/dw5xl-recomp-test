@@ -1667,7 +1667,8 @@ void drawOverlay()
         v.vsync = int(ps2x::host::presentMode());
         v.resolution = ps2x::native::Scene::resolution();
         (void)scale;
-        v.antiAliasing = samples >= 16 ? 4 : samples >= 8 ? 3 : samples >= 4 ? 2 : samples >= 2 ? 1 : 0;
+        v.antiAliasing = 0;   // owner 2026-12-18: no row; the old renderer's super-sampling is off
+        (void)samples;
         v.display = int(ps2x::host::displayMode());
         v.showFps = g_runtime->showFps() ? 0 : 1;
         v.aspect = dw5xl::widescreen::aspect();
@@ -1679,8 +1680,8 @@ void drawOverlay()
         };
         v.c1Speed = index(dw5xl::playerspeed::c1(), kC1Values);
         v.runSpeed = index(dw5xl::playerspeed::run(), kRunValues);
-        v.newRenderer = ps2x::native::Scene::drawNative() ? 0 : 1;
-        v.lighting = ps2x::native::Scene::perPixelLighting() ? 0 : 1;
+        v.newRenderer = 0;   // owner 2026-12-18: no row, always on
+        v.lighting = 0;      // owner 2026-12-18: no row, always on
         v.shadows = ps2x::native::Scene::shadowQuality();
         v.shadowAngle = ps2x::native::Scene::shadowAngle() <= 0 ? 0 : ps2x::native::Scene::shadowAngle() >= 60 ? 2 : 1;
         v.specular = !ps2x::native::Scene::specular() ? 1 : ps2x::native::Scene::specularPbr() ? 2 : 0;

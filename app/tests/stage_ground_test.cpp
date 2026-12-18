@@ -111,6 +111,234 @@ namespace
         check(!parseStage(bad.data(), bad.size(), t), "not a stage file");
     }
 
+    // Issue 144: a 5 x 5 stage whose cell (2, 2) is a block (one corner 300 above the grid's point, its own colour
+    // and texture coordinates, texture 0) and whose cell (4, 4) is drawn by nothing.
+    void blocks()
+    {
+        auto f = stageFile(5, 5, 0.0f);
+        const uint32_t s0 = uint32_t(f.size());
+        auto word12 = [&](uint32_t ix, uint32_t iz) { return f.data() + 0x5C + (size_t(iz) * 6 + ix) * 24 + 12; };
+        const uint32_t clear = 224u;
+        std::memcpy(word12(2, 2), &clear, 4);
+        std::memcpy(word12(4, 4), &clear, 4);
+        put<uint32_t>(f, 0);   // the table: (5 / 5) * (5 / 5) entries
+        for (uint32_t v : {0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu}) put<uint32_t>(f, v);
+        for (float v : {1000.0f, -400.0f, 1000.0f, 1.0f, 1500.0f, 0.0f, 1500.0f, 1.0f}) put<float>(f, v);
+        const size_t textureAt = f.size() + 4u;
+        for (uint32_t v : {0xFFFFFFFFu, 0u, 1u, 0u}) put<uint32_t>(f, v);   // last group, texture 0, one start
+        put<uint32_t>(f, 0x6C028005u);   // UNPACK V4-32, 2 qwords at 5: the count, the block's tag
+        for (uint32_t v : {1u, 0u, 0u, 0u, 4u, 0x303E4000u, 0x412u, 0u}) put<uint32_t>(f, v);
+        put<uint32_t>(f, 0x68088007u);   // UNPACK V3-32, 8 at 7: 4 positions, 4 colours
+        const float h[4] = {heightAt(2, 2, 0), heightAt(2, 3, 0), heightAt(3, 2, 0) - 300.0f, heightAt(3, 3, 0)};
+        const float xz[4][2] = {{1000, 1000}, {1000, 1500}, {1500, 1000}, {1500, 1500}};
+        for (int c = 0; c < 4; ++c) { put<float>(f, xz[c][0]); put<float>(f, h[c]); put<float>(f, xz[c][1]); }
+        for (int c = 0; c < 4; ++c) for (float v : {200.0f, 100.0f + float(c), 50.0f}) put<float>(f, v);
+        put<uint32_t>(f, 0x6404800Fu);   // UNPACK V2-32, 4 at 15
+        for (int c = 0; c < 4; ++c) { put<float>(f, 0.25f * float(c)); put<float>(f, 2.0f); }
+        put<uint32_t>(f, 0x14000100u);   // MSCAL
+        while (f.size() % 16) put<uint8_t>(f, 0);
+        for (uint32_t v : {0x30u, 0u, 0u, 0xFFFFFFFFu}) put<uint32_t>(f, v);   // what follows the nodes
+        const uint32_t s1 = uint32_t(f.size());
+        std::memcpy(f.data() + 4, &s0, 4);
+        std::memcpy(f.data() + 8, &s1, 4);
+        f.resize(f.size() + 64, 0);
+        Stage s;
+        check(parseStage(f.data(), f.size(), s), "blocks: parseStage");
+        check(s.blocks.size() == 1 && s.blocks[0].ix == 2 && s.blocks[0].iz == 2 && s.blocks[0].cellQuad &&
+              s.blocks[0].layers == 1 && s.blocks[0].textures[0] == 0u, "blocks: one block on cell (2, 2)");
+        check(!s.blocks.empty() && s.blocks[0].points.size() == 4 && s.blocks[0].points[2].pos[1] == h[2] &&
+              s.blocks[0].points[1].rgba[1] == 101 && s.blocks[0].points[3].uv[0][0] == 0.75f, "blocks: points, colours, UVs");
+        check(!s.gridCell(2, 2) && !s.gridCell(4, 4) && s.gridCell(1, 1), "blocks: the grid's flag");
+        Mesh m;
+        buildMesh(s, m);
+        check(m.chunks.size() == 1, "blocks: one chunk");
+        for (int level = 0; level < 3 && !m.chunks.empty(); ++level)
+        {
+            const ChunkLevel &L = m.chunks[0].levels[size_t(level)];
+            uint32_t own = 0, ownIdx = 0, at44 = 0, raised = 0, normals = 0;
+            for (const MeshGroup &g : L.groups)
+            {
+                if (g.edge >= 0) continue;
+                for (uint32_t k = g.firstIndex; k < g.firstIndex + g.indexCount; ++k)
+                {
+                    const MeshVertex &v = m.vertices[m.indices[k]];
+                    if (v.flags & 1u) { ++ownIdx; if (g.textures[0] != 0u) ++at44; }
+                    if (v.pos[0] > 2000.0f && v.pos[2] > 2000.0f) ++at44;
+                }
+            }
+            for (uint32_t i = L.firstVertex; i < L.firstVertex + L.vertexCount; ++i)
+            {
+                const MeshVertex &v = m.vertices[i];
+                if (!(v.flags & 1u)) continue;
+                ++own;
+                if (v.pos[0] == 1500.0f && v.pos[2] == 1000.0f && v.pos[1] == h[2]) ++raised;
+                if ((v.flags & 2u) && v.normal[1] < 0.0f) ++normals;
+            }
+            char what[96];
+            std::snprintf(what, sizeof(what), "blocks: level %d has the block's four points once, in texture 0's group", level);
+            check(own == 4 && ownIdx == 6 && raised == 1 && normals == 4, what);
+            std::snprintf(what, sizeof(what), "blocks: level %d draws nothing on cell (4, 4)", level);
+            check(at44 == 0, what);
+        }
+        // the grid's quad of cell (2, 2) is gone at level 0: 25 cells less the block's and the empty one
+        if (!m.chunks.empty())
+        {
+            uint32_t quads = 0;
+            for (const MeshGroup &g : m.chunks[0].levels[0].groups)
+                if (g.edge < 0) quads += g.indexCount / 6u;
+            check(quads == 24, "blocks: level 0 has 23 grid cells and the block");
+        }
+        auto rt = dw5xl::stage_ground::toRuntime(s, m, std::vector<dw5xl::stage_ground::ImageRegs>(8, dw5xl::stage_ground::ImageRegs{1, 0, 0, 0, true}));
+        bool kept = false;
+        if (rt)
+            for (const auto &v : rt->vertices)
+                kept = kept || (v.pos[0] == 1500.0f && v.pos[2] == 1000.0f && v.pos[1] == h[2]);
+        check(rt && kept, "blocks: the runtime's copy keeps the block's own height");
+        // Issue 144 (mixed borders): a block cell of another texture than the cells around it mixes with them as a
+        // grid cell does: its corners carry the neighbours' share, and the neighbours' corners carry its share
+        {
+            Stage g;
+            parseStage(f.data(), f.size(), g);
+            Mesh gm;
+            buildMesh(g, gm);
+            uint32_t around = ~0u;   // the texture of the grid cells next to the block
+            if (!gm.chunks.empty())
+                for (const MeshGroup &grp : gm.chunks[0].levels[0].groups)
+                    for (uint32_t k = grp.firstIndex; grp.edge < 0 && k < grp.firstIndex + grp.indexCount; ++k)
+                        if (const MeshVertex &v = gm.vertices[gm.indices[k]]; !(v.flags & 1u) && v.pos[0] == 1000.0f && v.pos[2] == 1000.0f)
+                            around = grp.textures[0];
+            const uint32_t blockTex = around == 5u ? 6u : 5u;
+            std::memcpy(f.data() + textureAt, &blockTex, 4);
+            Stage b;
+            check(parseStage(f.data(), f.size(), b) && b.blocks.size() == 1 && b.blocks[0].textures[0] == blockTex, "blocks: another texture");
+            Mesh bm;
+            buildMesh(b, bm);
+            uint32_t ownShared = 0, ownOther = 0, gridShared = 0;
+            if (!bm.chunks.empty())
+                for (const MeshGroup &grp : bm.chunks[0].levels[0].groups)
+                    for (uint32_t k = grp.firstIndex; grp.edge < 0 && k < grp.firstIndex + grp.indexCount; ++k)
+                    {
+                        const MeshVertex &v = bm.vertices[bm.indices[k]];
+                        if (v.flags & 1u)
+                        {
+                            ownShared += v.share == 96u;   // three of the four cells around each corner are the others'
+                            ownOther += grp.other == around;
+                        }
+                        else if (grp.other == blockTex && v.pos[0] == 1000.0f && v.pos[2] == 1000.0f)
+                            gridShared += v.share == 32u;   // one of the four cells around it is the block's
+                    }
+            check(around != ~0u && ownShared == 6 && ownOther == 6, "blocks: a block cell's corners carry its neighbours' share");
+            check(gridShared > 0, "blocks: the grid cells next to a block carry the block's share");
+        }
+    }
+
+    // Issue 146: a hand-made stage of cx x cz cells; tex(ix, iz) gives a cell's texture word
+    template <class F> Stage plainStage(uint32_t cx, uint32_t cz, uint32_t textures, F tex)
+    {
+        Stage s;
+        s.cellsX = cx;
+        s.cellsZ = cz;
+        s.points.resize(size_t(cx + 1) * (cz + 1));
+        s.textures.resize(textures);
+        for (uint32_t iz = 0; iz < cz; ++iz)
+            for (uint32_t ix = 0; ix < cx; ++ix)
+            {
+                Point &p = s.points[size_t(iz) * (cx + 1) + ix];
+                p.textures = tex(ix, iz);
+                p.word12 = 1;
+            }
+        return s;
+    }
+
+    void weights()
+    {
+        // left half texture 0, right half texture 1; cell (1, 1) lays texture 2 over its own with corner
+        // strengths 128, 0, 64, 0 (corners (x,z), (x,z+1), (x+1,z), (x+1,z+1))
+        Stage s = plainStage(4, 4, 3, [](uint32_t ix, uint32_t iz) {
+            return (ix >= 2 ? 1u : 0u) | (ix == 1 && iz == 1 ? 0x80000000u | 2u << 16 : 0u); });
+        const uint8_t a[4] = {128, 0, 64, 0};
+        std::memcpy(s.points[1 * 5 + 1].alpha, a, 4);
+        std::vector<float> w;
+        const uint32_t n = pointWeights(s, w);
+        check(n == 3 && w.size() == 5u * 5u * 3u, "weights: one per grid point and texture");
+        auto at = [&](uint32_t px, uint32_t pz, uint32_t t) { return w.size() == 75u ? w[(size_t(pz) * 5 + px) * 3 + t] : -1.0f; };
+        bool sums = true;
+        for (uint32_t pz = 0; pz < 5; ++pz)
+            for (uint32_t px = 0; px < 5; ++px)
+                sums = sums && near(at(px, pz, 0) + at(px, pz, 1) + at(px, pz, 2), 1.0f);
+        check(sums, "weights: every point's weights add up to 1");
+        check(near(at(0, 0, 0), 1.0f) && near(at(4, 4, 1), 1.0f) && near(at(0, 3, 0), 1.0f), "weights: inside one texture");
+        check(near(at(2, 3, 0), 0.5f) && near(at(2, 3, 1), 0.5f) && near(at(2, 0, 0), 0.5f), "weights: a half on the line between two textures");
+        // point (1, 1): four cells of texture 0, cell (1, 1) shows texture 2 fully there
+        check(near(at(1, 1, 2), 0.25f) && near(at(1, 1, 0), 0.75f), "weights: the second texture at full strength in one of four cells");
+        // point (2, 1): cells (1,0) tex 0, (2,0) tex 1, (1,1) half texture 2 over 0, (2,1) tex 1
+        check(near(at(2, 1, 2), 0.125f) && near(at(2, 1, 0), 0.375f) && near(at(2, 1, 1), 0.5f), "weights: the second texture at half strength");
+        check(near(at(1, 2, 2), 0.0f) && near(at(2, 2, 2), 0.0f), "weights: strength 0 gives none");
+        // a cell nothing draws counts for nothing: the corner point of the stage next to it has its other cells only
+        Stage h = plainStage(2, 2, 2, [](uint32_t ix, uint32_t) { return ix; });
+        h.points[0].word12 = 0;
+        h.cellBlocks.assign(5, 0);
+        std::vector<float> hw;
+        pointWeights(h, hw);
+        check(hw.size() == 18u && near(hw[(1 * 3 + 1) * 2 + 1], 2.0f / 3.0f) && near(hw[(1 * 3 + 1) * 2 + 0], 1.0f / 3.0f), "weights: an empty cell is left out");
+        check(hw.size() == 18u && near(hw[0] + hw[1], 1.0f), "weights: a point with no cell takes its neighbours'");
+    }
+
+    void weightMap()
+    {
+        // stripes one cell wide of 5 textures, a lone cell of texture 5 in the middle
+        Stage s = plainStage(10, 6, 6, [](uint32_t ix, uint32_t iz) { return ix == 4 && iz == 3 ? 5u : ix % 5u; });
+        WeightMap m, m2;
+        buildWeightMap(s, m);
+        buildWeightMap(s, m2);
+        check(m.width == 80 && m.height == 48 && m.textures == 6 && m.layers == 2 && m.rgba.size() == size_t(80) * 48 * 4 * 2, "weight map: 8 texels a cell, 4 textures a layer");
+        check(m.rgba == m2.rgba && !m.rgba.empty(), "weight map: the same stage gives the same bytes");
+        bool sums = !m.rgba.empty();
+        int worst = 0;
+        uint32_t seen = 0;
+        if (sums)
+            for (uint32_t z = 0; z < m.height; ++z)
+                for (uint32_t x = 0; x < m.width; ++x)
+                {
+                    int sum = 0;
+                    for (uint32_t t = 0; t < 6; ++t)
+                    {
+                        const int v = m.at(x, z, t);
+                        sum += v;
+                        if (v > 128) seen |= 1u << t;
+                        if (x + 1 < m.width) worst = std::max(worst, std::abs(v - int(m.at(x + 1, z, t))));
+                        if (z + 1 < m.height) worst = std::max(worst, std::abs(v - int(m.at(x, z + 1, t))));
+                    }
+                    sums = sums && sum == 255;
+                }
+        check(sums, "weight map: every texel's weights add up to 255");
+        // (the step fixed with the smoothing, spec criterion 1: at most 64 of 255 from one texel to the next)
+        check(!m.rgba.empty() && worst <= 64, "weight map: no weight changes by more than 64/255 per texel");
+        check((seen & 31u) == 31u, "weight map: each stripe's texture is the strongest somewhere");
+        // a lone cell keeps its place (the strongest at its centre), fades within a cell and is gone two cells away
+        if (!m.rgba.empty())
+        {
+            int centre = 0, far = 0;
+            for (uint32_t z = 0; z < m.height; ++z)
+                for (uint32_t x = 0; x < m.width; ++x)
+                {
+                    const float dx = (float(x) + 0.5f) / 8.0f - 4.5f, dz = (float(z) + 0.5f) / 8.0f - 3.5f;
+                    if (std::fabs(dx) < 0.2f && std::fabs(dz) < 0.2f) centre = std::max(centre, int(m.at(x, z, 5)));
+                    if (std::fabs(dx) > 2.0f || std::fabs(dz) > 2.0f) far = std::max(far, int(m.at(x, z, 5)));
+                }
+            check(centre > 128 && centre < 255 && far == 0, "weight map: a lone cell is the strongest at its centre and gone two cells away");
+        }
+        // one texture everywhere: its channel is 255 everywhere
+        Stage one = plainStage(3, 3, 2, [](uint32_t, uint32_t) { return 1u; });
+        WeightMap o;
+        buildWeightMap(one, o);
+        bool full = !o.rgba.empty();
+        for (uint32_t z = 0; full && z < o.height; ++z)
+            for (uint32_t x = 0; x < o.width; ++x)
+                full = full && o.at(x, z, 1) == 255 && o.at(x, z, 0) == 0;
+        check(full, "weight map: one texture is 255 everywhere");
+    }
+
     void runStarts()
     {
         Texture t0{4, 9, 0, 0, 2, 2, 0, 0, 0.5f, -0.5f}, t1{7, 11, 1, 0, 2, 1, 4, 0, 1.0f, -1.0f};
@@ -551,6 +779,45 @@ int disc(int argc, char **argv)
         for (const Chunk &c : m.chunks) worstSkirt = std::max(worstSkirt, c.skirt);
     }
     std::printf("meshes: largest %zu vertices, %zu indices, slowest %.1f ms, deepest skirt %.0f\n", vertices, indices, meshMs, worstSkirt);
+    // Issue 146: every stage's weight map (criterion 1: sums, the step per texel, the same bytes twice)
+    {
+        double mapMs = 0.0;
+        size_t bytes = 0;
+        uint32_t most = 0, badSum = 0, differ = 0, worstStage = 0;
+        int worst = 0;
+        int mostEntry = -1;
+        for (const Stage &s : index.stages())
+        {
+            const auto m0 = std::chrono::steady_clock::now();
+            WeightMap m, again;
+            buildWeightMap(s, m);
+            mapMs = std::max(mapMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count());
+            buildWeightMap(s, again);
+            differ += m.rgba != again.rgba;
+            bytes = std::max(bytes, m.rgba.size());
+            if (m.textures > most) { most = m.textures; mostEntry = s.entry; }
+            int stage = 0;
+            for (uint32_t z = 0; z < m.height; ++z)
+                for (uint32_t x = 0; x < m.width; ++x)
+                {
+                    int sum = 0;
+                    for (uint32_t t = 0; t < m.textures; ++t)
+                    {
+                        const int v = m.at(x, z, t);
+                        sum += v;
+                        if (x + 1 < m.width) stage = std::max(stage, std::abs(v - int(m.at(x + 1, z, t))));
+                        if (z + 1 < m.height) stage = std::max(stage, std::abs(v - int(m.at(x, z + 1, t))));
+                    }
+                    badSum += sum != 255;
+                }
+            worstStage += stage > 64;
+            worst = std::max(worst, stage);
+        }
+        std::printf("weight maps: slowest %.1f ms, largest %zu bytes, most textures %u (entry %d), texels not adding up to 255: %u, "
+                    "largest step %d/255 (stages over 64: %u), maps that differ when built twice: %u\n",
+                    mapMs, bytes, most, mostEntry, badSum, worst, worstStage, differ);
+        if (badSum || worstStage || differ) { std::printf("weight maps: FAILED\n"); return 1; }
+    }
     if (argc > 3)
         for (const Stage &s : index.stages())
             if (s.entry == std::atoi(argv[3]))
@@ -574,6 +841,9 @@ int main(int argc, char **argv)
     if (argc > 2 && std::strcmp(argv[1], "disc") == 0)
         return disc(argc, argv);
     parsing();
+    blocks();
+    weights();
+    weightMap();
     runStarts();
     identification();
     images();

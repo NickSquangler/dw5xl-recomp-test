@@ -93,6 +93,9 @@ struct GroundInfo
 	                    // bit 1: tint set: the colour is the material's own, tinted (no game texels)
 	float tint_r, tint_g, tint_b;   // the game picture's average colour (0..1)
 	uint under;         // flags bit 3 (issue 137, a border quad): the entry of the material under this one
+	                    // flags bit 4 (issue 146, the stage's weight map): albedo is the map (4 textures a layer,
+	                    // the layers side by side), under the first of the stage's per-texture entries, pad_a, pad_b
+	                    // 1 / the stage's size in x and z, pad_c the number of textures
 	float pad_a, pad_b, pad_c;
 };
 layout(std430, set = 0, binding = 8) readonly buffer Grounds { GroundInfo g[]; } grounds;
@@ -390,13 +393,51 @@ void main()
 	vec3 groundDetail = vec3(1.0);
 	float groundHeight = 0.5;
 	float groundNear = 0.0;   // 1 where the game's texels are larger than a few pixels: its picture taken blurred
+	// Issue 146: the floor from the stage's weight map: the (up to) 4 strongest textures here, strongest first,
+	// and the blended colour (x < 0: not such a draw)
+	float splatW[4] = float[4](0.0, 0.0, 0.0, 0.0);
+	uint splatT[4] = uint[4](0u, 0u, 0u, 0u);
+	bool splat = false;
+	vec3 splatColor = vec3(-1.0);
 	if (flag(15) && (ST.pad2[1] & 0x80000000u) != 0u && dot(vNormal, vNormal) > 1e-12)
 	{
-		const uint gi = ST.pad2[1] & 0xFFFFFFu;
+		uint gi = ST.pad2[1] & 0xFFFFFFu;
 		#define WDIR(v) vec3(dot(grounds.g[gi].world[0].xyz, (v)), dot(grounds.g[gi].world[1].xyz, (v)), dot(grounds.g[gi].world[2].xyz, (v)))
 		vec4 vp = vec4(gView, 1.0);
 		vec3 wp = vec3(dot(grounds.g[gi].world[0], vp), dot(grounds.g[gi].world[1], vp), dot(grounds.g[gi].world[2], vp));
 		vec3 wpdx = WDIR(gdx), wpdy = WDIR(gdy);
+		uint splatBase = 0u;
+		if ((grounds.g[gi].flags & 16u) != 0u)
+		{
+			const uint gs = gi;
+			const uint count = uint(grounds.g[gs].pad_c), layers = (count + 3u) / 4u;
+			#define SPLAT_MAP sampler2D(uHd[nonuniformEXT(grounds.g[gs].albedo)], uShineSampler)
+			vec2 msz = vec2(textureSize(SPLAT_MAP, 0));
+			vec2 muv = wp.xz * vec2(grounds.g[gs].pad_a, grounds.g[gs].pad_b);
+			muv.x = clamp(muv.x, 0.5 * float(layers) / msz.x, 1.0 - 0.5 * float(layers) / msz.x);
+			muv.y = clamp(muv.y, 0.5 / msz.y, 1.0 - 0.5 / msz.y);
+			for (uint l = 0u; l < layers; l++)
+			{
+				vec4 w4 = textureLod(SPLAT_MAP, vec2((muv.x + float(l)) / float(layers), muv.y), 0.0);
+				for (int ch = 0; ch < 4; ch++)
+				{
+					float v = w4[ch];
+					uint t = l * 4u + uint(ch);
+					if (t >= count) v = 0.0;
+					for (int k = 0; k < 4; k++)   // kept sorted, strongest first
+						if (v > splatW[k])
+						{
+							float tv = splatW[k]; uint tt = splatT[k];
+							splatW[k] = v; splatT[k] = t;
+							v = tv; t = tt;
+						}
+				}
+			}
+			#undef SPLAT_MAP
+			splat = true;
+			splatBase = grounds.g[gs].under;
+			gi = splatBase + splatT[0];   // the strongest material goes the full way below, the others are added
+		}
 		vec3 N = normalize(WDIR(vNormal));
 		vec3 r = normalize(WDIR(gView));   // from the eye to the point, in the stage's space
 		if (dot(N, r) > 0.0) N = -N;
@@ -508,7 +549,46 @@ void main()
 				bent = normalize(mix(bent, bent2, plane2));
 				groundDetail = alb.rgb / max(grounds.g[gi].mean.rgb, vec3(1.0 / 255.0));
 			}
-			if ((grounds.g[gi].flags & 8u) != 0u)   // issue 141: the other material, where the higher of the two shows first
+			if (splat)
+			{
+				// Issue 146: the other materials here, all blended by their weight and height: the highest of
+				// weight + 0.35 height shows, the others within 0.2 of it show with it; a material fades out
+				// with its weight, so nothing jumps where the 4 strongest change
+				vec3 col[4];
+				vec3 bn[4];
+				float hv[4];
+				#define SPLAT_TINT(e) ((grounds.g[e].flags & 2u) != 0u ? vec3(grounds.g[e].tint_r, grounds.g[e].tint_g, grounds.g[e].tint_b) : grounds.g[e].mean.rgb)
+				col[0] = SPLAT_TINT(gi) * groundDetail;
+				bn[0] = bent;
+				hv[0] = alb.a;
+				float top = splatW[0] + 0.35 * hv[0];
+				for (int k = 1; k < 4; k++)
+				{
+					col[k] = vec3(0.0); bn[k] = bent; hv[k] = 0.0;
+					if (splatW[k] < 1.0 / 255.0) continue;
+					const uint go = splatBase + splatT[k];
+					vec4 albK;
+					vec3 bentK;
+					groundPlane(go, axis, wp, wpdx, wpdy, N, false, albK, bentK);
+					col[k] = SPLAT_TINT(go) * albK.rgb / max(grounds.g[go].mean.rgb, vec3(1.0 / 255.0));
+					bn[k] = bentK;
+					hv[k] = albK.a;
+					top = max(top, splatW[k] + 0.35 * hv[k]);
+				}
+				#undef SPLAT_TINT
+				vec3 sumC = vec3(0.0), sumN = vec3(0.0);
+				float sumB = 0.0;
+				for (int k = 0; k < 4; k++)
+				{
+					float bk = max(splatW[k] + 0.35 * hv[k] - top + 0.2, 0.0) * smoothstep(0.0, 0.08, splatW[k]);
+					sumC += bk * col[k];
+					sumN += bk * bn[k];
+					sumB += bk;
+				}
+				splatColor = sumC / max(sumB, 1e-6);
+				bent = normalize(sumN);
+			}
+			else if ((grounds.g[gi].flags & 8u) != 0u)   // issue 141: the other material, where the higher of the two shows first
 			{
 				const uint go = grounds.g[gi].under;
 				vec4 albU;
@@ -679,7 +759,9 @@ void main()
 			// issue 131: the game's picture (blurred up close) times the material's detail; an overlay layer keeps its
 			// picture, its alpha follows the material's height (lower first)
 			const bool layer = (grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 1u) != 0u;
-			if ((grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 2u) != 0u)
+			if (splatColor.x >= 0.0)   // issue 146: the materials' own colours, tinted and blended by the weight map
+				ct.rgb = min(splatColor * 255.0, 255.0);
+			else if ((grounds.g[ST.pad2[1] & 0xFFFFFFu].flags & 2u) != 0u)
 			{
 				// owner 2026-12-17: the material's own colour at its own resolution, brought to the average colour of
 				// the game picture it stands for; none of the game's texels (their repeat and size showed through)

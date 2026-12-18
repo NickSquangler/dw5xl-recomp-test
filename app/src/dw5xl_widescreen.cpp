@@ -523,8 +523,8 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("sharpen", text)) runtime.setPresentSharpen(text == "on");
     runtime.setPresentUpscaler(false);   // owner 2026-12-17: the UPSCALER row is gone, the upscaler is off (dw5xl.ini upscaler= is no longer read)
     //   // NIS unless turned off
-    if (ps2x::settings::loadText("new_renderer", text) && text == "on") ps2x::native::Scene::setDrawNative(true);   // issue 101
-    if (ps2x::settings::loadText("smooth_lighting", text)) ps2x::native::Scene::setPerPixelLighting(text != "off");
+    ps2x::native::Scene::setDrawNative(true);   // owner 2026-12-18: the NEW RENDERER row is gone, the native renderer is always on (new_renderer= is no longer read)
+    ps2x::native::Scene::setPerPixelLighting(true);   // owner 2026-12-18: the SHADING row is gone (smooth_lighting= is no longer read)
     if (ps2x::settings::loadText("specular", text))
     {
         ps2x::native::Scene::setSpecular(text != "off");

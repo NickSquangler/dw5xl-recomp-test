@@ -653,6 +653,8 @@ struct GSVulkanBackend::Impl
                     return it->second;
                 };
             }
+            // issue 146: one pass from the weight map, when the stage has one and its textures have materials
+            gopt.splat = native->groundSplatState(textures.get(), *ground, draw.triangles.front().state.texa, gopt.splatRegs);
             const bool built = ps2x::native::buildStageGroundDraws(*ground, draw, f.fog, f.draws, st, gopt, nearOn ? &f.nearGroups : nullptr);
             f.state = draw.triangles.front().state;
             f.za = draw.mesh->camera.za;

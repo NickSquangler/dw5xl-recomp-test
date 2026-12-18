@@ -402,7 +402,7 @@ void main()
 				vec3 aim = Q + rt_around(normalize(-d), noise, rt_hash(X, i), 1.0) * (radius * 0.03);
 				vec3 o = rt_origin(P, n), dir = aim - o;
 				float len = length(dir);
-				lit = rt_blocked(o, dir / max(len, 1e-3), 0.0, len * 0.92) ? 0.0 : 1.0;
+				lit = rt_blocked(o, dir / max(len, 1e-3), 0.0, len * 0.92, rt_ground_from(n, dir / max(len, 1e-3), P.z)) ? 0.0 : 1.0;
 			}
 #else
 			float lit = (flags & 4u) != 0u ? light_shadow(P, Q, noise) : 1.0;

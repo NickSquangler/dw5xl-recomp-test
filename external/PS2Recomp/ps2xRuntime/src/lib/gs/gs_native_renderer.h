@@ -69,6 +69,10 @@ public:
                    GSTextureReplacer *textures);
     // Issue 138: the fine near ground's cells of one draw state (native_stage_ground.h GroundJobGroup), made by the
     // GPU at the flush (native_ground.comp) and drawn as one indexed draw; jobs' dst[0..2] are local to this draw.
+    // Issue 146: can the stage ground be drawn from its weight map (it has one, the switch is on, and its first
+    // floor texture with a material is found)? regs: the state every floor draw then takes.
+    bool groundSplatState(GSTextureReplacer *textures, const native::StageGround &ground, const GSTexaReg &texa,
+                          native::StageGroundRegs &regs);
     bool groundMixable(GSTextureReplacer *textures, uint64_t own, uint64_t ownClamp, uint64_t other, uint64_t otherClamp,
                        const GSTexaReg &texa);   // issue 141
     // base: the cells' first layer (its floor material's height map gives the relief).
@@ -177,6 +181,9 @@ private:
     std::vector<Vertex> m_vertices;
     std::vector<uint32_t> m_indices;   // issue 135: indexed draws' triangles (vertex numbers from their run's first vertex)
     std::vector<State> m_states;     // the GS state of each queued draw (consecutive equal ones share an entry)
+    bool m_splatValid = false;       // issue 146: the stage's per-texture records are in m_grounds from m_splatBase on
+    uint32_t m_splatBase = 0;
+    float m_splatWorld[3][4] = {};
     std::vector<GroundInfo> m_grounds;   // issue 131: the queued floor draws' materials (native_draw.frag GroundInfo)
     std::bitset<512> m_texPages;     // VRAM pages the queued draws read as textures or CLUTs
     std::bitset<512> m_writtenPages; // VRAM pages the queued draws write (colour, Z)

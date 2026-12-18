@@ -179,6 +179,19 @@ namespace ps2x::native
         return v != 0;
     }
     void setGroundMix(bool on) { g_mix.store(on ? 1 : 0, std::memory_order_relaxed); }
+    namespace { std::atomic<int> g_splat{-1}; }
+    bool groundSplat()
+    {
+        int v = g_splat.load(std::memory_order_relaxed);
+        if (v < 0)
+        {
+            const char *e = std::getenv("PS2X_GROUND_SPLAT");
+            v = e && *e == '0' ? 0 : 1;
+            g_splat.store(v, std::memory_order_relaxed);
+        }
+        return v != 0;
+    }
+    void setGroundSplat(bool on) { g_splat.store(on ? 1 : 0, std::memory_order_relaxed); }
     void noteGameFrameEnd() { g_frameEnds.fetch_add(1, std::memory_order_relaxed); }
     uint64_t gameFramesEnded() { return g_frameEnds.load(std::memory_order_relaxed); }
 
@@ -282,6 +295,7 @@ namespace ps2x::native
                 std::copy(std::begin(tb.header), std::end(tb.header), a.batch.header);
                 std::memcpy(a.batch.modelToView, tb.modelToView, sizeof(a.batch.modelToView));
                 a.batch.groundUnderTex0 = under;
+                a.batch.groundSplat = opt.splat;
                 a.batch.modelKey = (0x133ull << 40 ^ uint64_t(uint32_t(ground.entry))) * 0x100000001b3ull | 1u;
                 a.state = base;
                 a.state.context.tex0 = tex0Of(regs.tex0);
@@ -439,12 +453,13 @@ namespace ps2x::native
             }
             for (const StageGroundGroup &g : L.groups)
                 if (g.edge < 0 || skirtOn[g.edge])
-                for (int pass = 0; pass < g.layers; ++pass)
+                for (int pass = 0; pass < (opt.splat ? 1 : g.layers); ++pass)   // (issue 146: the map has the second layer)
                 {
                     const int srcLayer = pass, accPass = pass;
+                    const StageGroundRegs &drawRegs = opt.splat ? opt.splatRegs : g.regs[pass];
                     // issue 141: the cell's first layer mixes another material in by its corners' shares, carried
                     // as the vertex alpha (the draw itself is opaque: the pixel shader takes the share from it)
-                    const bool mixed = pass == 0 && g.edge < 0 && g.other.tex0 != 0 && groundMix() && opt.mixable &&
+                    const bool mixed = !opt.splat && pass == 0 && g.edge < 0 && g.other.tex0 != 0 && groundMix() && opt.mixable &&
                                        opt.mixable(g.regs[0], g.other);
                     const uint64_t otherTex0 = mixed ? g.other.tex0 : 0;
                     const bool quads = nearOut && level == 0 && g.edge < 0 && g.indexCount % 6u == 0u;
@@ -488,7 +503,7 @@ namespace ps2x::native
                                                      all([&](const float *c) { return cam.fy * c[1] + (ky - sy1) * c[2] > 0.0f; });
                                     if (!off)
                                     {
-                                        const Acc *acc = &accFor(accPass, g.regs[pass], otherTex0);
+                                        const Acc *acc = &accFor(accPass, drawRegs, otherTex0);
                                         NearAcc *&na = nearByAcc[{acc, g.regs[0].tex0}];
                                         if (!na)
                                         {
@@ -578,7 +593,7 @@ namespace ps2x::native
                             }
                         if (behind == 3)
                             continue;
-                        Acc *acc = &accFor(accPass, g.regs[pass], otherTex0);   // a new one when this one is full
+                        Acc *acc = &accFor(accPass, drawRegs, otherTex0);   // a new one when this one is full
                         {   // a skirt: a near-vertical triangle (stage space)
                             const StageGroundVertex *sv[3];
                             for (int j = 0; j < 3; ++j) sv[j] = &ground.vertices[ground.indices[k + uint32_t(j)]];
