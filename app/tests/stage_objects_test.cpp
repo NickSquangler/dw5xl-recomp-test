@@ -4,6 +4,7 @@
 //                                            tools/stage_objects.py list; local, needs the player's disc)
 #include "dw5xl_stage_objects.h"
 #include "runtime/native/native_stage_objects.h"
+#include "runtime/native/native_far_ground.h"
 
 #include <array>
 #include <cmath>
@@ -204,6 +205,25 @@ namespace
                 std::printf("%d: runtime instances %zu pieces %zu groups %zu vertices %zu runKeys %zu placedNearTriangles %zu\n", e,
                             rt ? rt->instances.size() : 0, rt ? rt->pieces.size() : 0, rt ? rt->groups.size() : 0,
                             rt ? rt->vertices.size() / ps2x::native::kObjectVertexFloats : 0, rt ? rt->runKeys.size() : 0, idx / 3);
+            }
+            {
+                // issue 140: the far view's own file (entry stage + 445), handed over as data
+                std::vector<uint8_t> fd;
+                FarView far;
+                const int fe = farViewEntry(e);
+                const bool ok = readEntry(game, fe, fd) && parseFarView(fd.data(), fd.size(), far);
+                auto fg = ok ? toFarGround(far, fe, e) : nullptr;
+                CHECK(fg != nullptr);
+                if (fg)
+                {
+                    CHECK(fg->tim2.size() > 16u);
+                    CHECK(fg->gridNx > 0u && fg->heights.size() == size_t(fg->gridNx + 1) * (fg->gridNz + 1));
+                    CHECK(fg->boundsMax[0] > fg->boundsMin[0] && fg->boundsMax[2] > fg->boundsMin[2]);
+                    std::printf("%d: far entry %d triangles %zu/%zu/%zu runKeys %zu/%zu/%zu picture %zu grid %ux%u cell %.0f x %.0f..%.0f y %.0f..%.0f z %.0f..%.0f\n",
+                                e, fe, far.parts[0].indices.size() / 3, far.parts[1].indices.size() / 3, far.parts[2].indices.size() / 3,
+                                fg->runKeys[0].size(), fg->runKeys[1].size(), fg->runKeys[2].size(), fg->tim2.size(), fg->gridNx, fg->gridNz,
+                                fg->gridCell, fg->boundsMin[0], fg->boundsMax[0], fg->boundsMin[1], fg->boundsMax[1], fg->boundsMin[2], fg->boundsMax[2]);
+                }
             }
             if (only >= 0)
                 for (size_t i = 0; i < o.models.size(); ++i)

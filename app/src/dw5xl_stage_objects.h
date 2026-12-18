@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace ps2x::native { struct StageObjects; }
+namespace ps2x::native { struct StageObjects; struct FarGround; }
 
 namespace dw5xl::stage_objects
 {
@@ -47,6 +47,7 @@ namespace dw5xl::stage_objects
         // per program start (MSCAL): the key the runtime's decoder gives its run (Batch::modelKey: FNV-1a over the
         // first batch's first four positions as words, then its kind: Building lit, Prop unlit)
         std::vector<uint64_t> runKeys;
+        std::vector<uint64_t> runFnv;   // issue 140: the same keys before the kind is mixed in
         bool empty() const { return indices.empty(); }
     };
     struct Model
@@ -91,6 +92,23 @@ namespace dw5xl::stage_objects
     std::shared_ptr<const ps2x::native::StageObjects> toRuntime(const Objects &o, const std::vector<TextureRegs> &textures);
     // US: reads `count` entries of the image table (pointer at 0x3596D0) from game memory.
     bool readTextureRegs(const uint8_t *ram, size_t ramSize, uint32_t count, std::vector<TextureRegs> &out);
+
+    // Issue 140 M1: a stage's far view (LINKDATA entry stage + 445, FUN_0019D4F0 US): sections +3, +4 (drawn with the
+    // far camera) and +5 (drawn with a second matrix, FUN_0019C750: kept the game's for now); each section starts with
+    // the offset of its group list (FUN_002B1B80), groups as a stage model level's.
+    struct FarView
+    {
+        Level parts[3];
+        std::vector<uint8_t> tim2;         // section +0's picture
+        uint32_t gridNx = 0, gridNz = 0;   // section +7: the height grid (file units)
+        std::vector<float> heights;
+    };
+    constexpr int kFarViewBase = 445;
+    inline int farViewEntry(int stageFile) { return kFarViewBase + (stageFile - 2068) / 2; }
+    bool parseFarView(const uint8_t *data, size_t size, FarView &out);
+    // the hand-over to the ground pipeline (native_far_ground.h): stage space (x 100), run keys as the decoder gives
+    // the far runs (Kind::Terrain); nullptr when empty
+    std::shared_ptr<const ps2x::native::FarGround> toFarGround(const FarView &far, int entry, int stageFile);
 
     // Run time: the game folder and memory (at start); stageFound() is called when issue 133 has found the stage and
     // read its images (-1: no stage): the stage file is read on a thread and handed to the runtime.

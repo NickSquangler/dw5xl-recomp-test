@@ -1,5 +1,6 @@
 // DW5XL fork, issue 136 M2: see native_stage_objects.h.
 #include "runtime/native/native_stage_objects.h"
+#include "runtime/native/native_far_ground.h"   // issue 140 (the far view's data, held here)
 #include "runtime/native/native_stage_ground.h"
 #include "runtime/gs/gs_backend.h"
 
@@ -23,6 +24,18 @@ namespace ps2x::native
             return std::sqrt(m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]);
         }
     } // namespace
+
+    namespace { std::shared_ptr<const FarGround> g_farGround; }   // issue 140
+    void setStageFarGround(std::shared_ptr<const FarGround> farGround)
+    {
+        std::lock_guard<std::mutex> g(g_lock);
+        g_farGround = std::move(farGround);
+    }
+    std::shared_ptr<const FarGround> stageFarGround()
+    {
+        std::lock_guard<std::mutex> g(g_lock);
+        return g_farGround;
+    }
 
     void setStageObjects(std::shared_ptr<const StageObjects> objects)
     {

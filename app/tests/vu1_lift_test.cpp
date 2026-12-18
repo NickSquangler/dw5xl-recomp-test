@@ -3,6 +3,7 @@
 #include "../src/dw5xl_native_decoders.h"
 #include "../src/dw5xl_stage_objects.h"
 #include "runtime/native/native_stage_objects.h"
+#include "runtime/native/native_far_ground.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_lift.h"
 #include "ps2_runtime.h"
@@ -821,6 +822,15 @@ void objectXform(const std::string &path, int count, const std::string &game, in
     std::vector<uint8_t> file;
     dw5xl::stage_objects::Objects objs;
     require(dw5xl::stage_objects::readEntry(game, entry, file) && dw5xl::stage_objects::parse(file.data(), file.size(), objs), "stage file");
+    // issue 140: the far view's run keys (data hand-over) against the captured far runs' keys
+    std::shared_ptr<const ps2x::native::FarGround> farGround;
+    {
+        std::vector<uint8_t> fd;
+        dw5xl::stage_objects::FarView fv;
+        const int fe = dw5xl::stage_objects::farViewEntry(entry);
+        if (dw5xl::stage_objects::readEntry(game, fe, fd) && dw5xl::stage_objects::parseFarView(fd.data(), fd.size(), fv))
+            farGround = dw5xl::stage_objects::toFarGround(fv, fe, entry);
+    }
     std::map<uint64_t, std::set<uint32_t>> modelsOfKey;
     for (uint32_t m = 0; m < objs.models.size(); ++m)
         for (int l = 0; l < 2; ++l)
@@ -1048,6 +1058,38 @@ void objectXform(const std::string &path, int count, const std::string &game, in
             const bool far = std::fabs(tb.camera.za - gza) > 0.01f * std::fabs(gza) + 1.0f;
             const std::string tn = std::string("terrain run (") + (far ? "far view" : "near layer") + ")";
             ++stat[tn + (found >= 0 ? ": vertex found in a stage model" : ": not in any stage model")];
+            if (farGround)
+            {
+                int part = -1;
+                for (int p = 0; p < 3 && part < 0; ++p)
+                    if (std::binary_search(farGround->runKeys[p].begin(), farGround->runKeys[p].end(), tb.modelKey)) part = p;
+                ++stat[tn + (part >= 0 ? ": key in far part " + std::to_string(part) : std::string(": key not in the far file"))];
+            }
+            // DW5XL-DEBUG issue 140: every far run's first vertex (model space) and its transform in near-layer stage space
+            // (G^-1 x the run's model-to-view, G from the field's near ground patch)
+            if (far && haveG)
+            {
+                double Gi[3][3];
+                const double gd = G[0][0] * (G[1][1] * G[2][2] - G[1][2] * G[2][1]) - G[0][1] * (G[1][0] * G[2][2] - G[1][2] * G[2][0]) +
+                                  G[0][2] * (G[1][0] * G[2][1] - G[1][1] * G[2][0]);
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j)
+                    {
+                        const int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+                        Gi[i][j] = (G[i1][j1] * G[i2][j2] - G[i1][j2] * G[i2][j1]) / gd;
+                    }
+                double S[3][4];
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        double v = 0;
+                        for (int k = 0; k < 3; ++k) v += Gi[r][k] * (A[k][c] - (c == 3 ? G[k][3] : 0.0));
+                        S[r][c] = v;
+                    }
+                std::printf("farrun %d field %llu first %.3f %.3f %.3f stage %.4f %.4f %.4f %.1f | %.4f %.4f %.4f %.1f | %.4f %.4f %.4f %.1f\n", capture,
+                            (unsigned long long)field, mp0[0], mp0[1], mp0[2], S[0][0], S[0][1], S[0][2], S[0][3], S[1][0], S[1][1], S[1][2], S[1][3],
+                            S[2][0], S[2][1], S[2][2], S[2][3]);
+            }
             static int tshown = 0;
             if (tshown < 2)
                 for (size_t vi = 0; vi < std::min<size_t>(6, tb.vertices.size()); ++vi)

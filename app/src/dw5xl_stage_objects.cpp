@@ -3,6 +3,7 @@
 #include "dw5xl_menu_assets.h"
 #include "dw5xl_stage_ground.h"
 #include "runtime/native/native_stage_objects.h"
+#include "runtime/native/native_far_ground.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -90,6 +93,7 @@ namespace dw5xl::stage_objects
                 }
                 const uint64_t kind = lit ? 2u : 3u;   // ps2x::native::Kind::Building, Kind::Prop
                 out.runKeys.push_back((key ^ kind) * 0x100000001b3ull | 1u);
+                out.runFnv.push_back(key);
             }
             uint32_t p = 1;
             for (uint32_t b = 0; b < count; ++b)
@@ -437,6 +441,100 @@ namespace dw5xl::stage_objects
         return out;
     }
 
+    bool parseFarView(const uint8_t *d, size_t size, FarView &out)
+    {
+        out = FarView{};
+        if (size < 0x30) return false;
+        bool any = false;
+        for (int k = 0; k < 3; ++k)
+        {
+            const uint32_t sec = rd32(d + 4 * size_t(3 + k));
+            if (sec == 0 || sec >= size) continue;
+            // the section's end: the next nonzero offset above it, else the file's end
+            size_t end = size;
+            for (int j = 0; j < 12; ++j)
+            {
+                const uint32_t o = rd32(d + 4 * size_t(j));
+                if (o == 0x28282828u) break;
+                if (o > sec && o < end) end = o;
+            }
+            const uint32_t first = sec + rd32(d + sec);   // the group list (FUN_002B1B80)
+            if (first <= sec || first >= end) continue;
+            if (!parseLevel(d + first, end - first, out.parts[k])) return false;
+            any = any || !out.parts[k].empty();
+        }
+        // section +0: the picture pack (u32 count, then 20 bytes per item: size, offset from the pack, ...); one TIM2
+        if (const uint32_t pack = rd32(d); pack && pack + 4 <= size && rd32(d + pack) >= 1 && pack + 24 <= size)
+        {
+            const uint32_t isize = rd32(d + pack + 4), ioff = rd32(d + pack + 8);
+            if (pack + size_t(ioff) + isize <= size && std::memcmp(d + pack + ioff, "TIM2", 4) == 0)
+                out.tim2.assign(d + pack + ioff, d + pack + ioff + isize);
+        }
+        // section +7: the height grid (u32 nx, nz, 2 words, then (nx + 1) x (nz + 1) floats; FUN_002B1F10)
+        if (const uint32_t g = rd32(d + 4 * 7); g && g + 16 <= size)
+        {
+            const uint32_t nx = rd32(d + g), nz = rd32(d + g + 4);
+            const size_t count = size_t(nx + 1) * size_t(nz + 1);
+            if (nx && nz && nx <= 1024 && nz <= 1024 && g + 16 + count * 4 <= size)
+            {
+                out.gridNx = nx; out.gridNz = nz;
+                out.heights.resize(count);
+                std::memcpy(out.heights.data(), d + g + 16, count * 4);
+            }
+        }
+        return any;
+    }
+
+    std::shared_ptr<const ps2x::native::FarGround> toFarGround(const FarView &far, int entry, int stageFile)
+    {
+        static std::atomic<uint64_t> s_id{0};
+        constexpr float kScale = 100.0f;   // the far runs' model-to-view = the stage's x 100 (cap1, every run)
+        auto out = std::make_shared<ps2x::native::FarGround>();
+        out->entry = entry;
+        out->stageFile = stageFile;
+        out->id = ++s_id;
+        for (int k = 0; k < 3; ++k) { out->boundsMin[k] = 1e30f; out->boundsMax[k] = -1e30f; }
+        for (uint32_t part = 0; part < 3; ++part)
+        {
+            const Level &lv = far.parts[part];
+            const uint32_t base = uint32_t(out->vertices.size());
+            for (const Vertex &v : lv.vertices)
+            {
+                ps2x::native::FarGround::Vertex o;
+                for (int k = 0; k < 3; ++k)
+                {
+                    o.pos[k] = v.pos[k] * kScale;
+                    out->boundsMin[k] = std::min(out->boundsMin[k], o.pos[k]);
+                    out->boundsMax[k] = std::max(out->boundsMax[k], o.pos[k]);
+                }
+                o.uv[0] = v.uv[0]; o.uv[1] = v.uv[1];
+                for (int k = 0; k < 4; ++k) o.rgba[k] = v.rgba[k];
+                out->vertices.push_back(o);
+            }
+            for (const Group &g : lv.groups)
+            {
+                ps2x::native::FarGround::Group og;
+                og.part = part;
+                og.texture = g.texture;
+                og.firstIndex = uint32_t(out->indices.size());
+                og.indexCount = g.indexCount;
+                for (uint32_t i = 0; i < g.indexCount; ++i) out->indices.push_back(base + lv.indices[g.firstIndex + i]);
+                out->groups.push_back(og);
+            }
+            for (uint64_t fnv : lv.runFnv) out->runKeys[part].push_back((fnv ^ 1u) * 0x100000001b3ull | 1u);   // Kind::Terrain
+            std::sort(out->runKeys[part].begin(), out->runKeys[part].end());
+            out->runKeys[part].erase(std::unique(out->runKeys[part].begin(), out->runKeys[part].end()), out->runKeys[part].end());
+        }
+        if (out->indices.empty()) return nullptr;
+        out->tim2 = far.tim2;
+        out->gridNx = far.gridNx;
+        out->gridNz = far.gridNz;
+        out->gridCell = 25.0f * kScale;   // (FUN_002B1F10: 1/25 per cell in file units)
+        out->heights.reserve(far.heights.size());
+        for (float h : far.heights) out->heights.push_back(h * kScale);
+        return out;
+    }
+
     namespace
     {
         struct LoadState
@@ -476,6 +574,7 @@ namespace dw5xl::stage_objects
         }
         const uint64_t generation = ++st.generation;
         ps2x::native::setStageObjects(nullptr);
+        ps2x::native::setStageFarGround(nullptr);
         if (entry < 0 || folder.empty()) return;
         // the image table is read now (the stage's images are loaded: issue 133 has just checked them), the file on a thread
         std::thread([=, &st]() mutable {
@@ -503,6 +602,22 @@ namespace dw5xl::stage_objects
                             rt->instances.size(), rt->pieces.size(), rt->groups.size(), rt->vertices.size() / ps2x::native::kObjectVertexFloats,
                             rt->indices.size(), rt->runKeys.size());
             ps2x::native::setStageObjects(rt);
+            // issue 140: the far view's own file, handed to the ground pipeline as data (native_far_ground.h)
+            std::vector<uint8_t> farData;
+            FarView far;
+            const int fe = farViewEntry(entry);
+            if (readEntry(folder, fe, farData) && parseFarView(farData.data(), farData.size(), far))
+            {
+                auto fg = toFarGround(far, fe, entry);
+                if (st.generation.load() != generation) return;
+                if (fg)
+                    std::printf("[stage:farview] entry %d (stage file %d): parts %zu/%zu/%zu triangles, picture %zu bytes, grid %ux%u\n", fe, entry,
+                                far.parts[0].indices.size() / 3, far.parts[1].indices.size() / 3, far.parts[2].indices.size() / 3,
+                                far.tim2.size(), far.gridNx, far.gridNz);
+                ps2x::native::setStageFarGround(fg);
+            }
+            else
+                std::printf("[stage:farview] entry %d (stage file %d): not read\n", fe, entry);
         }).detach();
     }
 } // namespace dw5xl::stage_objects
