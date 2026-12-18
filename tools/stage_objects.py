@@ -246,6 +246,15 @@ class Stage:
         return hashlib.sha1(b''.join(struct.pack('<3f', *p) for p in m.pos)).hexdigest()[:12]
 
 
+def textures_of(folder: str, st: 'Stage'):
+    """the stage's pictures (Textures) when Pillow is installed, else None"""
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        return None
+    return Textures(st, sg.Link(folder).get(st.entry - 1))
+
+
 def stages(folder: str, only=None):
     link = sg.Link(folder)
     for entry, d, _grid in sg.stage_files(link):
@@ -253,12 +262,114 @@ def stages(folder: str, only=None):
             yield Stage(entry, d)
 
 
+# ---------------------------------------------------------------- textures
+
+def tim2(d: bytes, o: int = 0):
+    """the first picture of a TIM2 image at o: (width, height, RGBA bytes) with alpha 0x80 -> 255, or None"""
+    if d[o:o + 4] != b'TIM2':
+        return None
+    p = o + 16
+    total, clut_size, image_size, header = struct.unpack_from('<IIIH', d, p)
+    colours, _fmt, _mips, clut_type, image_type, w, h = struct.unpack_from('<HBBBBHH', d, p + 14)
+    pix = p + header
+    clut = pix + image_size
+
+    def rgba(c):
+        return bytes((c[0], c[1], c[2], min(255, c[3] * 2)))
+
+    def colour16(v):
+        return bytes((((v & 31) << 3), ((v >> 5) & 31) << 3, ((v >> 10) & 31) << 3, 255 if v >> 15 else 0))
+    pal = []
+    if image_type in (4, 5):
+        kind = clut_type & 0x1F
+        for i in range(colours):
+            if kind == 3:
+                pal.append(rgba(d[clut + 4 * i:clut + 4 * i + 4]))
+            elif kind == 2:
+                pal.append(rgba(d[clut + 3 * i:clut + 3 * i + 3] + b'\x80'))
+            else:
+                pal.append(colour16(struct.unpack_from('<H', d, clut + 2 * i)[0]))
+        if image_type == 5 and not clut_type & 0x80 and len(pal) == 256:   # CSM1: swap the 8-colour blocks 1 and 2 of every 32
+            pal = [pal[(i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1)] for i in range(256)]
+    out = bytearray()
+    if image_type == 4:
+        for i in range(w * h):
+            b = d[pix + i // 2]
+            out += pal[(b >> 4) if i & 1 else (b & 15)] if pal else b'\0\0\0\0'
+    elif image_type == 5:
+        for i in range(w * h):
+            out += pal[d[pix + i]]
+    elif image_type == 3:
+        for i in range(w * h):
+            out += rgba(d[pix + 4 * i:pix + 4 * i + 4])
+    elif image_type == 2:
+        for i in range(w * h):
+            out += rgba(d[pix + 3 * i:pix + 3 * i + 3] + b'\x80')
+    elif image_type == 1:
+        for i in range(w * h):
+            out += colour16(struct.unpack_from('<H', d, pix + 2 * i)[0])
+    else:
+        return None
+    return w, h, bytes(out)
+
+
+class Textures:
+    """a stage's pictures: the LINKDATA entry before the stage file (entry - 1) holds u32 count, then 20 bytes per item (u32 size,
+    u32 offset, u32 image index, u32 flags: low byte 1/2 a picture, 3 a mip level of picture `index`, u16 VRAM page,
+    u16 palette page); each item is a TIM2 image (loaded by FUN_001A0250). Section 1 of the stage file is the image
+    table (0x40 bytes per texture number: 4 (value, register) pairs; on disc TEX0's value is the item index, which
+    FUN_0019D300 replaces with the uploaded TEX0)."""
+
+    def __init__(self, stage: 'Stage', partner: bytes):
+        self.items = []
+        if len(partner) >= 4:
+            n = struct.unpack_from('<I', partner, 0)[0]
+            for i in range(min(n, 4096)):
+                _size, off, _index, flags = struct.unpack_from('<4I', partner, 4 + 20 * i)
+                self.items.append((off, flags & 0xFF))
+        self.partner = partner
+        s1, s2 = stage.offs[1], stage.offs[2]
+        self.table = []
+        for o in range(s1, s2 - 0x3F, 0x40):
+            item = None
+            for k in range(4):
+                value, reg = struct.unpack_from('<QQ', stage.d, o + 16 * k)
+                if reg == 0x06:
+                    item = value & 0xFFFFFFFF
+            self.table.append(item)
+        self._cache = {}
+
+    def picture(self, number: int):
+        """(w, h, rgba) for a model's texture number, or None"""
+        if number in self._cache:
+            return self._cache[number]
+        pic = None
+        if 0 <= number < len(self.table) and self.table[number] is not None and self.table[number] < len(self.items):
+            off, kind = self.items[self.table[number]]
+            if kind in (1, 2):
+                pic = tim2(self.partner, off)
+        self._cache[number] = pic
+        return pic
+
+
 # ---------------------------------------------------------------- glTF
 
-def _gltf(meshes: list, nodes: list, generator: str) -> dict:
-    """meshes: list of Mesh; nodes: list of (mesh index, 4x4 column-major matrix or None)"""
+def _png(w: int, h: int, rgba: bytes) -> bytes:
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.frombytes('RGBA', (w, h), rgba).save(buf, 'PNG')
+    return buf.getvalue()
+
+
+def _gltf(meshes: list, nodes: list, generator: str, textures: 'Textures' = None) -> dict:
+    """meshes: list of Mesh; nodes: list of (mesh index, 4x4 column-major matrix or None); with `textures` (needs
+    Pillow) one primitive and material per texture number, the pictures embedded as PNG, alpha masked at 0.5"""
     blob = bytearray()
     views, accessors, gmeshes = [], [], []
+    materials = [{'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1], 'metallicFactor': 0,
+                                           'roughnessFactor': 1}, 'doubleSided': True}]
+    images, gtextures, material_of = [], [], {}
 
     def view(data: bytes):
         while len(blob) % 4:
@@ -266,6 +377,22 @@ def _gltf(meshes: list, nodes: list, generator: str) -> dict:
         views.append({'buffer': 0, 'byteOffset': len(blob), 'byteLength': len(data)})
         blob.extend(data)
         return len(views) - 1
+
+    def material(number: int) -> int:
+        if textures is None or number < 0:
+            return 0
+        if number not in material_of:
+            pic = textures.picture(number)
+            if pic is None:
+                material_of[number] = 0
+            else:
+                images.append({'bufferView': view(_png(*pic)), 'mimeType': 'image/png'})
+                gtextures.append({'source': len(images) - 1, 'sampler': 0})
+                materials.append({'name': f'texture {number}', 'pbrMetallicRoughness': {
+                    'baseColorTexture': {'index': len(gtextures) - 1}, 'metallicFactor': 0, 'roughnessFactor': 1},
+                    'alphaMode': 'MASK', 'alphaCutoff': 0.5, 'doubleSided': True})
+                material_of[number] = len(materials) - 1
+        return material_of[number]
     for m in meshes:
         pos = [(p[0], -p[1], p[2]) for p in m.pos]   # y up
         lo = [min(p[i] for p in pos) for i in range(3)] if pos else [0, 0, 0]
@@ -278,24 +405,32 @@ def _gltf(meshes: list, nodes: list, generator: str) -> dict:
                           'componentType': 5126, 'count': len(m.col), 'type': 'VEC4'})
         accessors.append({'bufferView': view(b''.join(struct.pack('<2f', *u) for u in m.uv)), 'componentType': 5126,
                           'count': len(m.uv), 'type': 'VEC2'})
-        accessors.append({'bufferView': view(b''.join(struct.pack('<3I', a, c, b) for a, b, c in m.tris)),
-                          'componentType': 5125, 'count': 3 * len(m.tris), 'type': 'SCALAR'})
-        gmeshes.append({'primitives': [{'attributes': {'POSITION': a_pos, 'COLOR_0': a_pos + 1, 'TEXCOORD_0': a_pos + 2},
-                                        'indices': a_pos + 3, 'material': 0}]})
+        groups = collections.OrderedDict()
+        for t, tri in zip(m.tex or [-1] * len(m.tris), m.tris):
+            groups.setdefault(t if textures is not None else -1, []).append(tri)
+        prims = []
+        for t, tris in groups.items():
+            accessors.append({'bufferView': view(b''.join(struct.pack('<3I', a, c, b) for a, b, c in tris)),
+                              'componentType': 5125, 'count': 3 * len(tris), 'type': 'SCALAR'})
+            prims.append({'attributes': {'POSITION': a_pos, 'COLOR_0': a_pos + 1, 'TEXCOORD_0': a_pos + 2},
+                          'indices': len(accessors) - 1, 'material': material(t)})
+        gmeshes.append({'primitives': prims or [{'attributes': {'POSITION': a_pos}, 'material': 0}]})
     gnodes = []
     for mi, mat in nodes:
         n = {'mesh': mi}
         if mat is not None:
             n['matrix'] = mat
         gnodes.append(n)
-    return {
+    out = {
         'asset': {'version': '2.0', 'generator': generator},
         'scene': 0, 'scenes': [{'nodes': list(range(len(gnodes)))}], 'nodes': gnodes, 'meshes': gmeshes,
-        'materials': [{'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1], 'metallicFactor': 0,
-                                                'roughnessFactor': 1}, 'doubleSided': True}],
+        'materials': materials,
         'buffers': [{'byteLength': len(blob), 'uri': 'data:application/octet-stream;base64,' + base64.b64encode(bytes(blob)).decode()}],
         'bufferViews': views, 'accessors': accessors,
     }
+    if images:
+        out.update({'images': images, 'textures': gtextures, 'samplers': [{'magFilter': 9729, 'minFilter': 9987}]})
+    return out
 
 
 def placement_matrix(rot, pos) -> list:
@@ -349,16 +484,17 @@ def cmd_export(args) -> int:
         print(f'entry {args.entry} is not a stage file')
         return 1
     os.makedirs(os.path.join(args.out, 'models'), exist_ok=True)
+    tx = textures_of(args.game, st)
     meshes, index, names = [], {}, []
     for i in range(len(st.models)):
         m = st.mesh(i)
         geo = st.geometry(i)
         names.append(geo)
         with open(os.path.join(args.out, 'models', f'{geo}.gltf'), 'w', encoding='utf-8') as f:
-            json.dump(_gltf([m], [(0, None)], f'dw5xl stage_objects.py, stage {st.entry} model {i}'), f)
+            json.dump(_gltf([m], [(0, None)], f'dw5xl stage_objects.py, stage {st.entry} model {i}', tx), f)
         if st.models[i][1]:
             with open(os.path.join(args.out, 'models', f'{geo}-far.gltf'), 'w', encoding='utf-8') as f:
-                json.dump(_gltf([st.mesh(i, True)], [(0, None)], f'dw5xl stage_objects.py, stage {st.entry} model {i} far'), f)
+                json.dump(_gltf([st.mesh(i, True)], [(0, None)], f'dw5xl stage_objects.py, stage {st.entry} model {i} far', tx), f)
         index[i] = len(meshes)
         meshes.append(m)
     nodes = []
@@ -367,7 +503,7 @@ def cmd_export(args) -> int:
             if model != NO_MODEL and model in index:
                 nodes.append((index[model], placement_matrix(rot, pos)))
     with open(os.path.join(args.out, f'{st.entry}-scene.gltf'), 'w', encoding='utf-8') as f:
-        json.dump(_gltf(meshes, nodes, f'dw5xl stage_objects.py, stage {st.entry}'), f)
+        json.dump(_gltf(meshes, nodes, f'dw5xl stage_objects.py, stage {st.entry}', tx), f)
     with open(os.path.join(args.out, f'{st.entry}-models.txt'), 'w', encoding='utf-8') as f:
         f.write('# model geometry vertices triangles size_x size_y size_z far\n')
         for i, m in enumerate(meshes):
@@ -412,14 +548,16 @@ def cmd_catalogue(args) -> int:
     return 0
 
 
-def render(m: Mesh, size: int = 192):
-    """a three-quarter view of the model, flat-shaded with its vertex colours (no textures): a Pillow image"""
-    from PIL import Image, ImageDraw
-    img = Image.new('RGB', (size, size), (40, 44, 52))
+def render(m: Mesh, size: int = 192, textures: 'Textures' = None):
+    """a three-quarter view of the model: textured (alpha below 0.5 left out) where `textures` has the picture, else
+    flat-shaded with its vertex colours; a depth buffer; a Pillow image"""
+    from PIL import Image
+    bg = (40, 44, 52)
     if not m.tris:
-        return img
+        return Image.new('RGB', (size, size), bg)
     ay, ax = math.radians(35), math.radians(-20)
     cy, sy_, cx, sx_ = math.cos(ay), math.sin(ay), math.cos(ax), math.sin(ax)
+    light = (0.4, 0.8, -0.45)
 
     def view(p):
         x, y, z = p[0], -p[1], p[2]   # y up
@@ -430,29 +568,60 @@ def render(m: Mesh, size: int = 192):
     lo = [min(p[i] for p in v) for i in range(2)]
     hi = [max(p[i] for p in v) for i in range(2)]
     span = max(hi[0] - lo[0], hi[1] - lo[1], 1e-6)
-    s = (size - 12) / span
-    ox = (size - (hi[0] - lo[0]) * s) / 2
-    oy = (size - (hi[1] - lo[1]) * s) / 2
-
-    def screen(p):
-        return (ox + (p[0] - lo[0]) * s, size - (oy + (p[1] - lo[1]) * s))
-    light = (0.4, 0.8, -0.45)
-    faces = []
-    for a, b, c in m.tris:
+    sc = (size - 8) / span
+    ox = (size - (hi[0] - lo[0]) * sc) / 2
+    oy = (size - (hi[1] - lo[1]) * sc) / 2
+    sv = [(ox + (p[0] - lo[0]) * sc, size - (oy + (p[1] - lo[1]) * sc), p[2]) for p in v]
+    rgb = bytearray(bytes(bg) * (size * size))
+    depth = [1e30] * (size * size)
+    tex = m.tex or [-1] * len(m.tris)
+    for (a, b, c), t in zip(m.tris, tex):
         pa, pb, pc = v[a], v[b], v[c]
         u = [pb[i] - pa[i] for i in range(3)]
         w = [pc[i] - pa[i] for i in range(3)]
         n = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
         ln = math.sqrt(sum(x * x for x in n)) or 1.0
-        shade = 0.45 + 0.55 * abs(sum(n[i] * light[i] for i in range(3)) / ln)
-        col = [sum(m.col[i][k] for i in (a, b, c)) / 3 for k in range(3)]
-        rgb = tuple(min(255, int(min(cc / 128.0, 1.6) * 160 * shade)) for cc in col)
-        faces.append(((pa[2] + pb[2] + pc[2]) / 3, [screen(pa), screen(pb), screen(pc)], rgb))
-    faces.sort(key=lambda f: -f[0])   # far first
-    dr = ImageDraw.Draw(img)
-    for _z, pts, rgb in faces:
-        dr.polygon(pts, fill=rgb)
-    return img
+        shade = 0.5 + 0.5 * abs(sum(n[i] * light[i] for i in range(3)) / ln)
+        pic = textures.picture(t) if textures is not None and t >= 0 else None
+        (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = sv[a], sv[b], sv[c]
+        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if abs(area) < 1e-9:
+            continue
+        minx, maxx = max(int(min(x0, x1, x2)), 0), min(int(max(x0, x1, x2)) + 1, size - 1)
+        miny, maxy = max(int(min(y0, y1, y2)), 0), min(int(max(y0, y1, y2)) + 1, size - 1)
+        ca, cb, cc = m.col[a], m.col[b], m.col[c]
+        ua, ub, uc = m.uv[a], m.uv[b], m.uv[c]
+        if pic:
+            pw, ph, pix = pic
+        else:
+            flat = [max(0, min(255, int(min((ca[k] + cb[k] + cc[k]) / 384.0, 1.6) * 160 * shade))) for k in range(3)]
+        inv = 1.0 / area
+        for py in range(miny, maxy + 1):
+            fy = py + 0.5
+            for px in range(minx, maxx + 1):
+                fx = px + 0.5
+                l1 = ((fx - x0) * (y2 - y0) - (x2 - x0) * (fy - y0)) * inv
+                l2 = ((x1 - x0) * (fy - y0) - (fx - x0) * (y1 - y0)) * inv
+                l0 = 1.0 - l1 - l2
+                if l0 < 0 or l1 < 0 or l2 < 0:
+                    continue
+                z = l0 * z0 + l1 * z1 + l2 * z2
+                k = py * size + px
+                if z >= depth[k]:
+                    continue
+                if pic:
+                    s_ = l0 * ua[0] + l1 * ub[0] + l2 * uc[0]
+                    t_ = l0 * ua[1] + l1 * ub[1] + l2 * uc[1]
+                    q = (int(t_ * ph) % ph * pw + int(s_ * pw) % pw) * 4
+                    if pix[q + 3] < 128:
+                        continue
+                    f = shade * (l0 * ca[0] + l1 * cb[0] + l2 * cc[0]) / 128.0
+                    col = tuple(max(0, min(255, int(pix[q + j] * f))) for j in range(3))
+                else:
+                    col = flat
+                depth[k] = z
+                rgb[3 * k:3 * k + 3] = bytes(col)
+    return Image.frombytes('RGB', (size, size), bytes(rgb))
 
 
 def cmd_previews(args) -> int:
@@ -470,11 +639,12 @@ def cmd_previews(args) -> int:
         need = by_stage.get(st.entry)
         if not need:
             continue
+        tx = textures_of(args.game, st)
         for i in range(len(st.models)):
             geo = st.geometry(i)
             if geo in need:
                 need.discard(geo)
-                render(st.mesh(i), args.size).save(os.path.join(pics, f'{geo}.png'))
+                render(st.mesh(i), args.size, tx).save(os.path.join(pics, f'{geo}.png'))
                 done += 1
     cols, rws, cell, label = 6, 5, args.size, 34
     order = [r for r in rows if r[0] in want]

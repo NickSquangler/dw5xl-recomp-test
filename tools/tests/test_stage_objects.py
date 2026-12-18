@@ -141,5 +141,20 @@ class StageObjectsTest(unittest.TestCase):
         self.assertNotEqual(st.geometry(0), st.geometry(1))
 
 
+    def test_tim2_4bit(self):
+        # a 2x2 4-bit image with a 16-colour 32-bit palette: pixels 1, 2 / 3, 0
+        clut = b''.join(struct.pack('<4B', i * 10, i * 12, i * 15, 0x80 if i else 0x40) for i in range(16))
+        image = bytes([0x21, 0x03])
+        head = struct.pack('<IIIHHBBBBHH', 0x30 + len(image) + len(clut), len(clut), len(image), 0x30, 16, 0, 1, 3, 4, 2, 2)
+        head += b'\0' * (0x30 - len(head))
+        d = b'TIM2' + struct.pack('<BBH', 4, 0, 1) + b'\0' * 8 + head + image + clut
+        w, h, rgba = so.tim2(d)
+        self.assertEqual((w, h), (2, 2))
+        self.assertEqual(rgba[0:4], bytes((10, 12, 15, 255)))
+        self.assertEqual(rgba[4:8], bytes((20, 24, 30, 255)))
+        self.assertEqual(rgba[8:12], bytes((30, 36, 45, 255)))
+        self.assertEqual(rgba[12:16], bytes((0, 0, 0, 128)))
+
+
 if __name__ == '__main__':
     unittest.main()
