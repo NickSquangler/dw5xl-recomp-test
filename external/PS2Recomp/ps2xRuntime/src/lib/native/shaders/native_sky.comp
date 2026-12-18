@@ -7,7 +7,8 @@
 // fire drawn over the sky without depth still blend over the new sky).
 // The direction: the pixel through the game's projection (view space: x right, y down, z ahead), turned into the
 // world by the camera's rotation (from a piece of ground drawn in world coordinates; world y points down).
-// Issue 121 (2026-12-16): a real sky. The atmosphere and the 3D clouds (native_sky_model.h) are baked once per battle
+// Issue 144 (2026-12-18): the panorama holds a photo as the clear sky and two cloud layers; this pass adds the drifting
+// cirrus and twinkling stars (sky_pass). Issue 121 (2026-12-16): a real sky. The atmosphere and the 3D clouds (native_sky_model.h) are baked once per battle
 // into a panorama (native_sky_bake.comp, binding 3); this pass reads it, adds the sun disc (or the moon) where the
 // clouds let it through, stars at night, and the haze at the horizon. Until the panorama is ready the atmosphere is
 // computed here, without clouds, and the panorama fades in over it.
@@ -22,6 +23,7 @@
 //                                                    2: black with the sun disc white, the disc test)
 //   33     (unused since issue 121)               34 the panorama's share (0 not ready .. 1)
 //   35     the look (0 day, 1 overcast, 2 dusk, 3 dawn, 4 night)
+//   36     issue 144: the photo keeps its own sun or moon (1: no disc of ours)
 #include "native_apply_common.h"
 #include "native_sky_model.h"
 
@@ -76,36 +78,14 @@ void main()
 		vec4 pano = textureLod(uShadow, sky_dome_texcoord(dUp), 0.0);   // the dome bent (native_sky_model.h)
 		sky = share < 1.0 ? mix(sky, pano, share) : pano;
 	}
-	vec3 col = sky.rgb;
-	float through = sky.a;
-
 	// the stage's own light colour tints the sky a little (the game's mood)
 	vec3 tint = clamp(lightColor / max(max(lightColor.r, max(lightColor.g, lightColor.b)), 1e-3), 0.0, 1.0);
-	col *= mix(vec3(1.0), tint, 0.2);
+	sky.rgb *= mix(vec3(1.0), tint, 0.2);
 
-	// stars (night), where the clouds let them through; steady (a slow shimmer)
-	if (look.night > 0.5 && elevation > 0.0)
-	{
-		vec2 uvs = vec2(atan(w.x, w.z), asin(clamp(-w.y, -1.0, 1.0))) * 180.0;
-		vec2 cell = floor(uvs);
-		float s = hash12(cell);
-		if (s > 0.985)
-		{
-			vec2 c = cell + 0.5 + (vec2(hash12(cell + 7.1), hash12(cell + 3.7)) - 0.5) * 0.6;
-			float d = length(uvs - c);
-			float shimmer = 0.85 + 0.15 * sin(t * 0.6 + s * 40.0);
-			float brightness = (s - 0.985) / 0.015;
-			col += vec3(0.8, 0.85, 1.0) * smoothstep(0.35, 0.0, d) * brightness * shimmer * through * smoothstep(0.0, 0.15, elevation);
-		}
-	}
-
-	// the sun (day) or the moon (night): a disc where the clouds let it through
-	float cosA = dot(dUp, sUp);
-	float disc = sky_sun_disc(cosA);
-	vec3 discColour = look.night > 0.5 ? vec3(0.85, 0.9, 1.0) * 0.9 : sky_sun_colour(sUp.y, look.haze) * 4.0;
-	if (look.night > 0.5)
-		col += vec3(0.6, 0.7, 0.9) * (pow(max(cosA, 0.0), 300.0) * 0.25 + pow(max(cosA, 0.0), 30.0) * 0.04) * through;
-	col += discColour * disc * through;
+	// issue 144: the cirrus (drifting), the twinkling stars and the sun disc or moon (native_sky_model.h sky_pass);
+	// none of ours when the photo keeps its own moon
+	vec3 col = sky_pass(sky, vec3(dUp.x, max(dUp.y, 0.0), dUp.z), sUp, look, t, P(36u));
+	float disc = sky_sun_disc(dot(dUp, sUp));
 
 	// haze at the horizon, in the colour the world fades to (a thin band, issue 121: the game camera mostly sees the
 	// first few degrees of sky, where the clouds are); below the horizon only the haze

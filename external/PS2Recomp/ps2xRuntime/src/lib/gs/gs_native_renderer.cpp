@@ -36,6 +36,7 @@
 #include <sstream>
 #include <fstream>
 #include <filesystem>
+#include <future>
 
 namespace
 {
@@ -538,6 +539,18 @@ struct NativeRenderer::Draw
     }
 };
 
+// issue 144: a photo sky as read from its file (loadSkyPhoto)
+struct SkyPhotoFile
+{
+    int look = -1;
+    bool ok = false;
+    uint32_t w = 0, h = 0, flags = 0;   // flags: 1 mirrored, 2 keeps its own sun (moon)
+    float top = 90.0f, bottom = -15.0f, sunAz = 0.0f, sunEl = 0.0f, horizon = 0.0f;
+    double ms = 0.0;
+    std::vector<uint32_t> texels;
+    std::string file, error;
+};
+
 struct NativeRenderer::Impl
 {
     Device &device;
@@ -556,6 +569,13 @@ struct NativeRenderer::Impl
         info.layout = ImageLayout::General;
         skyPano = device.create_image(info);
     }
+    // issue 144: the battle's photo sky (textures/sky/<look>.dw5xlsky, RGB9E5 texels), read on a thread once the look is
+    // known; the bake waits for it (a look without a file bakes the computed sky)
+    using SkyPhoto = SkyPhotoFile;
+    ImageHandle skyPhoto;
+    SkyPhoto skyPhotoInfo;        // the loaded one (texels released)
+    int skyPhotoLook = -2;        // the look skyPhoto(Info) is for
+    std::future<SkyPhoto> skyPhotoPending;
     Program *texDecode = nullptr;   // issue 103 step 3
     Program *groundJobs = nullptr;  // issue 138 (native_ground.comp)
     Program *groundRelief = nullptr; // (with a material's height map)
@@ -5358,6 +5378,40 @@ void NativeRenderer::runEffects(const void *nativePass, void *surface, GpuMarks 
     }
 }
 
+// Issue 144: a look's photo, textures/sky/<name>.dw5xlsky (written by dw5xl_skyprep; overcast: the day photo, greyed by
+// the look): a 68-byte header, then RGB9E5 texels row by row from the top row
+namespace {
+SkyPhotoFile loadSkyPhoto(int look)
+{
+    SkyPhotoFile ph;
+    ph.look = look;
+    const auto t0 = std::chrono::steady_clock::now();
+    namespace fs = std::filesystem;
+    static const char *files[5] = {"day", "day", "dusk", "dawn", "night"};
+    const char *root = std::getenv("PS2X_TEXTURES");
+    const fs::path file = ((root && *root) ? fs::path(root) : PS2Runtime::getIoPaths().elfDirectory / "textures") / "sky" /
+                          (std::string(files[std::clamp(look, 0, 4)]) + ".dw5xlsky");
+    ph.file = file.string();
+    std::ifstream in(file, std::ios::binary);
+    if (!in) { ph.error = "no file"; return ph; }
+    char head[68] = {};
+    uint32_t u[17] = {};
+    if (!in.read(head, sizeof(head)) || std::memcmp(head, "DW5XLSKY", 8) != 0) { ph.error = "not a .dw5xlsky file"; return ph; }
+    std::memcpy(u, head + 8, 60);
+    float f[6];
+    std::memcpy(f, &u[3], sizeof(f));
+    if (u[0] != 1u || u[1] == 0 || u[2] == 0 || u[1] > 16384u || u[2] > 16384u) { ph.error = "bad header"; return ph; }
+    ph.w = u[1]; ph.h = u[2];
+    ph.top = f[0]; ph.bottom = f[1]; ph.sunAz = f[2]; ph.sunEl = f[3]; ph.horizon = f[5]; ph.flags = u[9];
+    ph.texels.resize(size_t(ph.w) * ph.h);
+    if (!in.read(reinterpret_cast<char *>(ph.texels.data()), std::streamsize(ph.texels.size() * 4u))) { ph.error = "short file"; ph.texels.clear(); return ph; }
+    ph.ok = ph.horizon > 0.0f;
+    if (!ph.ok) ph.error = "no horizon brightness";
+    ph.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return ph;
+}
+} // namespace
+
 // Issue 114 (SKY NEW): the sky over the game's sky quad's rectangle (native_sky.comp), with the last frame's camera
 // Issue 121: textures/<serial>/sky_stages.txt: "<stage> dawn|day|overcast|dusk|night" per line (# comments), read once;
 // the look a stage is listed with, or -1
@@ -5417,50 +5471,21 @@ void NativeRenderer::runSky(void *command, void *surface)
         }
         v.rotation = ok;
     }
-    // Issue 117: settle the sky once per battle. A battle starts at the first sky or after 2 s without one. The mood
-    // (light colour, ambient, fog) is the battle's first; a change must hold for 1 s and then fades in over 2 s.
-    // The sun is pinned in the world at the battle start; the rotation keeps the battle's first source (the game's
-    // record or a piece of ground) and the last good rotation when that source is missing for a frame.
+    // Issue 117: settle the sky once per battle: the sun is pinned in the world at the battle start; the rotation keeps
+    // the battle's first source (the game's record or a piece of ground) and the last good rotation when that source
+    // is missing for a frame. Issue 144: the battle starts when the game sets its cameras up (or the stage changes);
+    // the mood (light colour, ambient, fog) follows the game for its first second and is then fixed (gs_sky_lock.h).
     SkySettle &st = m_skySettle;
     const uint64_t field = m_field == ~0ull ? 0 : m_field;
-    const bool newBattle = !st.have || field < st.lastField || field - st.lastField > 120u;
     float in[10];
     std::memcpy(in, v.lightColor, 12); std::memcpy(in + 3, v.ambient, 12); std::memcpy(in + 6, v.fog, 12);
     in[9] = v.fogKnown ? 1.0f : 0.0f;
-    const auto differs = [](const float *a, const float *b) {
-        for (int k = 0; k < 10; ++k) if (std::fabs(a[k] - b[k]) > 0.02f) return true;
-        return false;
-    };
-    float cur[10];
-    {
-        const float f = std::clamp(float(int64_t(field - st.fadeStart)) / 120.0f, 0.0f, 1.0f);
-        for (int k = 0; k < 10; ++k) cur[k] = st.from[k] + (st.to[k] - st.from[k]) * f;
-    }
+    const bool newBattle = st.lock.update(field, native::Scene::skyBattle(), native::Scene::skyStage(), in);
     if (newBattle)
     {
-        st.have = true; st.candidateOn = false; st.sunHave = false; st.lastRotation = false; st.source = 0;
-        st.battleField = field; st.fadeStart = field;
-        std::memcpy(st.from, in, sizeof(in)); std::memcpy(st.to, in, sizeof(in)); std::memcpy(cur, in, sizeof(in));
+        st.sunHave = false; st.lastRotation = false; st.source = 0;
     }
-    else if (st.to[9] < 0.5f && in[9] > 0.5f)
-    {
-        // the fog colour becomes known (its clear comes before the sky): taken at once, it is the stage's
-        for (int k = 6; k < 10; ++k) st.from[k] = st.to[k] = cur[k] = in[k];
-    }
-    else if (differs(in, st.to))
-    {
-        if (!st.candidateOn || differs(in, st.candidate))
-        {
-            std::memcpy(st.candidate, in, sizeof(in)); st.candidateSince = field; st.candidateOn = true;
-        }
-        else if (field - st.candidateSince >= 60u)
-        {
-            std::memcpy(st.from, cur, sizeof(cur)); std::memcpy(st.to, st.candidate, sizeof(cur));
-            st.fadeStart = field; st.candidateOn = false; ++st.moodChanges;
-        }
-    }
-    else st.candidateOn = false;
-    st.lastField = field;
+    const float *cur = st.lock.mood;
     std::memcpy(v.lightColor, cur, 12); std::memcpy(v.ambient, cur + 3, 12); std::memcpy(v.fog, cur + 6, 12);
     v.fogKnown = cur[9] > 0.5f;
     const char *rotationFrom = "none";
@@ -5496,7 +5521,7 @@ void NativeRenderer::runSky(void *command, void *surface)
                 v.light[c] = R[3 * c] * st.sunWorld[0] + R[3 * c + 1] * st.sunWorld[1] + R[3 * c + 2] * st.sunWorld[2];
     }
     impl.ensureScratch(VkDeviceSize(s.W) * s.H * 8u + (kMaxEffectLights * kEffectLightFloats + kPackFlameTableFloats) * 4u);
-    float p[36] = {};
+    float p[40] = {};
     GpuMarks own;   // issue 121: GPU time of the sky pass ([native:gpu] sky=) and of its bake (skyBake=)
     std::memcpy(p, v.viewToWorld, sizeof(v.viewToWorld));
     // DW5XL-DEBUG issue 114: PS2X_SKY_KEY=1 the sky in magenta (test mask); issue 121: =2 the sun disc alone, white on black
@@ -5531,20 +5556,70 @@ void NativeRenderer::runSky(void *command, void *surface)
     p[26] = s_alpha / 255.0f;   // the alpha the game's quad leaves (vertex alpha 0x80)
     // Issue 121: the battle's look (time of day) and its sky panorama, baked in bands of rows once the sun is known
     {
-        int look = p[17] > 0.5f ? 4 : 0;
-        const float sunUp = st.sunHave ? -st.sunWorld[1] : 0.5f;
-        if (look == 0 && v.lightColor[0] > 1.25f * v.lightColor[2] && sunUp < 0.26f) look = 2;   // warm and low: dusk
-        else if (look == 0 && mood < 0.35f) look = 1;                                             // dim: overcast
-        const int stage = native::Scene::skyStage();
-        const int listed = skyStageLook(stage);
-        if (listed >= 0) look = listed;
-        const bool restart = newBattle || look != st.bakeLook || stage != st.stage || (st.sunHave && st.bakeLook >= 0 && st.bakeSun[1] == 0.0f && st.bakeRow == 0);
-        if (restart)
+        // issue 144: the look is decided once a battle, when the stage's list names it or the mood is fixed
+        if (newBattle)
         {
-            st.bakeLook = look; st.stage = stage; st.bakeRow = 0; st.bakeDone = false;
+            st.bakeLook = -1; st.stage = st.lock.stage; st.bakeRow = 0; st.bakeDone = false;
             st.bakeSun[0] = st.bakeSun[1] = st.bakeSun[2] = 0.0f;
         }
-        if (!st.bakeDone && st.sunHave && impl.skyBake)
+        if (st.stage < 0) st.stage = st.lock.stage;
+        if (st.bakeLook < 0)
+        {
+            const int listed = skyStageLook(st.stage);
+            if (listed >= 0 || st.lock.frozen)
+            {
+                int look = p[17] > 0.5f ? 4 : 0;
+                const float sunUp = st.sunHave ? -st.sunWorld[1] : 0.5f;
+                if (look == 0 && v.lightColor[0] > 1.25f * v.lightColor[2] && sunUp < 0.26f) look = 2;   // warm and low: dusk
+                else if (look == 0 && mood < 0.35f) look = 1;                                             // dim: overcast
+                const char *how = "auto";
+                if (listed >= 0) { look = listed; how = "listed"; }
+                st.bakeLook = look;
+                static const char *names[5] = {"day", "overcast", "dusk", "dawn", "night"};
+                std::fprintf(stderr, "[sky] battle %llu (set-up %u) stage %d look %s (%s) field=%llu\n",
+                             (unsigned long long)st.lock.battles, st.lock.battle, st.stage, names[look], how,
+                             (unsigned long long)field);
+            }
+        }
+        {
+            // issue 144: the lock's state every 600 fields (cheap; criterion 1 reads it)
+            static uint64_t s_nextReport = 0;
+            if (field >= s_nextReport || s_nextReport > field + 600u)
+            {
+                s_nextReport = field + 600u;
+                std::fprintf(stderr, "[sky:lock] battle=%llu set-up=%u stage=%d look=%d frozen=%d ignored=%llu lateFog=%llu keptSetUps=%llu bakes=%llu field=%llu\n",
+                             (unsigned long long)st.lock.battles, st.lock.battle, st.stage, st.bakeLook, int(st.lock.frozen),
+                             (unsigned long long)st.lock.ignored, (unsigned long long)st.lock.lateFog,
+                             (unsigned long long)st.lock.kept, (unsigned long long)st.bakes, (unsigned long long)field);
+            }
+        }
+        // issue 144: the look's photo, read on a thread; the bake waits for it
+        if (st.bakeLook >= 0 && impl.skyPhotoLook != st.bakeLook && !impl.skyPhotoPending.valid())
+            impl.skyPhotoPending = std::async(std::launch::async, loadSkyPhoto, st.bakeLook);
+        if (impl.skyPhotoPending.valid() && impl.skyPhotoPending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            Impl::SkyPhoto ph = impl.skyPhotoPending.get();
+            impl.skyPhoto.reset();
+            if (ph.ok && impl.device.image_format_is_supported(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+            {
+                auto info = ImageCreateInfo::immutable_2d_image(ph.w, ph.h, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+                ImageInitialData initial{};
+                initial.data = ph.texels.data();
+                impl.skyPhoto = impl.device.create_image(info, &initial);
+                std::fprintf(stderr, "[sky:photo] look %d: %s %ux%u rows %.0f..%.0f deg, sun az %.1f el %.1f%s, horizon %.4g, read in %.0f ms\n",
+                             ph.look, ph.file.c_str(), ph.w, ph.h, ph.top, ph.bottom, ph.sunAz, ph.sunEl,
+                             (ph.flags & 2u) ? " (kept)" : "", ph.horizon, ph.ms);
+            }
+            else
+                std::fprintf(stderr, "[sky:photo] look %d: %s: %s - the computed sky\n", ph.look, ph.file.c_str(),
+                             ph.ok ? "RGB9E5 not filterable" : ph.error.c_str());
+            ph.texels.clear();
+            ph.texels.shrink_to_fit();
+            impl.skyPhotoLook = ph.look;
+            impl.skyPhotoInfo = std::move(ph);
+        }
+        const bool photoReady = impl.skyPhotoLook == st.bakeLook;
+        if (st.bakeLook >= 0 && !st.bakeDone && st.sunHave && impl.skyBake && photoReady)
         {
             if (st.bakeRow == 0)
             {
@@ -5552,10 +5627,26 @@ void NativeRenderer::runSky(void *command, void *surface)
                 float u[3] = {st.sunWorld[0], std::max(-st.sunWorld[1], 0.02f), st.sunWorld[2]};
                 const float len = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
                 for (int k = 0; k < 3; ++k) st.bakeSun[k] = u[k] / len;
+                // issue 144: the photo's brightness: its horizon as bright as the stage's fog colour (sky_tone's curve);
+                // turned so its sun's side faces the game's light
+                st.bakePhoto[0] = impl.skyPhoto ? 1.0f : 0.0f;
+                st.bakePhoto[1] = st.bakePhoto[2] = 0.0f;
+                if (impl.skyPhoto)
+                {
+                    static const float defaults[5] = {0.72f, 0.6f, 0.55f, 0.55f, 0.12f};
+                    float target = defaults[std::clamp(st.bakeLook, 0, 4)];
+                    if (p[30] > 0.5f) target = std::clamp(0.3f * p[27] + 0.59f * p[28] + 0.11f * p[29], 0.06f, 0.8f);
+                    st.bakePhoto[1] = -std::log(1.0f - target) / impl.skyPhotoInfo.horizon;
+                    st.bakePhoto[2] = impl.skyPhotoInfo.sunAz * 0.01745329f - std::atan2(st.bakeSun[0], st.bakeSun[2]);
+                    std::fprintf(stderr, "[sky:photo] bake: horizon target %.3f (%s), scale %.3f, turn %.1f deg\n", target,
+                                 p[30] > 0.5f ? "fog" : "default", st.bakePhoto[1], st.bakePhoto[2] * 57.29578f);
+                }
             }
             impl.ensureSkyPano();
-            static const float s_steps = [] { const char *e = std::getenv("PS2X_SKY_CLOUD_STEPS"); return e ? float(std::atof(e)) : 48.0f; }();   // DW5XL-DEBUG
-            const float b[8] = {st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], float(st.bakeLook), s_steps, 0.0f, 0.0f, 0.0f};
+            static const float s_steps = [] { const char *e = std::getenv("PS2X_SKY_CLOUD_STEPS"); return e ? float(std::atof(e)) : 64.0f; }();   // DW5XL-DEBUG
+            const float b[12] = {st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], float(st.bakeLook), s_steps,
+                                 st.bakePhoto[0], st.bakePhoto[1], st.bakePhoto[2], impl.skyPhotoInfo.top, impl.skyPhotoInfo.bottom,
+                                 float(impl.skyPhotoInfo.h), 0.0f};
             if (gpuTimes()) own.fx[14] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
             std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(b)), b, sizeof(b));
             Impl::barrierAll(cmd);
@@ -5571,7 +5662,10 @@ void NativeRenderer::runSky(void *command, void *surface)
             cmd.set_storage_texture(0, 0, impl.skyPano->get_view());
             cmd.set_texture(0, 1, s.depth->get_view(), StockSampler::NearestClamp);
             std::memcpy(cmd.allocate_constant_data(0, 2, sizeof(bakeBlock)), &bakeBlock, sizeof(bakeBlock));
-            cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
+            if (impl.skyPhoto && st.bakePhoto[0] > 0.5f)   // issue 144: the photo (longitude wraps)
+                cmd.set_texture(0, 3, impl.skyPhoto->get_view(), StockSampler::LinearWrap);
+            else
+                cmd.set_texture(0, 3, impl.blank->get_view(), StockSampler::NearestClamp);
             cmd.set_storage_buffer(0, 4, *impl.scratch);
             cmd.set_storage_buffer(0, 5, *impl.viewStats);
             cmd.push_constants(&bp, 0, sizeof(bp));
@@ -5600,12 +5694,14 @@ void NativeRenderer::runSky(void *command, void *surface)
                     m_skyDump.done = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
                     m_skyDump.frame = 1;
                 }
-                std::fprintf(stderr, "[sky:bake] done look=%d stage=%d sun(up)=%.3f,%.3f,%.3f field=%llu bakes=%llu\n", st.bakeLook, st.stage,
-                             st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], (unsigned long long)field, (unsigned long long)st.bakes);
+                std::fprintf(stderr, "[sky:bake] done look=%d stage=%d sun(up)=%.3f,%.3f,%.3f photo=%d field=%llu bakes=%llu\n", st.bakeLook, st.stage,
+                             st.bakeSun[0], st.bakeSun[1], st.bakeSun[2], int(st.bakePhoto[0]), (unsigned long long)field, (unsigned long long)st.bakes);
             }
         }
         p[34] = st.bakeDone ? std::clamp(float(int64_t(field - st.bakeDoneField)) / 30.0f, 0.0f, 1.0f) : 0.0f;   // fades in over 0.5 s
         p[35] = float(st.bakeLook);
+        // issue 144: the photo keeps its own moon (the night photo): no disc of ours over it
+        p[36] = (st.bakeDone && st.bakePhoto[0] > 0.5f && (impl.skyPhotoInfo.flags & 2u)) ? 1.0f : 0.0f;
     }
     // issue 121: the disc as native_sky.comp draws it (the pinned sun, lifted to at least 0.02 above the horizon in up
     // space), for the shafts and the flare; without the world's rotation the sky has no up space: they keep the light
@@ -5630,12 +5726,12 @@ void NativeRenderer::runSky(void *command, void *surface)
     if (s_trace)
         std::fprintf(stderr, "[sky] rect=%.0f,%.0f..%.0f,%.0f rotation=%d (pieces %zu, record %d) light=%.3f,%.3f,%.3f colour=%.3f,%.3f,%.3f "
                      "ambient=%.3f,%.3f,%.3f night=%.2f up(view)=%.3f,%.3f,%.3f fog=%.3f,%.3f,%.3f(%d) field=%llu time=%.3f battle=%llu "
-                     "from=%s sun(world)=%.4f,%.4f,%.4f raw=%.3f,%.3f,%.3f moodChanges=%llu kept=%llu look=%d stage=%d share=%.2f bakeRow=%u bakes=%llu\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
+                     "from=%s sun(world)=%.4f,%.4f,%.4f raw=%.3f,%.3f,%.3f frozen=%d ignored=%llu kept=%llu look=%d stage=%d share=%.2f bakeRow=%u bakes=%llu\n", p[22], p[23], p[24], p[25], int(v.rotation), m_pieces.size(),
                      int(m_worldValid), v.light[0], v.light[1], v.light[2], v.lightColor[0], v.lightColor[1], v.lightColor[2],
                      v.ambient[0], v.ambient[1], v.ambient[2], p[17], v.viewToWorld[1], v.viewToWorld[4], v.viewToWorld[7],
-                     v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown), (unsigned long long)field, p[13], (unsigned long long)st.battleField,
+                     v.fog[0], v.fog[1], v.fog[2], int(v.fogKnown), (unsigned long long)field, p[13], (unsigned long long)st.lock.start,
                      rotationFrom, st.sunWorld[0], st.sunWorld[1], st.sunWorld[2], in[0], in[1], in[2],
-                     (unsigned long long)st.moodChanges, (unsigned long long)st.rotationKept, st.bakeLook, st.stage, p[34], st.bakeRow,
+                     int(st.lock.frozen), (unsigned long long)st.lock.ignored, (unsigned long long)st.rotationKept, st.bakeLook, st.stage, p[34], st.bakeRow,
                      (unsigned long long)st.bakes);
     std::memcpy(cmd.update_buffer(*impl.scratch, 0, sizeof(p)), p, sizeof(p));
     Impl::barrierAll(cmd);

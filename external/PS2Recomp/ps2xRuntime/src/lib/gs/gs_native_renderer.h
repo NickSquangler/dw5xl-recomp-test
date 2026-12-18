@@ -15,6 +15,7 @@
 #include "gs_native_shadows.h"   // issue 106: shadow cascades
 #include "gs_native_range.h"     // issue 123 step 0: the range census (DW5XL-DEBUG)
 #include "gs_native_world.h"     // issue 123 steps 2-3: the static scene in world space
+#include "gs_sky_lock.h"         // issue 144: one sky per battle
 
 #include <cstdint>
 #include <array>
@@ -431,16 +432,17 @@ private:
         bool fogKnown = false;
         int source = 0;   // issue 117: where the rotation came from: 1 the game's record, 2 a piece of ground
     } m_skyView;
-    // Issue 117: the sky settled once per battle (mood, sun in the world, one rotation source), timed by fields
+    // Issue 117: the sky settled once per battle (mood, sun in the world, one rotation source), timed by fields;
+    // issue 144: the mood and look fixed for the whole battle
     struct SkySettle
     {
-        bool have = false, candidateOn = false, sunHave = false, lastRotation = false;
-        uint64_t battleField = 0, lastField = 0, candidateSince = 0, fadeStart = 0;
-        float from[10] = {}, to[10] = {}, candidate[10] = {};   // light colour 3, ambient 3, fog 3, fog known
+        // issue 144: one sky per battle (gs_sky_lock.h): the battle and its mood, fixed after the first second
+        native::SkyLock lock;
+        bool sunHave = false, lastRotation = false;
         float sunWorld[3] = {};
         float lastViewToWorld[9] = {};
         int source = 0;
-        uint64_t moodChanges = 0, rotationKept = 0;
+        uint64_t rotationKept = 0;
         // issue 121: the battle's sky panorama: its look and sun, the next row to bake (bakeRows: done), when it was
         // done (the fade-in), bakes started
         int bakeLook = -1, stage = -1;
@@ -448,6 +450,7 @@ private:
         uint32_t bakeRow = 0;
         bool bakeDone = false;
         uint64_t bakeDoneField = 0, bakes = 0;
+        float bakePhoto[3] = {};   // issue 144: the photo in this bake (1/0), its scale and its turn (radians)
     } m_skySettle;
     // issue 121: the sun disc the sky pass drew this frame (view space and up space) and the panorama's share, for the
     // light shafts and the lens flare at the HUD start (used once, then cleared)

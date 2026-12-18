@@ -246,6 +246,13 @@ target_link_libraries(dw5xl_setup_core PUBLIC ffmpeg Threads::Threads ps2_iop)
 # dw5xl_vu1lift --find-range <image> <pc> <name> [disc files] prints the vu1_inputs.h entries for a new program.
 add_executable(dw5xl_vu1lift setup/vu1lift/vu1lift_main.cpp)
 target_link_libraries(dw5xl_vu1lift PRIVATE dw5xl_setup_core)
+# Issue 144 step 2: photo skies for SKY NEW: dw5xl_skyprep <in.exr> <out.dw5xlsky> [--width --bottom --mirror --keep-sun
+# --sun az,el --preview out.bmp] (the EXR read by tinyexr, external/tinyexr; the owner's photos, output local in textures/sky/)
+add_library(dw5xl_sky_prep STATIC setup/skyprep/sky_prep.cpp)
+target_include_directories(dw5xl_sky_prep PUBLIC setup/skyprep)
+add_executable(dw5xl_skyprep setup/skyprep/skyprep_main.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../external/tinyexr/miniz.c")
+target_include_directories(dw5xl_skyprep PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../external/tinyexr")
+target_link_libraries(dw5xl_skyprep PRIVATE dw5xl_sky_prep)
 # Issue 009 v4.5: IOP module translator: dw5xl_ioplift <MODULES folder> <output folder> (game-derived output);
 # dw5xl_ioplift --raw <code.bin> <base hex> <name> <output folder> for the translator test.
 add_executable(dw5xl_ioplift setup/ioplift/ioplift_main.cpp $<TARGET_OBJECTS:dw5xl_iop_translator>)
@@ -494,7 +501,12 @@ if(DW5XL_BUILD_TESTS)
         add_test(NAME native_decode COMMAND dw5xl_native_decode_test)
         # Issue 121: the sky's model (native_sky_model.h compiled as C++: the code the GPU runs), no GPU needed
         add_executable(dw5xl_sky_model_test tests/sky_model_test.cpp)
+        target_link_libraries(dw5xl_sky_model_test PRIVATE dw5xl_sky_prep)   # issue 144: the "view" preview reads a .dw5xlsky
         add_test(NAME sky_v2 COMMAND dw5xl_sky_model_test)
+        # Issue 144 step 2: the photo sky tool's core on a synthetic sky (sun found and painted out, file round trip)
+        add_executable(dw5xl_sky_prep_test tests/sky_prep_test.cpp)
+        target_link_libraries(dw5xl_sky_prep_test PRIVATE dw5xl_sky_prep)
+        add_test(NAME sky_prep COMMAND dw5xl_sky_prep_test)
         # DW5XL: DDS replacement files (formats read, first level kept, files refused with a reason)
         add_executable(dw5xl_texture_dds_test tests/texture_dds_test.cpp tests/empty_function_table.cpp)
         target_link_libraries(dw5xl_texture_dds_test PRIVATE ps2_runtime)

@@ -468,6 +468,10 @@ namespace ps2x::native
         // Issue 121: the battle's stage (the game's stage byte; -1 unknown, e.g. replays), for sky_stages.txt
         static int skyStage();
         static void setSkyStage(int stage);
+        // Issue 144: battles started (the game set its cameras up); 0 = never signalled (replays): the sky then
+        // starts a battle after a gap without sky draws
+        static uint32_t skyBattle();
+        static void newSkyBattle();
         // Issue 116: RAY TRACING (default off): the existing effects traced against the frame's decoded geometry where
         // the GPU can (ray query). The mask holds each effect's own switch (dw5xl.ini rt_shadows ... rt_reflections,
         // default all on); rayTraced(effect): RAY TRACING on, the effect's switch on, the GPU able, NEW RENDERER on.

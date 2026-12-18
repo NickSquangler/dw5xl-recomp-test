@@ -285,6 +285,8 @@ void cameraInit(uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
 {
     g_guard.newBattle();
     g_counting = false;
+    ps2x::native::Scene::newSkyBattle();   // issue 144: one sky per battle
+    std::fprintf(stderr, "[sky] battle set-up %u\n", ps2x::native::Scene::skyBattle());
     g_appliedFar = g_frameFar = false;
     originalCameraInit(ram, ctx, runtime);
 }

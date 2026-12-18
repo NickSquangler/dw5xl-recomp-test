@@ -5,10 +5,13 @@
 // alpha: how much sky shows through the clouds). Run in bands of rows over the battle's first frames; native_sky.comp
 // reads it each frame. Bindings as the effect passes' (effectsLayout): 0 the panorama (storage), 4 the parameters.
 // Parameters (scratch, floats): 0..2 towards the sun (up space: y up), 3 the look (0 day, 1 overcast, 2 dusk, 3 dawn,
-// 4 night), 4 cloud steps. Push constants: size = the panorama's size, light_count = the band's first row,
+// 4 night), 4 cloud steps; issue 144: 5 a photo at binding 3 (1) or none (0), 6 its scale (sky_photo_radiance), 7 its
+// turn (radians), 8/9 its rows' top and bottom (degrees), 10 its rows. The photo is read at the direction seen (unbent),
+// the clouds at the panorama's. Push constants: size = the panorama's size, light_count = the band's first row,
 // light_flags = its rows.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uSky;
+layout(set = 0, binding = 3) uniform sampler2D uPhoto;   // issue 144
 layout(std430, set = 0, binding = 4) buffer Scratch { uint data[]; } scratch;
 layout(push_constant) uniform Registers
 {
@@ -31,6 +34,14 @@ void main()
 		return;
 	vec3 d = sky_panorama_dir((float(X.x) + 0.5) / float(registers.size.x), 1.0 - (float(X.y) + 0.5) / float(registers.size.y));
 	vec3 sun = normalize(vec3(P(0u), P(1u), P(2u)));
-	vec4 c = sky_colour(d, sun, sky_look(P(3u)), P(4u));
+	SkyLook look = sky_look(P(3u));
+	vec3 rad = vec3(0.0);
+	if (P(5u) > 0.5)
+	{
+		vec3 seen = sky_unbend(d);
+		vec2 uv = vec2(sky_photo_u(seen, P(7u)), sky_photo_v(seen, P(8u), P(9u), P(10u)));
+		rad = sky_photo_radiance(textureLod(uPhoto, uv, 0.0).rgb, P(6u), look);
+	}
+	vec4 c = sky_compose(d, sun, look, P(4u), rad, P(5u));
 	imageStore(uSky, X, c);
 }

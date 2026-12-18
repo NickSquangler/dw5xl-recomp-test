@@ -220,6 +220,9 @@ namespace ps2x::native
     namespace { std::atomic<int> g_skyStage{-1}; }   // issue 121
     int Scene::skyStage() { return g_skyStage.load(std::memory_order_relaxed); }
     void Scene::setSkyStage(int stage) { g_skyStage.store(stage, std::memory_order_relaxed); }
+    namespace { std::atomic<uint32_t> g_skyBattle{0}; }   // issue 144
+    uint32_t Scene::skyBattle() { return g_skyBattle.load(std::memory_order_relaxed); }
+    void Scene::newSkyBattle() { g_skyBattle.fetch_add(1, std::memory_order_relaxed); }
     // issue 116: RAY TRACING off until judged; each effect's own switch on (A/B); the renderer says whether the GPU can
     namespace { std::atomic<bool> g_rayTracing{false}, g_rtSupported{false}; std::atomic<uint32_t> g_rtMask{Scene::RtAll}; }
     bool Scene::rayTracing() { return g_rayTracing.load(std::memory_order_relaxed); }
