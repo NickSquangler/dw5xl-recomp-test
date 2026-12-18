@@ -243,6 +243,12 @@ namespace ps2x::native
         // DW5XL-DEBUG issue 133 criterion 5 (PS2X_STAGE_GROUND_COMPARE=1): frames compared, the game's ground pixels,
         // of them covered by ours, of them with depth within 0.5 %
         std::atomic<uint64_t> stageGroundCompared{0}, stageGroundGamePixels{0}, stageGroundCovered{0}, stageGroundDepthOk{0};
+        // issue 136 M2 (STAGE OBJECTS FULL): frames the objects were drawn in, placements seen / drawn near / far /
+        // culled, GPU jobs, vertices and triangles made, model uploads, the game's object runs left out, frames without
+        // the game's look yet, host time to build the jobs; DW5XL-DEBUG compare (PS2X_STAGE_OBJECTS_COMPARE=1) as 133's
+        std::atomic<uint64_t> objectFrames{0}, objectInstances{0}, objectNear{0}, objectFar{0}, objectCulled{0}, objectJobs{0},
+            objectVertices{0}, objectTriangles{0}, objectUploads{0}, objectLeftOut{0}, objectNoLook{0}, objectBuildNs{0};
+        std::atomic<uint64_t> objectCompared{0}, objectGamePixels{0}, objectCovered{0}, objectDepthOk{0};
         std::atomic<uint64_t> pictureTextures{0}, pictureCopies{0};
         // A2: game frames recorded by the game's frame routine (they reach the renderer in GS stream order), and the
         // renderer's frames (from scene clear to scene clear) that saw none, one or more of them arrive; records
@@ -416,6 +422,8 @@ namespace ps2x::native
         static float parallaxDepth();
         // Issue 131: GROUND MODERN (decoded terrain whose texture is in ground_materials.txt drawn with its material)
         // issue 133: STAGE GROUND FULL (the whole stage's ground from the disc, the game's ground runs left out)
+        static bool stageObjectsFull();   // issue 136 M2: STAGE OBJECTS GAME / FULL
+        static void setStageObjectsFull(bool on);
         static bool stageGroundFull();
         static void setStageGroundFull(bool on);
         static bool groundModern();

@@ -1,6 +1,8 @@
 // Unit test for lifted VU1 microprograms in DW5XL battle.
 #include "runtime/native/native_scene.h"
 #include "../src/dw5xl_native_decoders.h"
+#include "../src/dw5xl_stage_objects.h"
+#include "runtime/native/native_stage_objects.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_vu1_lift.h"
 #include "ps2_runtime.h"
@@ -18,10 +20,12 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
 #include <set>
+#include <tuple>
 #if defined(_WIN32)
 #include <stdlib.h>
 static int setenv(const char *name, const char *value, int) { return _putenv_s(name, value); }
@@ -725,6 +729,418 @@ void nativeCheck(const std::string &prefix, int count)
     std::cout << "vertex colours from the decoded lighting: " << colorWithin << "/" << vertices << " within 2 (worst " << colorWorst
               << ", " << colorRuns << " runs)\n";
     require(runs > 0 && within == vertices, "native decode matches the program");
+}
+
+// DW5XL-DEBUG issue 136: the world runs of an F11 bundle decoded as the game does, their model keys looked up in a key
+// list (`dw5xl_stage_objects_test keys <game> <entry> x`: model level key ...): matched or not, per kind and program
+void objectKeys(const std::string &path, int count, const std::string &keyFile)
+{
+    std::map<uint64_t, std::string> ours;
+    {
+        std::ifstream k(keyFile);
+        std::string line;
+        while (std::getline(k, line))
+        {
+            std::istringstream ls(line);
+            std::string m, l, key;
+            ls >> m >> l >> key;
+            ours[std::stoull(key, nullptr, 16)] = m + "/" + l;
+        }
+    }
+    std::ifstream f(path, std::ios::binary);
+    require(f.good(), "bundle");
+    std::vector<uint8_t> code;
+    std::map<std::string, int> stat;
+    int shown = 0;
+    for (int capture = 0; capture < count; ++capture)
+    {
+        char head[32];
+        if (!f.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+        uint32_t sizes[3];
+        std::memcpy(sizes, head + 20, 12);
+        if (head[17]) { code.resize(sizes[0]); f.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+        std::vector<uint8_t> image(sizes[1]), stateBytes(sizes[2]);
+        f.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+        if (!f.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        VU1State st{};
+        std::memcpy(&st, stateBytes.data(), sizeof(st));
+        ps2x::native::Kind kind{};
+        static std::vector<uint8_t> known2400;
+        if (code.size() != 16384) continue;
+        if (!ps2x::native::isWorldProgram(code.data(), st.pc, uint64_t(capture) + 1u, kind))
+        {
+            if (st.pc == 0x2400u)
+            {
+                ++stat["2400 not recognised"];
+                std::printf("0x2400 not recognised: run %d field %llu\n", capture, (unsigned long long)[&] { uint64_t fl; std::memcpy(&fl, head + 8, 8); return fl; }());
+                if (!known2400.empty() && shown < 16)
+                {
+                    ++shown;
+                    int first = -1, last = -1, n = 0;
+                    for (int o = 0x2400; o < 0x2800; ++o)
+                        if (code[size_t(o)] != known2400[size_t(o)]) { if (first < 0) first = o; last = o; ++n; }
+                    std::printf("0x2400 run %d not recognised: %d bytes differ from the recognised program in 0x2400-0x2800, first 0x%x last 0x%x\n",
+                                capture, n, first, last);
+                }
+            }
+            continue;
+        }
+        if (st.pc == 0x2400u && known2400.empty()) known2400 = code;
+        if (st.pc == 0x2400u) std::printf("0x2400 recognised: run %d field %llu\n", capture, (unsigned long long)[&] { uint64_t fl; std::memcpy(&fl, head + 8, 8); return fl; }());
+        if (kind == ps2x::native::Kind::Terrain) continue;
+        ps2x::native::Batch b;
+        char pc[16];
+        std::snprintf(pc, sizeof(pc), "%04x", unsigned(st.pc));
+        const std::string name = std::string(kind == ps2x::native::Kind::Building ? "building " : "prop ") + pc;
+        if (!ps2x::native::decodeWorldBatch(image.data(), st, kind, b)) { ++stat[name + " undecoded"]; continue; }
+        const auto it = ours.find(b.modelKey);
+        ++stat[name + (it != ours.end() ? " matched" : " none")];
+        if (it == ours.end() && shown < 12)
+        {
+            ++shown;
+            const uint32_t top = st.top & 0x3FFu;
+            uint32_t w[8];
+            std::memcpy(w, image.data() + size_t(top) * 16u, 16);
+            std::memcpy(w + 4, image.data() + size_t((top + 1u) & 0x3FFu) * 16u, 16);
+            std::printf("unmatched %s run %d key %016llx vertices %zu top %u: %08x %08x | n %08x; first pos %.3f %.3f %.3f\n", name.c_str(),
+                        capture, (unsigned long long)b.modelKey, b.vertices.size(), top, w[0], w[1], w[4],
+                        b.vertices.empty() ? 0.f : b.vertices[0].pos[0], b.vertices.empty() ? 0.f : b.vertices[0].pos[1],
+                        b.vertices.empty() ? 0.f : b.vertices[0].pos[2]);
+        }
+    }
+    for (const auto &[k, v] : stat) std::printf("%s: %d\n", k.c_str(), v);
+}
+
+// DW5XL-DEBUG issue 136 (depth check): every near-layer prop/building run of an F11 bundle against our stage copy. The
+// run's own model-to-view (decoded) is compared with ours for the same model: the frame's ground patch's stage-to-view
+// (layout 1/2, the latest before the run) times each placement of a model with the run's key; the best placement's
+// matrix difference (rotation entries relative to the scale, translation relative to its length) and the view depth
+// of the run's first vertex both ways.
+void objectXform(const std::string &path, int count, const std::string &game, int entry)
+{
+    std::vector<uint8_t> file;
+    dw5xl::stage_objects::Objects objs;
+    require(dw5xl::stage_objects::readEntry(game, entry, file) && dw5xl::stage_objects::parse(file.data(), file.size(), objs), "stage file");
+    std::map<uint64_t, std::set<uint32_t>> modelsOfKey;
+    for (uint32_t m = 0; m < objs.models.size(); ++m)
+        for (int l = 0; l < 2; ++l)
+            for (uint64_t k : objs.models[m].levels[l].runKeys) modelsOfKey[k].insert(m);
+    struct Place { float m[3][4]; uint32_t kind; };
+    std::map<uint32_t, std::vector<Place>> places;
+    for (const auto &ob : objs.objects)
+        for (const auto &p : ob.parts)
+        {
+            Place pl{};
+            for (int r = 0; r < 3; ++r) { for (int c = 0; c < 3; ++c) pl.m[r][c] = p.rot[r][c]; pl.m[r][3] = p.pos[r]; }
+            pl.kind = ob.kind;
+            places[p.model].push_back(pl);
+        }
+    std::ifstream f(path, std::ios::binary);
+    require(f.good(), "bundle");
+    std::vector<uint8_t> code;
+    bool haveG = false;
+    float G[3][4] = {};
+    float gza = 0, gzb = 0;
+    uint64_t gField = 0;
+    std::map<std::string, int> stat;
+    int shown = 0;
+    double worstDepth = 0;
+    // per field: the placements the game drew (by position in stage space, rounded) and ours by the builder's culling
+    const auto rt = dw5xl::stage_objects::toRuntime(objs, {});
+    require(rt != nullptr, "runtime copy");
+    std::set<std::tuple<long, long, long>> gameDrawn;
+    bool fieldG = false;
+    float FG[3][4] = {};
+    ps2x::native::Camera fcam{};
+    uint64_t curField = ~0ull;
+    const auto posKey = [](const float m[3][4]) { return std::make_tuple(std::lround(m[0][3]), std::lround(m[1][3]), std::lround(m[2][3])); };
+    const auto endField = [&]() {
+        if (!fieldG) return;
+        const float gs = std::sqrt(FG[0][0] * FG[0][0] + FG[0][1] * FG[0][1] + FG[0][2] * FG[0][2]);
+        const float sx0 = fcam.cx - 256.0f - 64.0f, sx1 = fcam.cx + 256.0f + 64.0f, sy0 = fcam.cy - 112.0f - 64.0f, sy1 = fcam.cy + 112.0f + 64.0f;
+        float planes[4][3] = {{fcam.fx, 0.0f, fcam.cx - sx0}, {-fcam.fx, 0.0f, sx1 - fcam.cx}, {0.0f, fcam.fy, fcam.cy - sy0}, {0.0f, -fcam.fy, sy1 - fcam.cy}};
+        for (auto &p : planes) { const float l = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]); for (float &v : p) v /= l; }
+        const float farPlane = fcam.za < 0.0f ? -fcam.zb / fcam.za : 30000.0f;
+        int ours = 0, both = 0, oursOnly = 0, nearOursOnly = 0;
+        std::set<std::tuple<long, long, long>> oursSet;
+        for (const auto &in : rt->instances)
+        {
+            float cv[3];
+            for (int r = 0; r < 3; ++r) cv[r] = FG[r][0] * in.center[0] + FG[r][1] * in.center[1] + FG[r][2] * in.center[2] + FG[r][3];
+            const float rv = in.radius * gs;
+            bool vis = cv[2] + rv > 10.0f && cv[2] - rv < farPlane;
+            for (int p = 0; p < 4 && vis; ++p) vis = planes[p][0] * cv[0] + planes[p][1] * cv[1] + planes[p][2] * cv[2] >= -rv;
+            if (!vis) continue;
+            ++ours;
+            const auto k = posKey(in.m);
+            oursSet.insert(k);
+            if (gameDrawn.count(k)) { ++both; continue; }
+            ++oursOnly;
+            if (cv[2] < 0.6f * farPlane)
+            {
+                ++nearOursOnly;
+                if (nearOursOnly <= 6)
+                    std::printf("  field %llu ours only: model %u at stage (%ld %ld %ld) view depth %.0f radius %.0f screen x %.0f y %.0f\n",
+                                (unsigned long long)curField, in.model, std::get<0>(k), std::get<1>(k), std::get<2>(k), cv[2], rv,
+                                fcam.fx * cv[0] / cv[2] + fcam.cx - (fcam.cx - 256.0f), fcam.fy * cv[1] / cv[2] + fcam.cy - (fcam.cy - 112.0f));
+            }
+        }
+        int gameOnly = 0;
+        for (const auto &k : gameDrawn) gameOnly += oursSet.count(k) ? 0 : 1;
+        // the compare redone with our geometry (transforms equal the game's): the game side = the placements the game
+        // drew, ours = every placement our culling keeps (A) or only those the game drew (B); nearest view depth per
+        // pixel at PS2 resolution, 512 x 224 around the camera's centre
+        {
+            const int W = 512, H = 224;
+            std::vector<float> zg(size_t(W) * H, 1e30f), zoAll(size_t(W) * H, 1e30f), zoSame(size_t(W) * H, 1e30f);
+            const auto raster = [&](const float (*M)[4], const dw5xl::stage_objects::Level &lv, std::vector<float> &buf) {
+                for (size_t t = 0; t + 2 < lv.indices.size(); t += 3)
+                {
+                    double X[3], Y[3], Z[3];
+                    bool ok = true;
+                    for (int i = 0; i < 3 && ok; ++i)
+                    {
+                        const float *p = lv.vertices[lv.indices[t + size_t(i)]].pos;
+                        double v[3];
+                        for (int r = 0; r < 3; ++r) v[r] = M[r][0] * p[0] + M[r][1] * p[1] + M[r][2] * p[2] + M[r][3];
+                        if (!(v[2] > 10.0)) ok = false;
+                        Z[i] = v[2];
+                        X[i] = fcam.fx * v[0] / v[2] + 256.0;
+                        Y[i] = fcam.fy * v[1] / v[2] + 112.0;
+                    }
+                    if (!ok) continue;
+                    const double d = (Y[1] - Y[2]) * (X[0] - X[2]) + (X[2] - X[1]) * (Y[0] - Y[2]);
+                    if (std::fabs(d) < 1e-12) continue;
+                    const int bx0 = std::max(0, int(std::floor(std::min({X[0], X[1], X[2]})))), bx1 = std::min(W - 1, int(std::ceil(std::max({X[0], X[1], X[2]}))));
+                    const int by0 = std::max(0, int(std::floor(std::min({Y[0], Y[1], Y[2]})))), by1 = std::min(H - 1, int(std::ceil(std::max({Y[0], Y[1], Y[2]}))));
+                    for (int py = by0; py <= by1; ++py)
+                        for (int px = bx0; px <= bx1; ++px)
+                        {
+                            const double cx = px + 0.5, cy = py + 0.5;
+                            const double a = ((Y[1] - Y[2]) * (cx - X[2]) + (X[2] - X[1]) * (cy - Y[2])) / d;
+                            const double b2 = ((Y[2] - Y[0]) * (cx - X[2]) + (X[0] - X[2]) * (cy - Y[2])) / d;
+                            const double c = 1.0 - a - b2;
+                            if (a < 0 || b2 < 0 || c < 0) continue;
+                            const double iz = a / Z[0] + b2 / Z[1] + c / Z[2];   // 1/z is linear on the screen
+                            float &o = buf[size_t(py) * W + size_t(px)];
+                            o = std::min(o, float(1.0 / iz));
+                        }
+                }
+            };
+            for (const auto &in : rt->instances)
+            {
+                if (!oursSet.count(posKey(in.m))) continue;
+                float cv[3];
+                for (int r = 0; r < 3; ++r) cv[r] = FG[r][0] * in.center[0] + FG[r][1] * in.center[1] + FG[r][2] * in.center[2] + FG[r][3];
+                const float rv = in.radius * gs;
+                bool vis = cv[2] + rv > 10.0f && cv[2] - rv < farPlane;
+                for (int p = 0; p < 4 && vis; ++p) vis = planes[p][0] * cv[0] + planes[p][1] * cv[1] + planes[p][2] * cv[2] >= -rv;
+                if (!vis) continue;
+                float M[3][4];
+                for (int r = 0; r < 3; ++r)
+                    for (int k = 0; k < 4; ++k)
+                        M[r][k] = FG[r][0] * in.m[0][k] + FG[r][1] * in.m[1][k] + FG[r][2] * in.m[2][k] + (k == 3 ? FG[r][3] : 0.0f);
+                const auto &lv = objs.models[in.model].levels[0];
+                raster(M, lv, zoAll);
+                if (gameDrawn.count(posKey(in.m))) { raster(M, lv, zg); raster(M, lv, zoSame); }
+            }
+            const auto score = [&](const std::vector<float> &zo, const char *name) {
+                uint64_t px = 0, cov = 0, ok = 0, nearer = 0;
+                for (size_t i = 0; i < zg.size(); ++i)
+                {
+                    if (zg[i] >= 1e29f) continue;
+                    ++px;
+                    if (zo[i] >= 1e29f) continue;
+                    ++cov;
+                    const double rel = std::fabs(double(zo[i]) - zg[i]) / zg[i];
+                    if (rel <= 0.005) ++ok; else if (zo[i] < zg[i]) ++nearer;
+                }
+                std::printf("  compare redone (%s): game %llu px, covered %.2f %%, depth within 0.5 %% %.2f %%, ours nearer %.2f %%\n", name,
+                            (unsigned long long)px, px ? 100.0 * double(cov) / double(px) : 0.0, cov ? 100.0 * double(ok) / double(cov) : 0.0,
+                            cov ? 100.0 * double(nearer) / double(cov) : 0.0);
+            };
+            score(zoAll, "A: all our placements");
+            score(zoSame, "B: only the placements the game drew");
+        }
+        std::printf("field %llu: game drew %zu placements, ours %d (both %d, ours only %d of which nearer than 60 %% of the far plane %d), game only %d; far plane %.0f\n",
+                    (unsigned long long)curField, gameDrawn.size(), ours, both, oursOnly, nearOursOnly, gameOnly, farPlane);
+    };
+    for (int capture = 0; capture < count; ++capture)
+    {
+        char head[32];
+        if (!f.read(head, sizeof(head)) || std::memcmp(head, "VUR1", 4) != 0) break;
+        uint64_t field;
+        std::memcpy(&field, head + 8, 8);
+        if (field != curField)
+        {
+            endField();
+            curField = field;
+            gameDrawn.clear();
+            fieldG = false;
+        }
+        uint32_t sizes[3];
+        std::memcpy(sizes, head + 20, 12);
+        if (head[17]) { code.resize(sizes[0]); f.read(reinterpret_cast<char *>(code.data()), sizes[0]); }
+        std::vector<uint8_t> image(sizes[1]), stateBytes(sizes[2]);
+        f.read(reinterpret_cast<char *>(image.data()), sizes[1]);
+        if (!f.read(reinterpret_cast<char *>(stateBytes.data()), sizes[2])) break;
+        if (code.size() != 16384) continue;
+        VU1State st{};
+        std::memcpy(&st, stateBytes.data(), sizeof(st));
+        ps2x::native::Kind kind{};
+        if (ps2x::native::isGroundPatchProgram(code.data(), st.pc, uint64_t(capture) + 1u, kind))
+        {
+            ps2x::native::Batch b;
+            const bool ok = ps2x::native::decodeGroundPatchBatch(image.data(), st, kind, b);
+            ++stat[std::string("ground patch at ") + (st.pc == 0x2400u ? "0x2400" : "other") + " layout " + std::to_string(ok ? int(b.groundLayout) : -1)];
+            if (ok && (b.groundLayout == 1 || b.groundLayout == 2) && !fieldG)
+            {
+                std::memcpy(FG, b.modelToView, sizeof(FG));
+                fcam = b.camera;
+                fieldG = true;
+            }
+            if (ok && (b.groundLayout == 1 || b.groundLayout == 2))
+            {
+                std::memcpy(G, b.modelToView, sizeof(G));
+                gza = b.camera.za; gzb = b.camera.zb; gField = field;
+                haveG = true;
+            }
+            continue;
+        }
+        bool forced = false;
+        if (!ps2x::native::isWorldProgram(code.data(), st.pc, uint64_t(capture) + 1u, kind))
+        {
+            // the 0x2400 runs of another microcode image: decoded as if they were the building program (same inputs?)
+            if (st.pc != 0x2400u) continue;
+            kind = ps2x::native::Kind::Building;
+            forced = true;
+        }
+        if (kind == ps2x::native::Kind::Terrain)
+        {
+            // far view question: are these terrain models in the stage file? Their first vertices turned back into
+            // model space, looked up in every model's vertices (both levels), exact within 0.01
+            ps2x::native::Batch tb;
+            if (!ps2x::native::decodeWorldBatch(image.data(), st, kind, tb) || tb.vertices.size() < 3) { ++stat["terrain run: no decode"]; continue; }
+            const auto &A = tb.modelToView;
+            const double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                               A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+            if (std::fabs(det) < 1e-12) { ++stat["terrain run: singular"]; continue; }
+            double inv[3][3];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                {
+                    const int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+                    inv[i][j] = (A[i1][j1] * A[i2][j2] - A[i1][j2] * A[i2][j1]) / det;
+                }
+            int found = -1;
+            double mp0[3] = {};
+            for (int vi = 0; vi < 3 && found < 0; ++vi)
+            {
+                const auto &v = tb.vertices[size_t(vi)];
+                double mp[3];
+                for (int i = 0; i < 3; ++i) mp[i] = inv[i][0] * (v.pos[0] - A[0][3]) + inv[i][1] * (v.pos[1] - A[1][3]) + inv[i][2] * (v.pos[2] - A[2][3]);
+                if (vi == 0) std::memcpy(mp0, mp, sizeof(mp));
+                for (uint32_t m = 0; m < objs.models.size() && found < 0; ++m)
+                    for (int l = 0; l < 2 && found < 0; ++l)
+                        for (const auto &mv : objs.models[m].levels[l].vertices)
+                            if (std::fabs(mv.pos[0] - mp[0]) < 0.05 && std::fabs(mv.pos[1] - mp[1]) < 0.05 && std::fabs(mv.pos[2] - mp[2]) < 0.05) { found = int(m); break; }
+            }
+            const bool far = std::fabs(tb.camera.za - gza) > 0.01f * std::fabs(gza) + 1.0f;
+            const std::string tn = std::string("terrain run (") + (far ? "far view" : "near layer") + ")";
+            ++stat[tn + (found >= 0 ? ": vertex found in a stage model" : ": not in any stage model")];
+            static int tshown = 0;
+            if (tshown < 2)
+                for (size_t vi = 0; vi < std::min<size_t>(6, tb.vertices.size()); ++vi)
+                {
+                    const auto &v = tb.vertices[vi];
+                    double mp[3];
+                    for (int i = 0; i < 3; ++i) mp[i] = inv[i][0] * (v.pos[0] - A[0][3]) + inv[i][1] * (v.pos[1] - A[1][3]) + inv[i][2] * (v.pos[2] - A[2][3]);
+                    std::printf("  terrain run %d vertex %zu model space %.5f %.5f %.5f uv %.5f %.5f colour %.1f %.1f %.1f %.1f\n", capture, vi,
+                                mp[0], mp[1], mp[2], v.uv[0], v.uv[1], v.color[0], v.color[1], v.color[2], v.color[3]);
+                }
+            if (tshown++ < 8)
+                std::printf("terrain run %d za %.2f (%s): %zu vertices, model space first (%.1f %.1f %.1f), scale %.4f, t (%.0f %.0f %.0f) -> %s %d\n", capture,
+                            tb.camera.za, far ? "far" : "near", tb.vertices.size(), mp0[0], mp0[1], mp0[2],
+                            std::sqrt(A[0][0] * A[0][0] + A[0][1] * A[0][1] + A[0][2] * A[0][2]), A[0][3], A[1][3], A[2][3],
+                            found >= 0 ? "model" : "none", found);
+            continue;
+        }
+        ps2x::native::Batch b;
+        if (!ps2x::native::decodeWorldBatch(image.data(), st, kind, b) || b.vertices.empty())
+        {
+            if (forced) ++stat["unrecognised 0x2400: does not decode"];
+            continue;
+        }
+        if (forced)
+            std::printf("unrecognised 0x2400 run %d field %llu: camera za %.2f zb %.0f fx %.1f (ground za %.2f) key %016llx %s, %zu vertices, t (%.0f %.0f %.0f)\n",
+                        capture, (unsigned long long)field, b.camera.za, b.camera.zb, b.camera.fx, gza, (unsigned long long)b.modelKey,
+                        modelsOfKey.count(b.modelKey) ? "IN our keys" : "not in our keys", b.vertices.size(), b.modelToView[0][3],
+                        b.modelToView[1][3], b.modelToView[2][3]);
+        const std::string name = forced ? "unrecognised-2400" : kind == ps2x::native::Kind::Building ? "building" : "prop";
+        if (!haveG) { ++stat[name + " before any ground"]; continue; }
+        if (std::fabs(b.camera.za - gza) > 0.01f * std::fabs(gza) + 1.0f) { ++stat[name + " far view"]; continue; }
+        const auto it = modelsOfKey.find(b.modelKey);
+        if (it == modelsOfKey.end()) { ++stat[name + " no key"]; continue; }
+        double best = 1e30, bestT = 0, bestR = 0;
+        uint32_t bestModel = 0;
+        float bestM[3][4] = {};
+        float bestPlace[3][4] = {};
+        for (uint32_t m : it->second)
+            for (const Place &pl : places[m])
+            {
+                float M[3][4];
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        M[r][c] = G[r][0] * pl.m[0][c] + G[r][1] * pl.m[1][c] + G[r][2] * pl.m[2][c] + (c == 3 ? G[r][3] : 0.0f);
+                double scale = 0, dr = 0, dt = 0, tl = 0;
+                for (int r = 0; r < 3; ++r)
+                {
+                    for (int c = 0; c < 3; ++c) { scale = std::max(scale, std::fabs(double(b.modelToView[r][c]))); dr = std::max(dr, std::fabs(double(M[r][c]) - b.modelToView[r][c])); }
+                    dt += (double(M[r][3]) - b.modelToView[r][3]) * (double(M[r][3]) - b.modelToView[r][3]);
+                    tl += double(b.modelToView[r][3]) * b.modelToView[r][3];
+                }
+                const double relR = dr / std::max(scale, 1e-9), relT = std::sqrt(dt) / std::max(std::sqrt(tl), 1.0);
+                const double e = std::max(relR, relT);
+                if (e < best) { best = e; bestT = relT; bestR = relR; bestModel = m; std::memcpy(bestM, M, sizeof(M)); std::memcpy(bestPlace, pl.m, sizeof(bestPlace)); }
+            }
+        const char *bucket = best < 0.001 ? " <0.1%" : best < 0.01 ? " <1%" : best < 0.05 ? " <5%" : " worse";
+        if (best < 0.01) gameDrawn.insert(posKey(bestPlace));
+        ++stat[name + bucket];
+        // the first vertex's view depth: the game's (decoded, view space) against ours (its model-space position
+        // through our matrix: model space = the run's inverse applied to the view-space vertex)
+        const auto &A = b.modelToView;
+        const double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                           A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+        if (std::fabs(det) > 1e-12 && best < 1e29)
+        {
+            double inv[3][3];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                {
+                    const int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+                    inv[i][j] = (A[i1][j1] * A[i2][j2] - A[i1][j2] * A[i2][j1]) / det;
+                }
+            const auto &v = b.vertices[0];
+            double mp[3];
+            for (int i = 0; i < 3; ++i)
+                mp[i] = inv[i][0] * (v.pos[0] - A[0][3]) + inv[i][1] * (v.pos[1] - A[1][3]) + inv[i][2] * (v.pos[2] - A[2][3]);
+            const double oz = bestM[2][0] * mp[0] + bestM[2][1] * mp[1] + bestM[2][2] * mp[2] + bestM[2][3];
+            const double rel = std::fabs(oz - v.pos[2]) / std::max(1.0, double(std::fabs(v.pos[2])));
+            worstDepth = std::max(worstDepth, rel);
+            if (best >= 0.01 && shown < 15)
+            {
+                ++shown;
+                std::printf("%s run %d field %llu (ground from field %llu) model %u key %016llx: best placement rot %.4f trans %.4f; "
+                            "first vertex depth game %.1f ours %.1f; run t (%.1f %.1f %.1f) ours (%.1f %.1f %.1f)\n",
+                            name.c_str(), capture, (unsigned long long)field, (unsigned long long)gField, bestModel,
+                            (unsigned long long)b.modelKey, bestR, bestT, v.pos[2], oz, A[0][3], A[1][3], A[2][3],
+                            bestM[0][3], bestM[1][3], bestM[2][3]);
+            }
+        }
+    }
+    endField();
+    for (const auto &[k, v] : stat) std::printf("%s: %d\n", k.c_str(), v);
+    std::printf("worst first-vertex depth difference %.4f %%\n", 100.0 * worstDepth);
 }
 
 // Issue 131 step 0: are the ground patches placed in one world space? Per field of an F11 bundle: the ground-patch
@@ -1936,6 +2352,16 @@ int main(int argc, char **argv)
         if (argc >= 4 && std::string(argv[1]) == "nativecheck")
         {
             nativeCheck(argv[2], std::atoi(argv[3]));
+            return 0;
+        }
+        if (argc >= 6 && std::string(argv[1]) == "objectxform")
+        {
+            objectXform(argv[2], std::atoi(argv[3]), argv[4], std::atoi(argv[5]));
+            return 0;
+        }
+        if (argc >= 5 && std::string(argv[1]) == "objectkeys")
+        {
+            objectKeys(argv[2], std::atoi(argv[3]), argv[4]);
             return 0;
         }
         if (argc >= 4 && std::string(argv[1]) == "groundspace")

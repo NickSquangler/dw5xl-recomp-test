@@ -4,6 +4,7 @@
 #include "dw5xl_native_decoders.h"
 #include "dw5xl_region.h"
 #include "dw5xl_stage_ground.h"
+#include "dw5xl_stage_objects.h"
 #include "runtime/ps2_vu1.h"
 #include "game_overrides.h"
 #include "ps2_runtime.h"
@@ -989,8 +990,13 @@ void installDecoders(PS2Runtime &runtime)
     dw5xl::native_decoders::install();
     // issue 133: the stage files' ground grids, read on a thread; US only (the image table's address is the US one)
     if (dw5xl::region::isUs())
+    {
         dw5xl::stage_ground::startLoading(PS2Runtime::getIoPaths().elfDirectory.string(), runtime.memory().getRDRAM(),
                                           PS2_RAM_SIZE);
+        // issue 136 M2: the stage's objects, read when the ground has named the stage
+        dw5xl::stage_objects::startLoading(PS2Runtime::getIoPaths().elfDirectory.string(), runtime.memory().getRDRAM(),
+                                           PS2_RAM_SIZE);
+    }
 }
 }
 PS2_REGISTER_GAME_OVERRIDE("DW5XL native decoders", "SLES_538.60", 0u, 0u, &installDecoders)

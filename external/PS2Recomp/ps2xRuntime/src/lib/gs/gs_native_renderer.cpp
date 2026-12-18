@@ -40,6 +40,7 @@ namespace
 {
 #include "../native/native_shaders.inc"
 #include "../native/native_rt_shaders.inc"   // issue 116: the ray-traced passes (Vulkan 1.2)
+#include "../native/native_objects_shaders.inc"   // issue 136 M2: the stage objects' placement pass
 // Issue 101 M3: SMAA's precomputed tables (Jimenez et al., MIT; Granite/tools/smaa)
 #include "smaa/AreaTex.h"
 #include "smaa/SearchTex.h"
@@ -123,6 +124,15 @@ float nativeScale(float base)
         return k > 0.0f && k <= 16.0f ? k : 0.0f;
     }();
     return forced > 0.0f ? forced : std::max(1.0f, base);
+}
+
+// Issue 136 M2: native_objects.comp: model vertices, model indices, jobs, output vertices, output indices
+ResourceLayout objectsLayout()
+{
+    ResourceLayout l{};
+    l.sets[0].storage_buffer_mask = 0x1Fu;
+    for (int i = 0; i < 5; ++i) l.sets[0].meta[i].array_size = 1;
+    return l;
 }
 
 ResourceLayout computeLayout()
@@ -496,6 +506,7 @@ struct NativeRenderer::Draw
     uint8_t failMode = 0;         // what failing pixels still write: 0 nothing (KEEP), 1 FB_ONLY, 2 ZB_ONLY, 3 RGB_ONLY
     int32_t scissor[4];           // x0, y0, x1, y1 inclusive
     bool jitter = false;          // issue 101 M3 step 2: a 3D draw into a TAA buffer, shifted by the frame's jitter
+    bool objects = false;         // issue 136 M2: first/count, ifirst/icount are in the flush's object output buffers
 
     PipeKey pipeKey(bool ct32) const   // issue 132
     {
@@ -509,7 +520,7 @@ struct NativeRenderer::Draw
     bool sameRun(const Draw &o) const
     {
         const uint8_t a = samplerKind(), b = o.samplerKind();
-        return (a == b || a == 255u || b == 255u) && jitter == o.jitter && blend.blend == o.blend.blend &&
+        return !objects && !o.objects && (a == b || a == 255u || b == 255u) && jitter == o.jitter && blend.blend == o.blend.blend &&
                blend.writeColor == o.blend.writeColor && blend.src == o.blend.src && blend.dst == o.blend.dst &&
                blend.op == o.blend.op && alphaPass == o.alphaPass && depthTest == o.depthTest &&
                depthWrite == o.depthWrite && depthCompare == o.depthCompare && passPart == o.passPart &&
@@ -536,6 +547,9 @@ struct NativeRenderer::Impl
         skyPano = device.create_image(info);
     }
     Program *texDecode = nullptr;   // issue 103 step 3
+    Program *objects = nullptr;     // issue 136 M2 (native_objects.comp)
+    uint64_t objectsId = 0;         // the stage objects whose models are uploaded (StageObjects::id)
+    BufferHandle objectsVertices, objectsIndices;
     Program *rt = nullptr, *lightsRt = nullptr;   // issue 116: the ray-traced passes, the effect lights with traced shadows
     bool rtCapable = false;
     std::vector<RTASHandle> worldBlas;   // issue 123 steps 2-3: one per WorldCache model (index = model)
@@ -1023,6 +1037,8 @@ struct NativeRenderer::Impl
         store = device.request_program(device.request_shader(k_native_store_comp, sizeof(k_native_store_comp), &cl));
         const ResourceLayout dl = decodeLayout();
         texDecode = device.request_program(device.request_shader(k_native_texdecode_comp, sizeof(k_native_texdecode_comp), &dl));
+        const ResourceLayout ol = objectsLayout();
+        objects = device.request_program(device.request_shader(k_native_objects_comp, sizeof(k_native_objects_comp), &ol));
         draw = device.request_program(device.request_shader(k_native_draw_vert, sizeof(k_native_draw_vert), &vl),
                                       device.request_shader(k_native_draw_frag, sizeof(k_native_draw_frag), &fl));
         const ResourceLayout el = effectsLayout(), svl = shadowVertexLayout(), sfl = shadowFragmentLayout();
@@ -3609,7 +3625,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     probe.at(ps2x::waittimes::AddCensus);   // issue 128 step 0
     // DW5XL-DEBUG issue 123 step 0: every decoded batch into the range census (PS2X_RANGE_CENSUS=1, issue 130)
     static const bool s_rangeCensus = [] { const char *e = std::getenv("PS2X_RANGE_CENSUS"); return e && *e == '1'; }();   // issue 130: was PS2X_STATS (~125 ms/s of the GS worker)
-    if (s_rangeCensus && mesh && dv.size() != 0u)
+    if (s_rangeCensus && mesh && !m_standIn && dv.size() != 0u)
     {
         static_assert(sizeof(Vertex) % sizeof(float) == 0, "vertex stride in floats");
         const int scissor[4] = {int(c.scissor.x0), int(c.scissor.y0), int(c.scissor.x1), int(c.scissor.y1)};
@@ -3619,7 +3635,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
         m_range.note(isStatic, mesh->modelKey, mesh->modelToView, uint32_t(drawTriangles), outside, &mesh->camera.fx);
     }
     probe.at(ps2x::waittimes::AddCasters);
-    if (shadowsOn)
+    if (shadowsOn && !m_standIn)
     {
         if (mesh->kind != native::Kind::Terrain)
         {
@@ -3713,7 +3729,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     probe.at(ps2x::waittimes::AddRtCopy);   // issue 128 step 0
     // DW5XL-DEBUG issue 116: PS2X_RT_SKIP=<kind mask> leaves kinds out of the scene (1 character, 2 terrain, 4 building, 8 prop, 16 weapon)
     static const uint32_t s_rtSkip = [] { const char *e = std::getenv("PS2X_RT_SKIP"); return e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u; }();
-    if (mesh && native::Scene::rayTraced(native::Scene::RtAll) && !(s_rtSkip & (1u << uint32_t(mesh->kind))))
+    if (mesh && !m_standIn && native::Scene::rayTraced(native::Scene::RtAll) && !(s_rtSkip & (1u << uint32_t(mesh->kind))))
     {
         // issue 116: every decoded triangle as drawn goes into the frame's ray-tracing scene (the ground too); a
         // textured draw keeps its texels: cut-outs for hits, colours for the bounce light
@@ -3808,7 +3824,7 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     d.ifirst = uint32_t(m_indices.size());
     d.icount = indexed ? uint32_t(count * 3u) : 0u;
     // (the vertices of the queue's draws lie one after the other in m_vertices: the last run ends where these start)
-    const bool joinsRun = !m_draws.empty() && m_draws.back().sameRun(d) && m_draws.back().first + m_draws.back().count == d.first &&
+    const bool joinsRun = !m_standIn && !m_draws.empty() && m_draws.back().sameRun(d) && m_draws.back().first + m_draws.back().count == d.first &&
                           (!indexed || m_draws.back().ifirst + m_draws.back().icount == d.ifirst);
     if (indexed)
     {
@@ -3837,6 +3853,90 @@ NativeRenderer::Add NativeRenderer::addPrims(const native::Batch *mesh, const GS
     }
     else
         m_draws.push_back(std::move(d));
+    return Add::Ok;
+}
+
+// Issue 136 M2: one texture's stage objects. The draw is set up as any decoded mesh's (state, texture, effects, the
+// pages it writes) by a stand-in triangle over the whole scissor; its vertices and triangles are then the jobs' (made
+// at the flush by native_objects.comp), not the stand-in's.
+NativeRenderer::Add NativeRenderer::addObjects(const std::shared_ptr<const native::StageObjects> &objects, native::Kind kind,
+                                               const native::Batch &look, const GSDrawState &state,
+                                               std::vector<native::ObjectJob> &jobs, uint32_t vertices, uint32_t indices,
+                                               GSTextureReplacer *textures)
+{
+    if (!objects || jobs.empty() || !vertices || !indices) return Add::Ok;
+    if (m_objects.objects && m_objects.objects != objects) return Add::Flush;   // another stage's models: draw those first
+    const GSContext &c = state.context;
+    const native::Camera &cam = look.camera;
+    if (!(cam.fx != 0.0f) || !(cam.fy != 0.0f)) return Add::Ok;
+    // the stand-in: a triangle (absolute GS pixels) holding the scissor, 1000 units in front of the eye
+    const float ofx = c.xyoffset.ofx / 16.0f, ofy = c.xyoffset.ofy / 16.0f;
+    const float x0 = float(c.scissor.x0) + ofx, y0 = float(c.scissor.y0) + ofy;
+    const float w = float(c.scissor.x1) - float(c.scissor.x0) + 1.0f, h = float(c.scissor.y1) - float(c.scissor.y0) + 1.0f;
+    const float px[3] = {x0, x0 + 2.0f * w + 2.0f, x0}, py[3] = {y0, y0, y0 + 2.0f * h + 2.0f};
+    thread_local native::Batch standIn;
+    standIn.kind = kind;
+    standIn.field = look.field;
+    standIn.sequence = look.sequence;
+    standIn.camera = cam;
+    std::copy(std::begin(look.light), std::end(look.light), standIn.light);
+    std::copy(std::begin(look.lightColor), std::end(look.lightColor), standIn.lightColor);
+    std::copy(std::begin(look.ambient), std::end(look.ambient), standIn.ambient);
+    std::copy(std::begin(look.maxColor), std::end(look.maxColor), standIn.maxColor);
+    std::memcpy(standIn.modelToView, look.modelToView, sizeof(standIn.modelToView));
+    standIn.modelKey = 0;   // (not a world-cache piece)
+    standIn.groundLayout = 0;
+    standIn.vertices.assign(3, native::Vertex{});
+    GSPrimitiveBatch tri;
+    tri.vertexCount = 3;
+    tri.state = state;
+    const float depth = 1000.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        native::Vertex &mv = standIn.vertices[size_t(k)];
+        mv.pos[0] = (px[k] - cam.cx) * depth / cam.fx;
+        mv.pos[1] = (py[k] - cam.cy) * depth / cam.fy;
+        mv.pos[2] = depth;
+        mv.color[0] = mv.color[1] = mv.color[2] = mv.color[3] = 128.0f;
+        GSVertex &g = tri.vertices[size_t(k)];
+        g.x = px[k]; g.y = py[k];
+        g.z = double(cam.za) + double(cam.zb) / depth;
+        g.r = g.g = g.b = g.a = 128; g.q = 1.0f / depth; g.fog = 255;
+    }
+    static const std::array<uint16_t, 3> index = {0, 1, 2};
+    const size_t before = m_draws.size();
+    m_standIn = true;
+    const Add r = addPrims(&standIn, &tri, 1, &index, textures, true);
+    m_standIn = false;
+    if (m_join) m_join->valid = false;   // (no later batch takes its worked-out state from the stand-in)
+    if (r != Add::Ok || m_draws.size() == before) return r;   // (off screen: nothing to draw)
+    Draw &d = m_draws.back();
+    const float stateIndex = m_vertices[d.first].pos[3];
+    uint32_t stateBits;
+    std::memcpy(&stateBits, &stateIndex, 4);
+    // the intake's offsets and Z limit (addPrims: M1 drops the half-line field shift above PS2 resolution)
+    const float oy = nativeScale(m_scaleY) > 1.0f ? std::floor(ofy) : ofy;
+    const uint32_t zpsm = uint32_t(c.zbuf.psm & 15u) | 0x30u;
+    const float zmax = zpsm == kZ24 ? 16777215.0f : (zpsm == kZ16 || zpsm == kZ16S) ? 65535.0f : 4294967295.0f;
+    for (native::ObjectJob &j : jobs)
+    {
+        j.dst[0] += m_objects.vertices;
+        j.dst[1] += m_objects.indices;
+        j.dst[3] = stateBits;
+        j.cam1[2] = ofx;
+        j.cam1[3] = oy;
+        j.cam2[0] = zmax;
+    }
+    d.objects = true;
+    d.first = m_objects.vertices;
+    d.count = vertices;
+    d.ifirst = m_objects.indices;
+    d.icount = indices;
+    m_objects.objects = objects;
+    m_objects.jobs.insert(m_objects.jobs.end(), jobs.begin(), jobs.end());
+    m_objects.vertices += vertices;
+    m_objects.indices += indices;
+    m_stats.triangles += indices / 3u;
     return Add::Ok;
 }
 
@@ -5578,6 +5678,63 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             ++native::counters().pictureCopies;
         }
 
+        // Issue 136 M2: the stage objects' vertices and triangles, made by the GPU before the draws read them
+        BufferHandle objectVertices, objectIndices;
+        if (!m_objects.jobs.empty() && m_objects.objects && m_objects.vertices && m_objects.indices)
+        {
+            const native::StageObjects &so = *m_objects.objects;
+            if (impl.objectsId != so.id || !impl.objectsVertices)
+            {
+                BufferCreateInfo mi{};
+                mi.domain = BufferDomain::Device;
+                mi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                mi.size = std::max<VkDeviceSize>(so.vertices.size() * sizeof(float), 16u);
+                impl.objectsVertices = impl.device.create_buffer(mi, so.vertices.data());
+                mi.size = std::max<VkDeviceSize>(so.indices.size() * sizeof(uint32_t), 16u);
+                impl.objectsIndices = impl.device.create_buffer(mi, so.indices.data());
+                impl.objectsId = so.id;
+                ++native::counters().objectUploads;
+            }
+            BufferCreateInfo ji{};
+            ji.domain = BufferDomain::Host;
+            ji.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            ji.size = std::max<size_t>(m_objects.jobs.size(), 1u) * sizeof(native::ObjectJob);
+            BufferHandle jobs = impl.device.create_buffer(ji, m_objects.jobs.data());
+            BufferCreateInfo oi{};
+            oi.domain = BufferDomain::Device;
+            oi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            oi.size = VkDeviceSize(m_objects.vertices) * sizeof(Vertex);
+            objectVertices = impl.device.create_buffer(oi);
+            oi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            oi.size = VkDeviceSize(m_objects.indices) * 4u;
+            objectIndices = impl.device.create_buffer(oi);
+            cmd.set_program(impl.objects);
+            cmd.enable_subgroup_size_control(false);
+            cmd.set_subgroup_size_log2(false, 0, 0);
+            cmd.set_specialization_constant_mask(0);
+            cmd.set_storage_buffer(0, 0, *impl.objectsVertices);
+            cmd.set_storage_buffer(0, 1, *impl.objectsIndices);
+            cmd.set_storage_buffer(0, 2, *jobs);
+            cmd.set_storage_buffer(0, 3, *objectVertices);
+            cmd.set_storage_buffer(0, 4, *objectIndices);
+            for (size_t at = 0; at < m_objects.jobs.size(); at += 65535u)   // (the dispatch's group limit; jobs read by group id)
+            {
+                const uint32_t n = uint32_t(std::min<size_t>(m_objects.jobs.size() - at, 65535u));
+                if (at)
+                {
+                    ji.size = n * sizeof(native::ObjectJob);
+                    jobs = impl.device.create_buffer(ji, m_objects.jobs.data() + at);
+                    cmd.set_storage_buffer(0, 2, *jobs);
+                }
+                cmd.dispatch(n, 1u, 1u);
+            }
+            cmd.barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
+            native::Counters &oc = native::counters();
+            oc.objectJobs += m_objects.jobs.size();
+            oc.objectVertices += m_objects.vertices;
+            oc.objectTriangles += m_objects.indices / 3u;
+        }
         if (gpuTimes()) marks.t[4] = cmd.write_timestamp(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
         // 2. the draws, once, at the high resolution
         RenderPassInfo rp;
@@ -5654,7 +5811,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
             const int32_t sx1 = std::min(d.scissor[2], m_rect[2]), sy1 = std::min(d.scissor[3], m_rect[3]);
             if (sx0 > sx1 || sy0 > sy1) continue;
             const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
-            if (vplace.buffer)
+            if (d.objects)   // issue 136 M2
+            {
+                if (!objectVertices) continue;
+                cmd.set_vertex_binding(0, *objectVertices, VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
+                cmd.set_index_buffer(*objectIndices, VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
+            }
+            else if (vplace.buffer)
             {
                 cmd.set_vertex_binding(0, *vplace.buffer, vplace.offset + VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
                 if (d.icount) cmd.set_index_buffer(*iplace.buffer, iplace.offset + VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
@@ -5770,7 +5933,13 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
                 const int32_t Y1 = std::min(int32_t(H), int32_t(std::ceil(float(sy1 + 1) * ky)));
                 if (sx0 > sx1 || sy0 > sy1 || X0 >= X1 || Y0 >= Y1) continue;
                 const VkDeviceSize bytes = VkDeviceSize(d.count) * sizeof(Vertex);
-                if (vplace.buffer)   // issue 135 step 9
+                if (d.objects)   // issue 136 M2
+                {
+                    if (!objectVertices) continue;
+                    cmd.set_vertex_binding(0, *objectVertices, VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
+                    cmd.set_index_buffer(*objectIndices, VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
+                }
+                else if (vplace.buffer)   // issue 135 step 9
                 {
                     cmd.set_vertex_binding(0, *vplace.buffer, vplace.offset + VkDeviceSize(d.first) * sizeof(Vertex), sizeof(Vertex));
                     if (d.icount) cmd.set_index_buffer(*iplace.buffer, iplace.offset + VkDeviceSize(d.ifirst) * 4u, VK_INDEX_TYPE_UINT32);
@@ -5843,6 +6012,9 @@ void NativeRenderer::flush(ParallelGS::GSInterface &gs)
     m_taaResolveFbp = ~0u;
     updateDirtyPages();
     m_draws.clear();
+    m_objects.jobs.clear();   // issue 136 M2 (the stage's models stay uploaded)
+    m_objects.vertices = m_objects.indices = 0;
+    m_objects.objects.reset();
     if (m_join) m_join->valid = false;   // issue 135 step 2: a new group: slots and states start again
     m_vertices.clear();   // issue 109 step 7 (keeps its size)
     m_indices.clear();

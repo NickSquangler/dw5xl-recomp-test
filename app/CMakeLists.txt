@@ -332,11 +332,12 @@ if(DW5XL_BUILD_TESTS)
     target_link_libraries(dw5xl_camera_orbit_test PRIVATE ps2_runtime)
     target_include_directories(dw5xl_camera_orbit_test PRIVATE src)
     add_test(NAME camera_orbit COMMAND dw5xl_camera_orbit_test)
-    add_executable(dw5xl_stage_ground_test tests/stage_ground_test.cpp src/dw5xl_stage_ground.cpp)
+    add_executable(dw5xl_stage_ground_test tests/stage_ground_test.cpp src/dw5xl_stage_ground.cpp src/dw5xl_stage_objects.cpp)
     target_link_libraries(dw5xl_stage_ground_test PRIVATE ps2_runtime)   # issue 133 M2: the runtime's ground draws
     target_include_directories(dw5xl_stage_ground_test PRIVATE src)
     add_test(NAME stage_ground COMMAND dw5xl_stage_ground_test)
     add_executable(dw5xl_stage_objects_test tests/stage_objects_test.cpp src/dw5xl_stage_objects.cpp)   # issue 136 M2
+    target_link_libraries(dw5xl_stage_objects_test PRIVATE ps2_runtime)   # M2: the runtime's objects
     target_include_directories(dw5xl_stage_objects_test PRIVATE src)
     add_test(NAME stage_objects COMMAND dw5xl_stage_objects_test)
     add_executable(dw5xl_overlay_dispatch_test tests/overlay_dispatch_test.cpp)
@@ -693,7 +694,7 @@ if(DW5XL_BUILD_TESTS)
     endif()
 
     # Issue 103 step 5: VU1 runs skipped for natively drawn batches (runtime path, DW5's character builder); no game data
-    add_executable(dw5xl_vu1_skip_test tests/vu1_skip_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp)
+    add_executable(dw5xl_vu1_skip_test tests/vu1_skip_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_stage_objects.cpp src/dw5xl_region.cpp)
     target_link_libraries(dw5xl_vu1_skip_test PRIVATE ps2_runtime)
     target_include_directories(dw5xl_vu1_skip_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -702,7 +703,7 @@ if(DW5XL_BUILD_TESTS)
     set_tests_properties(vu1_skip_native PROPERTIES TIMEOUT 30)
 
     # Issue 135 step 0: the character packet's values made without a packet, against the builder; no game data
-    add_executable(dw5xl_mesh_direct_test tests/mesh_direct_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp)
+    add_executable(dw5xl_mesh_direct_test tests/mesh_direct_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_stage_objects.cpp src/dw5xl_region.cpp)
     target_link_libraries(dw5xl_mesh_direct_test PRIVATE ps2_runtime)
     target_include_directories(dw5xl_mesh_direct_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -719,7 +720,7 @@ if(DW5XL_BUILD_TESTS)
     set_tests_properties(render_stream PROPERTIES TIMEOUT 60)
 
     if(EXISTS "${DW5XL_VU1_LIFTED_SRC}")
-        add_executable(dw5xl_vu1_lift_test tests/vu1_lift_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_region.cpp ${DW5XL_VU1_LIFTED_SOURCES})
+        add_executable(dw5xl_vu1_lift_test tests/vu1_lift_test.cpp src/dw5xl_native_decoders.cpp src/dw5xl_stage_ground.cpp src/dw5xl_stage_objects.cpp src/dw5xl_region.cpp ${DW5XL_VU1_LIFTED_SOURCES})
         target_link_libraries(dw5xl_vu1_lift_test PRIVATE ps2_runtime dw5xl_setup_core)
         target_include_directories(dw5xl_vu1_lift_test PRIVATE "${PS2RECOMP_DIR}/ps2xRuntime/src/lib" "${PS2RECOMP_DIR}/ps2xRuntime/include"
             "${CMAKE_CURRENT_SOURCE_DIR}")

@@ -1,6 +1,8 @@
 // Issue 136 (stage objects from the disc), M2 step 1: see dw5xl_stage_objects.h.
 #include "dw5xl_stage_objects.h"
 #include "dw5xl_menu_assets.h"
+#include "dw5xl_stage_ground.h"
+#include "runtime/native/native_stage_objects.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 namespace dw5xl::stage_objects
 {
@@ -68,6 +76,21 @@ namespace dw5xl::stage_objects
             const uint32_t count = mem[0][0];
             if (count == 0 || count > 64)
                 return;
+            {
+                // the run's key as the runtime's decoder makes it (decodeWorldBatch: Batch::modelKey)
+                const uint32_t n0 = mem[1][0] & 0x7FFFu;
+                uint64_t key = 0xcbf29ce484222325ull;
+                for (uint32_t i = 0; i < std::min<uint32_t>(n0, 4u); ++i)
+                    for (int k = 0; k < 3; ++k) key = (key ^ mem[2 + i][size_t(k)]) * 0x100000001b3ull;
+                bool lit = n0 != 0 && 2 + 2 * n0 <= 1024;
+                for (uint32_t i = 0; i < n0 && lit; ++i)
+                {
+                    const float x = asFloat(mem[2 + n0 + i][0]), y = asFloat(mem[2 + n0 + i][1]), z = asFloat(mem[2 + n0 + i][2]);
+                    lit = std::fabs(std::sqrt(x * x + y * y + z * z) - 1.0f) < 0.02f;
+                }
+                const uint64_t kind = lit ? 2u : 3u;   // ps2x::native::Kind::Building, Kind::Prop
+                out.runKeys.push_back((key ^ kind) * 0x100000001b3ull | 1u);
+            }
             uint32_t p = 1;
             for (uint32_t b = 0; b < count; ++b)
             {
@@ -95,6 +118,8 @@ namespace dw5xl::stage_objects
                     for (int k = 0; k < 4; ++k) v.rgba[k] = asFloat(mem[col + i][size_t(k)]);
                     v.uv[0] = asFloat(mem[uv + i][0]);
                     v.uv[1] = asFloat(mem[uv + i][1]);
+                    if (lit)
+                        for (int k = 0; k < 3; ++k) v.normal[k] = asFloat(mem[p + n + i][size_t(k)]);
                 }
                 out.vertices.insert(out.vertices.end(), vs.begin(), vs.end());
                 auto same = [&](uint32_t a, uint32_t b2) { return std::memcmp(vs[a].pos, vs[b2].pos, sizeof(vs[a].pos)) == 0; };
@@ -271,5 +296,213 @@ namespace dw5xl::stage_objects
             return menu::unpackLzp2(raw.data(), raw.size(), out);
         out = std::move(raw);
         return true;
+    }
+
+    bool isDynamicKind(uint32_t kind)
+    {
+        return kind == 1u || kind == 0x1Cu || kind == 0xEu || kind == 0x22u;
+    }
+
+    bool readTextureRegs(const uint8_t *ram, size_t ramSize, uint32_t count, std::vector<TextureRegs> &out)
+    {
+        out.clear();
+        auto inRam = [&](uint32_t a, size_t n) { return (a & 0x1FFFFFFFu) + n <= ramSize; };
+        const uint32_t at = stage_ground::kUsImageTable;
+        if (!ram || !inRam(at, 4)) return false;
+        const uint32_t table = rd32(ram + at) & 0x1FFFFFFFu;
+        if (!count || !inRam(table, size_t(count) * 0x40u)) return false;
+        out.resize(count);
+        for (uint32_t i = 0; i < count; ++i)
+            for (int k = 0; k < 4; ++k)
+            {
+                const uint8_t *e = ram + table + size_t(i) * 0x40u + size_t(k) * 16u;
+                uint64_t value, reg;
+                std::memcpy(&value, e, 8);
+                std::memcpy(&reg, e + 8, 8);
+                reg &= 0xFFu;
+                TextureRegs &r = out[i];
+                if (reg == 0x06u || reg == 0x07u) { r.tex0 = value; r.ok = true; }
+                else if (reg == 0x14u || reg == 0x15u) r.tex1 = value;
+                else if (reg == 0x08u || reg == 0x09u) r.clamp = value;
+                else if (reg == 0x34u || reg == 0x35u) r.miptbp1 = value;
+            }
+        return true;
+    }
+
+    std::shared_ptr<const ps2x::native::StageObjects> toRuntime(const Objects &o, const std::vector<TextureRegs> &textures)
+    {
+        static std::atomic<uint64_t> s_id{0};
+        auto out = std::make_shared<ps2x::native::StageObjects>();
+        out->entry = o.entry;
+        out->id = ++s_id;
+        // which models are drawn: placed by a static object, and by no object the game changes
+        std::vector<uint8_t> used(o.models.size(), 0), dynamicUse(o.models.size(), 0);
+        for (const Object &ob : o.objects)
+            for (const Part &p : ob.parts)
+                if (p.model < o.models.size()) (isDynamicKind(ob.kind) ? dynamicUse : used)[p.model] = 1;
+        std::unordered_map<uint64_t, uint32_t> groupOf;   // (texture number, lit) -> group
+        out->models.resize(o.models.size());
+        std::vector<uint8_t> drawable(o.models.size(), 0);
+        for (size_t mi = 0; mi < o.models.size(); ++mi)
+        {
+            const Model &m = o.models[mi];
+            if (!used[mi] || dynamicUse[mi] || m.levels[0].empty()) continue;
+            ps2x::native::StageObjectModel &rm = out->models[mi];
+            for (int l = 0; l < 2; ++l)
+            {
+                const Level &lv = m.levels[l];
+                for (const Group &g : lv.groups)
+                {
+                    const uint64_t gkey = uint64_t(g.texture) << 1 | (g.lit ? 1u : 0u);
+                    auto [it, fresh] = groupOf.try_emplace(gkey, uint32_t(out->groups.size()));
+                    if (fresh)
+                    {
+                        ps2x::native::StageObjectGroup grp;
+                        grp.lit = g.lit;
+                        if (g.texture < textures.size() && textures[g.texture].ok)
+                        {
+                            const TextureRegs &t = textures[g.texture];
+                            grp.tex0 = t.tex0; grp.tex1 = t.tex1; grp.clamp = t.clamp; grp.miptbp1 = t.miptbp1;
+                            grp.known = true;
+                        }
+                        out->groups.push_back(grp);
+                    }
+                    // the piece: its own vertices (those its triangles use), numbered from 0
+                    ps2x::native::StageObjectPiece piece;
+                    piece.group = it->second;
+                    piece.vertexFirst = uint32_t(out->vertices.size() / ps2x::native::kObjectVertexFloats);
+                    piece.indexFirst = uint32_t(out->indices.size());
+                    std::unordered_map<uint32_t, uint32_t> local;
+                    for (uint32_t k = 0; k < g.indexCount; ++k)
+                    {
+                        const uint32_t vi = lv.indices[g.firstIndex + k];
+                        auto [lt, added] = local.try_emplace(vi, uint32_t(local.size()));
+                        if (added)
+                        {
+                            const Vertex &v = lv.vertices[vi];
+                            out->vertices.insert(out->vertices.end(), {v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1], v.rgba[0],
+                                                                       v.rgba[1], v.rgba[2], v.rgba[3], v.normal[0], v.normal[1], v.normal[2]});
+                        }
+                        out->indices.push_back(lt->second);
+                    }
+                    piece.vertexCount = uint32_t(local.size());
+                    piece.indexCount = g.indexCount;
+                    rm.pieces[l].push_back(uint32_t(out->pieces.size()));
+                    out->pieces.push_back(piece);
+                }
+                if (l == 0 || !lv.empty())
+                    out->runKeys.insert(out->runKeys.end(), lv.runKeys.begin(), lv.runKeys.end());
+            }
+            // the near level's sphere (model space)
+            float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+            for (const Vertex &v : m.levels[0].vertices)
+                for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], v.pos[k]); hi[k] = std::max(hi[k], v.pos[k]); }
+            float r2 = 0.0f;
+            for (int k = 0; k < 3; ++k) rm.center[k] = 0.5f * (lo[k] + hi[k]);
+            for (const Vertex &v : m.levels[0].vertices)
+            {
+                float d2 = 0.0f;
+                for (int k = 0; k < 3; ++k) d2 += (v.pos[k] - rm.center[k]) * (v.pos[k] - rm.center[k]);
+                r2 = std::max(r2, d2);
+            }
+            rm.radius = std::sqrt(r2);
+            drawable[mi] = 1;
+        }
+        for (const Object &ob : o.objects)
+        {
+            if (isDynamicKind(ob.kind)) continue;
+            for (const Part &p : ob.parts)
+            {
+                if (p.model >= o.models.size() || !drawable[p.model]) continue;
+                ps2x::native::StageObjectInstance in;
+                in.model = p.model;
+                float scale = 0.0f;
+                for (int r = 0; r < 3; ++r)
+                {
+                    for (int c = 0; c < 3; ++c) in.m[r][c] = p.rot[r][c];
+                    in.m[r][3] = p.pos[r];
+                }
+                for (int c = 0; c < 3; ++c)
+                    scale = std::max(scale, std::sqrt(p.rot[0][c] * p.rot[0][c] + p.rot[1][c] * p.rot[1][c] + p.rot[2][c] * p.rot[2][c]));
+                const auto &rm = out->models[p.model];
+                for (int r = 0; r < 3; ++r)
+                    in.center[r] = in.m[r][0] * rm.center[0] + in.m[r][1] * rm.center[1] + in.m[r][2] * rm.center[2] + in.m[r][3];
+                in.radius = rm.radius * scale;
+                out->instances.push_back(in);
+            }
+        }
+        std::sort(out->runKeys.begin(), out->runKeys.end());
+        out->runKeys.erase(std::unique(out->runKeys.begin(), out->runKeys.end()), out->runKeys.end());
+        if (out->instances.empty()) return nullptr;
+        return out;
+    }
+
+    namespace
+    {
+        struct LoadState
+        {
+            std::mutex lock;
+            std::string folder;
+            const uint8_t *ram = nullptr;
+            size_t ramSize = 0;
+            int entry = -1;
+            std::atomic<uint64_t> generation{0};
+        };
+        LoadState &loadState() { static LoadState s; return s; }
+    } // namespace
+
+    void startLoading(const std::string &gameFolder, const uint8_t *ram, size_t ramSize)
+    {
+        LoadState &st = loadState();
+        std::lock_guard<std::mutex> g(st.lock);
+        st.folder = gameFolder;
+        st.ram = ram;
+        st.ramSize = ramSize;
+    }
+
+    void stageFound(int entry)
+    {
+        LoadState &st = loadState();
+        std::string folder;
+        const uint8_t *ram;
+        size_t ramSize;
+        {
+            std::lock_guard<std::mutex> g(st.lock);
+            if (entry == st.entry) return;
+            st.entry = entry;
+            folder = st.folder;
+            ram = st.ram;
+            ramSize = st.ramSize;
+        }
+        const uint64_t generation = ++st.generation;
+        ps2x::native::setStageObjects(nullptr);
+        if (entry < 0 || folder.empty()) return;
+        // the image table is read now (the stage's images are loaded: issue 133 has just checked them), the file on a thread
+        std::thread([=, &st]() mutable {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> data;
+            Objects objs;
+            if (!readEntry(folder, entry, data) || !parse(data.data(), data.size(), objs))
+            {
+                std::printf("[stage:objects] entry %d: not read\n", entry);
+                return;
+            }
+            objs.entry = entry;
+            std::vector<TextureRegs> regs;
+            const bool images = readTextureRegs(ram, ramSize, objs.imageTableEntries, regs);
+            auto rt = images ? toRuntime(objs, regs) : nullptr;
+            if (st.generation.load() != generation) return;   // another stage since
+            size_t known = 0;
+            for (const TextureRegs &r : regs) known += r.ok ? 1u : 0u;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("[stage:objects] entry %d: %zu models, %zu objects; textures %zu/%u known; %s (%.0f ms)\n", entry, objs.models.size(),
+                        objs.objects.size(), known, objs.imageTableEntries,
+                        rt ? "drawn" : images ? "nothing to draw" : "image table NOT read", ms);
+            if (rt)
+                std::printf("[stage:objects] entry %d: %zu placements, %zu pieces, %zu groups, %zu vertices, %zu indices, %zu run keys\n", entry,
+                            rt->instances.size(), rt->pieces.size(), rt->groups.size(), rt->vertices.size() / ps2x::native::kObjectVertexFloats,
+                            rt->indices.size(), rt->runKeys.size());
+            ps2x::native::setStageObjects(rt);
+        }).detach();
     }
 } // namespace dw5xl::stage_objects

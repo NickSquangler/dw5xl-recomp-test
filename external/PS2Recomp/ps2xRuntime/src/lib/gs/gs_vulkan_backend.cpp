@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/native/native_stage_ground.h"
+#include "runtime/native/native_stage_objects.h"   // issue 136 M2
 // ps2_runtime.h before the renderer headers: on Windows they bring in <windows.h>, whose EXCEPTION_BREAKPOINT macro
 // would break ps2_runtime.h's enum of the same name.
 #include "ps2_runtime.h"
@@ -603,12 +604,257 @@ struct GSVulkanBackend::Impl
         }
         return true;
     }
+    // Issue 136 M2 (STAGE OBJECTS FULL): the stage's objects from the stage file, drawn at the frame's first grid ground
+    // patch (after the ground: the patch itself, or the stage ground drawn from it) with its camera and transform; the
+    // game's runs of the same models are left out. The object programs' look (draw state, colour factors, the light)
+    // comes from the game's own runs as they pass, before they are left out.
+    struct ObjectsFrame
+    {
+        uint64_t key = ~0ull;
+        ps2x::native::StageObjectsLooks looks;
+        float stageToView[3][4] = {};
+        bool viewKnown = false;
+        float nearZa = 0.0f;
+        std::vector<ps2x::native::ObjectDrawGroup> groups;
+        // DW5XL-DEBUG compare (PS2X_STAGE_OBJECTS_COMPARE=1): this frame's left-out game triangles and our jobs'
+        std::vector<std::array<GSVertex, 3>> game;
+        std::vector<GSNativeDraw> ours;
+        // owner 2026-12-17: depth object against the same object: the left-out runs' model-to-view transforms, and our
+        // jobs' triangles with theirs (only jobs matching a game transform are compared)
+        std::vector<std::array<float, 12>> gameXforms;
+        struct OurJob { std::array<float, 12> m; GSDrawState state; std::vector<std::array<GSVertex, 3>> tris; };
+        std::vector<OurJob> oursJobs;
+        GSDrawState state{};
+        float za = 0.0f, zb = 0.0f;
+        bool comparing = false;    // this game frame's left-out runs are collected
+        bool oursReady = false;    // and ours were built
+        uint64_t compareKey = ~0ull;
+        uint64_t frames = 0;
+    } objectsFrame;
+    static bool stageObjectsCompare()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_STAGE_OBJECTS_COMPARE"); return v && *v && *v != '0'; }();
+        return on;
+    }
+    void stageObjectsCompareFrame()   // DW5XL-DEBUG issue 136 criterion 3
+    {
+        auto &f = objectsFrame;
+        auto &n = ps2x::native::counters();
+        if (f.comparing && !f.game.empty())
+        {
+            ps2x::native::StageGroundCompare r;
+            static const char *dumpDir = std::getenv("PS2X_STAGE_OBJECTS_COMPARE_DUMP");
+            const uint64_t next = n.objectCompared.load() + 1;
+            const bool dump = dumpDir && *dumpDir && (next <= 20 || next % 50 == 0);
+            std::vector<uint8_t> pic;
+            int pw = 0, ph = 0;
+            // ours: the jobs whose model-to-view equals a left-out run's (the same placement), within 0.1 %
+            f.ours.clear();
+            for (const auto &j : f.oursJobs)
+            {
+                bool same = false;
+                for (const auto &g : f.gameXforms)
+                {
+                    double scale = 1e-9, d = 0.0;
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            const double a = g[size_t(r * 4 + c)], b = j.m[size_t(r * 4 + c)];
+                            if (c < 3) { scale = std::max(scale, std::fabs(a)); d = std::max(d, std::fabs(a - b)); }
+                            else d = std::max(d, std::fabs(a - b) / std::max(1.0, std::sqrt(double(g[3]) * g[3] + double(g[7]) * g[7] + double(g[11]) * g[11])) * scale);
+                        }
+                    if (d <= 0.001 * scale) { same = true; break; }
+                }
+                if (!same) continue;
+                GSNativeDraw ours;
+                for (const auto &t : j.tris)
+                {
+                    GSPrimitiveBatch pb;
+                    pb.vertexCount = 3;
+                    pb.state = j.state;
+                    pb.vertices = t;
+                    ours.triangles.push_back(pb);
+                }
+                f.ours.push_back(std::move(ours));
+            }
+            ps2x::native::compareStageGround(f.game, f.ours, f.state, f.za, f.zb, r, dump ? &pic : nullptr, &pw, &ph);
+            if (dump && pw > 0)
+            {
+                char path[1024];
+                std::snprintf(path, sizeof(path), "%s/objects_%04llu.ppm", dumpDir, (unsigned long long)next);
+                if (FILE *fp = std::fopen(path, "wb"))
+                {
+                    std::fprintf(fp, "P6\n%d %d\n255\n", pw, ph);
+                    std::fwrite(pic.data(), 1, pic.size(), fp);
+                    std::fclose(fp);
+                }
+            }
+            ++n.objectCompared;
+            n.objectGamePixels += r.gamePixels;
+            n.objectCovered += r.covered;
+            n.objectDepthOk += r.depthOk;
+            const uint64_t c = n.objectCompared.load();
+            if (c <= 20 || c % 50 == 0)
+                std::fprintf(stderr, "[objects:compare] frame %llu: game %llu px, covered %.3f %%, depth within 0.5 %% %.3f %%, worst %.2f %%\n",
+                             (unsigned long long)c, (unsigned long long)r.gamePixels,
+                             r.gamePixels ? 100.0 * double(r.covered) / double(r.gamePixels) : 0.0,
+                             r.covered ? 100.0 * double(r.depthOk) / double(r.covered) : 0.0, 100.0 * r.worstRel);
+        }
+        f.game.clear();
+        f.ours.clear();
+        f.gameXforms.clear();
+        f.oursJobs.clear();
+        f.comparing = false;
+        f.oursReady = false;
+    }
+    // DW5XL-DEBUG compare: a game frame is compared whole (the runs drawn before its ground patch too: the walls), from
+    // one frame record to the next; without records from one ground patch to the next
+    void stageObjectsCompareKey(uint64_t key)
+    {
+        auto &f = objectsFrame;
+        if (key == f.compareKey) return;
+        f.compareKey = key;
+        if (f.comparing && f.oursReady) stageObjectsCompareFrame();
+        f.game.clear();
+        f.ours.clear();
+        f.gameXforms.clear();
+        f.oursJobs.clear();
+        f.oursReady = false;
+        f.comparing = ps2x::native::Scene::stageObjectsFull() && f.frames++ % 10 == 0;
+    }
+    bool stageObjectsTakes(const GSNativeDraw &draw)
+    {
+        if (!draw.mesh || (draw.mesh->kind != ps2x::native::Kind::Prop && draw.mesh->kind != ps2x::native::Kind::Building))
+            return false;
+        auto &f = objectsFrame;
+        // only the near layer's runs: the far view (its own camera, za about -60 against the near layer's -250..-470,
+        // drawn before the game's depth reset) stays the game's, as 133's far terrain; the look comes from the near layer
+        if (!f.viewKnown || std::fabs(draw.mesh->camera.za - f.nearZa) > 0.01f * std::fabs(f.nearZa) + 1.0f) return false;
+        ps2x::native::noteObjectRun(draw, f.stageToView, f.looks);
+        if (!ps2x::native::Scene::stageObjectsFull()) return false;
+        const auto objects = ps2x::native::stageObjects();
+        if (!objects || !ps2x::native::isStageObjectRun(*objects, draw.mesh->modelKey)) return false;
+        ++ps2x::native::counters().objectLeftOut;
+        if (stageObjectsCompare() && ps2x::native::gameFramesEnded()) stageObjectsCompareKey(ps2x::native::gameFramesEnded());
+        if (f.comparing)
+        {
+            GSNativeDraw whole = draw;
+            if (whole.compact) whole.expand();
+            for (const GSPrimitiveBatch &t : whole.triangles)
+                if (t.vertexCount == 3) f.game.push_back(t.vertices);
+            std::array<float, 12> x;
+            std::memcpy(x.data(), draw.mesh->modelToView, sizeof(float) * 12);
+            f.gameXforms.push_back(x);
+        }
+        return true;
+    }
+    void stageObjectsAtGround(const GSNativeDraw &draw)
+    {
+        if (!draw.mesh || draw.mesh->kind != ps2x::native::Kind::Terrain ||
+            (draw.mesh->groundLayout != 1 && draw.mesh->groundLayout != 2))
+            return;
+        auto &f = objectsFrame;
+        const uint64_t ends = ps2x::native::gameFramesEnded();
+        const uint64_t key = ends ? ends : (draw.mesh->field | 1ull << 63);
+        if (key == f.key) return;
+        if (stageObjectsCompare() && !ps2x::native::gameFramesEnded()) stageObjectsCompareKey(key);
+        f.key = key;
+        std::memcpy(f.stageToView, draw.mesh->modelToView, sizeof(f.stageToView));
+        f.nearZa = draw.mesh->camera.za;   // (the near layer's Z mapping: runs with it are near-layer runs)
+        f.viewKnown = true;
+        if (!ps2x::native::Scene::stageObjectsFull()) return;
+        const auto objects = ps2x::native::stageObjects();
+        if (!objects) return;
+        auto &n = ps2x::native::counters();
+        if (!f.looks.kind[0].known && !f.looks.kind[1].known)
+        {
+            ++n.objectNoLook;
+            return;
+        }
+        const GSDrawState &ground = draw.firstState();
+        const auto t0 = std::chrono::steady_clock::now();
+        ps2x::native::StageObjectsStats st;
+        ps2x::native::StageObjectsOptions opt;
+        {   // the near layer's far plane (GS Z 0 at z = -zb / za): beyond it the game draws in the far view
+            const auto &cm = draw.mesh->camera;
+            if (cm.za < 0.0f && cm.zb > 0.0f) opt.maxDistance = std::min(opt.maxDistance, -cm.zb / cm.za);
+        }
+        ps2x::native::buildStageObjectJobs(*objects, *draw.mesh, ground, stageGroundFrame.fog, f.looks, f.groups, st, opt);
+        n.objectBuildNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        ++n.objectFrames;
+        n.objectInstances += st.instances;
+        n.objectNear += st.nearLevel;
+        n.objectFar += st.farLevel;
+        n.objectCulled += st.culled;
+        if (stageObjectsCompare() && ends) stageObjectsCompareKey(ends);
+        const bool compare = f.comparing && !f.oursReady;
+        if (compare)
+        {
+            f.oursReady = true;
+            f.state = ground;
+            f.za = draw.mesh->camera.za;
+            f.zb = draw.mesh->camera.zb;
+        }
+        const float (*G)[4] = draw.mesh->modelToView;
+        const float gs = std::sqrt(G[0][0] * G[0][0] + G[0][1] * G[0][1] + G[0][2] * G[0][2]);
+        using Add = ps2x::gs::NativeRenderer::Add;
+        for (ps2x::native::ObjectDrawGroup &g : f.groups)
+        {
+            const ps2x::native::StageObjectGroup &grp = objects->groups[g.group];
+            const int k = grp.lit ? 1 : 0;
+            if (!f.looks.state[k]) continue;
+            // the object program's state, in this frame's buffer (the game's draw buffers take turns), with the texture
+            GSDrawState state = *f.looks.state[k];
+            state.context.frame = ground.context.frame;
+            state.context.zbuf = ground.context.zbuf;
+            state.context.scissor = ground.context.scissor;
+            state.context.xyoffset = ground.context.xyoffset;
+            ps2x::native::applyObjectGroup(state, grp);
+            ps2x::native::Batch look;
+            look.kind = grp.lit ? ps2x::native::Kind::Building : ps2x::native::Kind::Prop;
+            look.field = draw.mesh->field;
+            look.sequence = draw.mesh->sequence;
+            look.camera = draw.mesh->camera;
+            std::memcpy(look.modelToView, G, sizeof(look.modelToView));
+            const auto &lk = f.looks.kind[k];
+            for (int r = 0; r < 3; ++r)
+            {
+                look.ambient[r] = lk.ambient[r];
+                look.lightColor[r] = lk.lightColor[r];
+                look.maxColor[r] = 255.0f;
+                look.light[r] = gs > 0.0f ? (G[r][0] * lk.lightStage[0] + G[r][1] * lk.lightStage[1] + G[r][2] * lk.lightStage[2]) / gs : 0.0f;
+            }
+            if (compare)   // (our triangles before the renderer sets the jobs' offsets: positions only)
+                for (const ps2x::native::ObjectJob &j : g.jobs)
+                {
+                    ObjectsFrame::OurJob oj;
+                    std::memcpy(oj.m.data(), j.m, sizeof(float) * 12);
+                    oj.state = state;
+                    ps2x::native::objectJobTriangles(*objects, j, oj.tris);
+                    f.oursJobs.push_back(std::move(oj));
+                }
+            Add r = native->addObjects(objects, look.kind, look, state, g.jobs, g.vertices, g.indices, textures.get());
+            for (int retry = 0; r == Add::Flush && retry < 4; ++retry)
+            {
+                flushNative();
+                r = native->addObjects(objects, look.kind, look, state, g.jobs, g.vertices, g.indices, textures.get());
+            }
+            if (r == Add::Ok && textures) textures->memory().noteDraw(state);
+        }
+    }
     bool submitNative(const GSNativeDraw &draw)
     {
         ps2x::waittimes::PhaseScope phaseScope(ps2x::waittimes::NativeAdd);   // DW5XL-DEBUG issue 109
         if (!nativeReady()) return false;
-        if (stageGroundTakes(draw)) return true;
-        return addNative(draw);
+        if (stageGroundTakes(draw))
+        {
+            stageObjectsAtGround(draw);   // issue 136 M2: after the stage ground
+            return true;
+        }
+        if (stageObjectsTakes(draw)) return true;
+        const bool ok = addNative(draw);
+        stageObjectsAtGround(draw);   // (after the game's patch)
+        return ok;
     }
     bool addNative(const GSNativeDraw &draw)
     {

@@ -10,6 +10,7 @@
 #include "query_pool.hpp"   // Vulkan::QueryPoolHandle (GPU times)
 #include "buffer.hpp"       // Vulkan::BufferHandle (issue 105: the effect view's counters)
 #include "runtime/native/native_scene.h"
+#include "runtime/native/native_stage_objects.h"   // issue 136 M2
 #include "gs_native_shadows.h"   // issue 106: shadow cascades
 #include "gs_native_range.h"     // issue 123 step 0: the range census (DW5XL-DEBUG)
 #include "gs_native_world.h"     // issue 123 steps 2-3: the static scene in world space
@@ -57,6 +58,13 @@ public:
     // Issue 109 step 4b: consecutive plain primitives with the same state, together (one state's checks once).
     // Issue 130 step 1: oneState = the caller compared every primitive's state byte for byte with the first's.
     Add add(const GSPrimitiveBatch *prims, size_t count, GSTextureReplacer *textures, bool oneState = false);
+    // Issue 136 M2: one texture's stage objects (native_stage_objects.h): jobs whose vertices and triangles the GPU
+    // makes at the flush (native_objects.comp), drawn as one indexed draw with `state` (scissor, offsets, tests, the
+    // texture) and the look of `kind` (Prop: unlit, Building: lit). jobs' dst[0..2] are local to this draw; the
+    // renderer sets their offsets, draw state and the Z limit. Flush: another stage's objects are queued.
+    Add addObjects(const std::shared_ptr<const native::StageObjects> &objects, native::Kind kind, const native::Batch &look,
+                   const GSDrawState &state, std::vector<native::ObjectJob> &jobs, uint32_t vertices, uint32_t indices,
+                   GSTextureReplacer *textures);
     // Does an upload into this VRAM rectangle change texels (or a CLUT) that queued draws still have to read?
     bool readsTransferTarget(const GSTransferCommand &command) const;
     bool pending() const { return !m_draws.empty() || m_writeBackPages.any() || m_targetWriteBackPages.any() || m_fx.alone; }
@@ -339,6 +347,15 @@ private:
     std::vector<WorldCache::Instance> m_rtInstances, m_rtPrevInstances, m_rtWorldScratch;
     std::vector<float> m_worldTexels;
     const native::Batch *m_worldLastMesh = nullptr;
+    // Issue 136 M2: the queue's stage-object jobs (all of one stage) and the size of their output; m_standIn while a
+    // draw's stand-in triangle goes through addPrims (it sets the draw up: no casters, ray tracing or joins)
+    struct ObjectsQueue
+    {
+        std::shared_ptr<const native::StageObjects> objects;
+        std::vector<native::ObjectJob> jobs;
+        uint32_t vertices = 0, indices = 0;
+    } m_objects;
+    bool m_standIn = false;
     uint32_t m_worldOrdinal = 0;
     uint64_t m_frameCameraSeq = 0;
     uint64_t m_worldPlacedFrame = 0;   // the frame (m_frameSeq + 1) whose drawn placements went into the cache

@@ -3,6 +3,7 @@
 //   dw5xl_stage_objects_test disc <game> [entry]   real stage files: one summary line per stage (compare with
 //                                            tools/stage_objects.py list; local, needs the player's disc)
 #include "dw5xl_stage_objects.h"
+#include "runtime/native/native_stage_objects.h"
 
 #include <array>
 #include <cmath>
@@ -193,6 +194,17 @@ namespace
             }
             std::printf("%d: models %zu objects %zu parts %zu placed %zu nearTriangles %zu unread %zu shapes %016llx\n", e,
                         o.models.size(), o.objects.size(), parts, placed, tris, o.unread, (unsigned long long)sig);
+            {
+                // M2: the renderer's copy (no image table here: groups unknown)
+                auto rt = toRuntime(o, {});
+                size_t idx = 0;
+                if (rt)
+                    for (const auto &in : rt->instances)
+                        for (uint32_t pi : rt->models[in.model].pieces[0]) idx += rt->pieces[pi].indexCount;
+                std::printf("%d: runtime instances %zu pieces %zu groups %zu vertices %zu runKeys %zu placedNearTriangles %zu\n", e,
+                            rt ? rt->instances.size() : 0, rt ? rt->pieces.size() : 0, rt ? rt->groups.size() : 0,
+                            rt ? rt->vertices.size() / ps2x::native::kObjectVertexFloats : 0, rt ? rt->runKeys.size() : 0, idx / 3);
+            }
             if (only >= 0)
                 for (size_t i = 0; i < o.models.size(); ++i)
                     std::printf("  model %zu %016llx near %zu far %zu\n", i, (unsigned long long)o.models[i].geometry,
@@ -204,8 +216,27 @@ namespace
     }
 } // namespace
 
+// DW5XL-DEBUG issue 136: every model's run keys (model level key), to match against captured runs
+static int keys(const std::string &game, int entry)
+{
+    std::vector<uint8_t> d;
+    dw5xl::stage_objects::Objects o;
+    if (!dw5xl::stage_objects::readEntry(game, entry, d) || !dw5xl::stage_objects::parse(d.data(), d.size(), o)) return 1;
+    std::vector<int> dynamicUse(o.models.size(), 0), staticUse(o.models.size(), 0);
+    for (const auto &ob : o.objects)
+        for (const auto &p : ob.parts)
+            if (p.model < o.models.size()) (dw5xl::stage_objects::isDynamicKind(ob.kind) ? dynamicUse : staticUse)[p.model]++;
+    for (size_t m = 0; m < o.models.size(); ++m)
+        for (int l = 0; l < 2; ++l)
+            for (uint64_t k : o.models[m].levels[l].runKeys)
+                std::printf("%zu %d %016llx static %d dynamic %d\n", m, l, (unsigned long long)k, staticUse[m], dynamicUse[m]);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 5 && std::string(argv[1]) == "keys")
+        return keys(argv[2], std::atoi(argv[3]));
     if (argc >= 3 && std::string(argv[1]) == "disc")
         return disc(argv[2], argc >= 4 ? (std::string(argv[3]) == "models" ? -2 : std::atoi(argv[3])) : -1);
     synthetic();

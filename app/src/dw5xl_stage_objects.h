@@ -20,8 +20,11 @@
 // Everything here is read from the player's disc at run time; nothing derived from the game is kept.
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace ps2x::native { struct StageObjects; }
 
 namespace dw5xl::stage_objects
 {
@@ -32,6 +35,7 @@ namespace dw5xl::stage_objects
         float pos[3] = {};   // model space (DW5: y down)
         float uv[2] = {};
         float rgba[4] = {};  // 128 = full
+        float normal[3] = {};   // model space (lit groups: the building programs' normals; else 0)
     };
     // triangles of one texture number, indices into the level's vertices
     struct Group { uint32_t texture = 0; uint32_t firstIndex = 0, indexCount = 0; bool lit = false; };
@@ -40,6 +44,9 @@ namespace dw5xl::stage_objects
         std::vector<Vertex> vertices;
         std::vector<uint32_t> indices;
         std::vector<Group> groups;
+        // per program start (MSCAL): the key the runtime's decoder gives its run (Batch::modelKey: FNV-1a over the
+        // first batch's first four positions as words, then its kind: Building lit, Prop unlit)
+        std::vector<uint64_t> runKeys;
         bool empty() const { return indices.empty(); }
     };
     struct Model
@@ -73,4 +80,20 @@ namespace dw5xl::stage_objects
 
     // A LINKDATA entry of a game folder, unpacked (LZP2); false when it cannot be read.
     bool readEntry(const std::string &gameFolder, int entry, std::vector<uint8_t> &out);
+
+    // M2: the game's object kinds that change at run time (FUN_00228A30: gates, breakable and scripted objects): their
+    // objects stay the game's draws
+    bool isDynamicKind(uint32_t kind);
+    // The image table's registers per texture number (see dw5xl_stage_ground.h ImageRegs).
+    struct TextureRegs { uint64_t tex0 = 0, tex1 = 0, clamp = 0, miptbp1 = 0; bool ok = false; };
+    // The runtime's copy (models split into one piece per texture, placements, the game's run keys); nullptr when
+    // nothing is drawable.
+    std::shared_ptr<const ps2x::native::StageObjects> toRuntime(const Objects &o, const std::vector<TextureRegs> &textures);
+    // US: reads `count` entries of the image table (pointer at 0x3596D0) from game memory.
+    bool readTextureRegs(const uint8_t *ram, size_t ramSize, uint32_t count, std::vector<TextureRegs> &out);
+
+    // Run time: the game folder and memory (at start); stageFound() is called when issue 133 has found the stage and
+    // read its images (-1: no stage): the stage file is read on a thread and handed to the runtime.
+    void startLoading(const std::string &gameFolder, const uint8_t *ram, size_t ramSize);
+    void stageFound(int entry);
 } // namespace dw5xl::stage_objects

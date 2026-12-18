@@ -1,6 +1,7 @@
 // Issue 133 M1: the stage's ground from the disc (see dw5xl_stage_ground.h).
 #include "dw5xl_stage_ground.h"
 #include "dw5xl_menu_assets.h"
+#include "dw5xl_stage_objects.h"
 #include "runtime/native/native_stage_ground.h"
 
 #include <algorithm>
@@ -549,6 +550,7 @@ namespace dw5xl::stage_ground
                     std::printf("[stage] left entry %d: this ground matches no stage file\n", cur.stage->entry);
                 cur = Current{};
                 ps2x::native::setStageGround(nullptr);
+                dw5xl::stage_objects::stageFound(-1);   // issue 136 M2
                 st.skip = 200;
                 return;
             }
@@ -570,6 +572,7 @@ namespace dw5xl::stage_ground
                                 static_cast<unsigned long long>(next.images[i].tex0), tbp(next.images[i].tex0));
             cur = std::move(next);
             ps2x::native::setStageGround(images ? toRuntime(*cur.stage, *cur.mesh, cur.images) : nullptr);
+            if (images) dw5xl::stage_objects::stageFound(cur.stage->entry);   // issue 136 M2: its objects (read on a thread)
         }
         // the patch's first strip: its layers' TEX0 must be the image table's
         const Stage &s = *cur.stage;

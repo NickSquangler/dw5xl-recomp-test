@@ -432,6 +432,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_lift.cpp
     src/lib/native/native_scene.cpp
     src/lib/native/native_stage_ground.cpp
+    src/lib/native/native_stage_objects.cpp
     src/lib/games_database.cpp
 )
 

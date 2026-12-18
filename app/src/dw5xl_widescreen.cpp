@@ -556,6 +556,11 @@ void install(PS2Runtime &runtime)
     if (ps2x::settings::loadText("occlusion", text)) ps2x::native::Scene::setAmbientOcclusion(text != "off");
     if (ps2x::settings::loadText("parallax", text)) ps2x::native::Scene::setParallax(text == "on");   // issue 126: GROUND DEPTH
     if (ps2x::settings::loadText("stage_ground", text)) ps2x::native::Scene::setStageGroundFull(text == "full");   // issue 133
+    // issue 136 M2: STAGE OBJECTS GAME / FULL (dw5xl.ini stage_objects=game|full, default game; DW5XL-DEBUG
+    // PS2X_STAGE_OBJECTS=game|full overrides it for test runs)
+    if (ps2x::settings::loadText("stage_objects", text)) ps2x::native::Scene::setStageObjectsFull(text == "full");
+    if (const char *e = std::getenv("PS2X_STAGE_OBJECTS"); e && *e)
+        ps2x::native::Scene::setStageObjectsFull(std::string(e) == "full");
     if (ps2x::settings::loadText("bounce_light", text)) ps2x::native::Scene::setGlobalIllumination(text != "off");
     if (ps2x::settings::loadText("native_terrain", text)) ps2x::native::Scene::setNativeTerrain(text != "off");
     if (ps2x::settings::loadText("native_buildings", text)) ps2x::native::Scene::setNativeBuildings(text != "off");

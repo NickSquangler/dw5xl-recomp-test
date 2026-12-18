@@ -1,0 +1,99 @@
+#version 450
+// DW5XL fork, issue 136 M2: the stage's objects, placed on the GPU. One workgroup per job (a piece of a model at
+// one placement, ObjectJob in native_stage_objects.h): its vertices projected and coloured as the game's object
+// programs do and as the renderer's own intake makes its vertices (NativeRenderer::Vertex, 17 words), then its
+// triangles numbered from its draw's first vertex. A triangle with a vertex nearer than the near plane is dropped
+// (all three indices the job's first vertex): the game's programs do not draw them either.
+layout(local_size_x = 64) in;
+
+struct Job
+{
+    vec4 m0, m1, m2;   // model -> view, rows
+    uvec4 src;         // first vertex, vertex count, first index, index count
+    uvec4 dst;         // first output vertex, first output index, index base, the draw state's index (float bits)
+    vec4 ambient;      // rgb colour factor, a alpha factor
+    vec4 light;        // xyz towards the light (view space); w flags: 1 lit, 2 raw colour, 4 fog fitted
+    vec4 lightColor;   // rgb; w 1 / scale
+    vec4 cam0;         // fx, fy, cx, cy
+    vec4 cam1;         // za, zb, ofx, ofy
+    vec4 cam2;         // Z limit, fog a, fog b, fixed fog
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ModelVertices { float mv[]; };   // 12 floats per vertex
+layout(std430, set = 0, binding = 1) readonly buffer ModelIndices { uint mi[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Jobs { Job jobs[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutVertices { uint ov[]; };    // 17 words per vertex
+layout(std430, set = 0, binding = 4) writeonly buffer OutIndices { uint oi[]; };
+
+const float kNear = 10.0;
+
+vec3 viewOf(Job j, uint local)
+{
+    const uint s = (j.src.x + local) * 12u;
+    const vec4 p = vec4(mv[s], mv[s + 1u], mv[s + 2u], 1.0);
+    return vec3(dot(j.m0, p), dot(j.m1, p), dot(j.m2, p));
+}
+
+void main()
+{
+    const Job j = jobs[gl_WorkGroupID.x];
+    const uint lid = gl_LocalInvocationID.x;
+    const uint flags = floatBitsToUint(j.light.w);
+    for (uint i = lid; i < j.src.y; i += 64u)
+    {
+        const uint s = (j.src.x + i) * 12u;
+        const vec3 v = viewOf(j, i);
+        const vec2 uv = vec2(mv[s + 3u], mv[s + 4u]);
+        const vec4 col = vec4(mv[s + 5u], mv[s + 6u], mv[s + 7u], mv[s + 8u]);
+        const vec3 n = vec3(mv[s + 9u], mv[s + 10u], mv[s + 11u]);
+        vec3 nv = vec3(0.0);
+        if ((flags & 1u) != 0u) nv = vec3(dot(j.m0.xyz, n), dot(j.m1.xyz, n), dot(j.m2.xyz, n)) * j.lightColor.w;
+        float x = 0.0, y = 0.0, z = 0.0, iz = 0.0;
+        if (v.z > kNear)
+        {
+            iz = 1.0 / v.z;
+            x = j.cam0.x * v.x * iz + j.cam0.z - j.cam1.z;
+            y = j.cam0.y * v.y * iz + j.cam0.w - j.cam1.w;
+            z = clamp(j.cam1.x + j.cam1.y * iz, 0.0, j.cam2.x) / 4294967296.0;
+        }
+        vec3 rgb;
+        if ((flags & 2u) != 0u)
+            rgb = round(clamp(col.rgb, 0.0, 255.0));   // lit per pixel: the vertex's own colour (as the intake)
+        else
+        {
+            vec3 f = j.ambient.rgb;
+            if ((flags & 1u) != 0u) f += j.lightColor.rgb * max(dot(nv, j.light.xyz), 0.0);
+            rgb = min(floor(col.rgb * f), vec3(255.0));
+        }
+        const float a = clamp(floor(col.a * j.ambient.a), 0.0, 255.0);
+        const float fog = (flags & 4u) != 0u ? clamp(round(j.cam2.y + j.cam2.z * iz), 0.0, 255.0) : j.cam2.w;
+        const uvec4 c = uvec4(max(rgb, vec3(0.0)), a);
+        const uint o = (j.dst.x + i) * 17u;
+        ov[o + 0u] = floatBitsToUint(x);
+        ov[o + 1u] = floatBitsToUint(y);
+        ov[o + 2u] = floatBitsToUint(z);
+        ov[o + 3u] = j.dst.w;
+        ov[o + 4u] = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        ov[o + 5u] = floatBitsToUint(uv.x * iz);
+        ov[o + 6u] = floatBitsToUint(uv.y * iz);
+        ov[o + 7u] = floatBitsToUint(iz);
+        ov[o + 8u] = floatBitsToUint(fog / 255.0);
+        ov[o + 9u] = floatBitsToUint(nv.x);
+        ov[o + 10u] = floatBitsToUint(nv.y);
+        ov[o + 11u] = floatBitsToUint(nv.z);
+        ov[o + 12u] = 0u;
+        ov[o + 13u] = floatBitsToUint(v.x);
+        ov[o + 14u] = floatBitsToUint(v.y);
+        ov[o + 15u] = floatBitsToUint(v.z);
+        ov[o + 16u] = floatBitsToUint(1.0);
+    }
+    for (uint t = lid; t * 3u < j.src.w; t += 64u)
+    {
+        const uint a = mi[j.src.z + 3u * t], b = mi[j.src.z + 3u * t + 1u], c = mi[j.src.z + 3u * t + 2u];
+        const bool drop = viewOf(j, a).z <= kNear || viewOf(j, b).z <= kNear || viewOf(j, c).z <= kNear;
+        const uint at = j.dst.y + 3u * t;
+        oi[at] = j.dst.z + (drop ? 0u : a);
+        oi[at + 1u] = j.dst.z + (drop ? 0u : b);
+        oi[at + 2u] = j.dst.z + (drop ? 0u : c);
+    }
+}

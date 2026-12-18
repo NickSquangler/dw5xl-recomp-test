@@ -875,6 +875,20 @@ namespace ps2x_dev
                                  (unsigned long long)n.worldFromRecord.load(), (unsigned long long)n.worldNotFromRecord.load(),
                                  (unsigned long long)n.groundInWorld.load(), (unsigned long long)n.groundNotInWorld.load(),
                                  (unsigned long long)n.kickSplits.load());
+                // Issue 136 M2: the stage objects drawn from the stage file (STAGE OBJECTS FULL)
+                if (ps2x::native::Scene::enabled() && (ps2x::native::Scene::stageObjectsFull() || n.objectFrames.load()))
+                    std::fprintf(stderr, "[native:objects] full=%d frames=%llu placements seen/near/far/culled=%llu/%llu/%llu/%llu jobs=%llu "
+                                 "vertices=%llu triangles=%llu uploads=%llu leftOut=%llu noLook=%llu buildMs=%.1f "
+                                 "compared/gamePx/covered/depthOk=%llu/%llu/%llu/%llu\n",
+                                 int(ps2x::native::Scene::stageObjectsFull()), (unsigned long long)n.objectFrames.load(),
+                                 (unsigned long long)n.objectInstances.load(), (unsigned long long)n.objectNear.load(),
+                                 (unsigned long long)n.objectFar.load(), (unsigned long long)n.objectCulled.load(),
+                                 (unsigned long long)n.objectJobs.load(), (unsigned long long)n.objectVertices.load(),
+                                 (unsigned long long)n.objectTriangles.load(), (unsigned long long)n.objectUploads.load(),
+                                 (unsigned long long)n.objectLeftOut.load(), (unsigned long long)n.objectNoLook.load(),
+                                 double(n.objectBuildNs.load()) / 1e6, (unsigned long long)n.objectCompared.load(),
+                                 (unsigned long long)n.objectGamePixels.load(), (unsigned long long)n.objectCovered.load(),
+                                 (unsigned long long)n.objectDepthOk.load());
                 // Issue 103 step 5: runs not executed because the program's packet was built (PS2X_SKIP_NATIVE_VU1=1)
                 if (ps2x::native::Scene::enabled())
                     std::fprintf(stderr, "[native:skip] on=%d skipped chars=%llu terrain=%llu buildings=%llu props=%llu\n",

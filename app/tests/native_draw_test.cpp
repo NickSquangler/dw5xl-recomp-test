@@ -3428,6 +3428,153 @@ void stageGroundChecks()
     std::printf("stage ground: GAME same=%d, FULL centre %06x corner %06x\n", int(same), red, corner);
 }
 
+// Issue 136 M2: a stage object drawn by the GPU pass (STAGE OBJECTS FULL) gives the same picture as the game's own
+// run of it through the intake: a quad placed at (30, 20, 500) in view space, unlit, colour (100, 60, 30).
+void stageObjectsChecks()
+{
+    namespace n = ps2x::native;
+    n::Scene::setPerPixelLighting(false);
+    n::Scene::setShadows(false);
+    n::Scene::setAmbientOcclusion(false);
+    n::Scene::setGlobalIllumination(false);
+    n::Scene::setStageGroundFull(false);
+    n::setStageGround(nullptr);
+    GSVulkanBackend b;
+    std::vector<uint8_t> vram(4u << 20);
+    try { b.Initialize(vram.data(), uint32_t(vram.size())); }
+    catch (const std::exception &e) { std::printf("SKIP stage objects: %s\n", e.what()); return; }
+    const float quad[4][2] = {{0, 0}, {20, 0}, {0, 20}, {20, 20}};
+    const float place[3] = {30.0f, 20.0f, 500.0f};
+    const uint64_t runKey = 0x136136136ull | 1u;
+    auto objects = std::make_shared<n::StageObjects>();
+    objects->entry = 1;
+    objects->id = 0x1360001;
+    for (const auto &q : quad)
+        objects->vertices.insert(objects->vertices.end(), {q[0], q[1], 0.0f, 0.0f, 0.0f, 100.0f, 60.0f, 30.0f, 128.0f, 0.0f, 0.0f, 0.0f});
+    objects->indices = {0, 1, 2, 2, 1, 3};
+    objects->pieces.push_back({0, 4, 0, 6, 0});
+    n::StageObjectGroup grp;
+    grp.known = true;
+    objects->groups.push_back(grp);
+    n::StageObjectModel model;
+    model.pieces[0] = {0};
+    model.center[0] = model.center[1] = 10.0f;
+    model.radius = 15.0f;
+    objects->models.push_back(model);
+    n::StageObjectInstance in;
+    in.m[0][0] = in.m[1][1] = in.m[2][2] = 1.0f;
+    for (int r = 0; r < 3; ++r) in.m[r][3] = place[r];
+    in.center[0] = place[0] + 10.0f; in.center[1] = place[1] + 10.0f; in.center[2] = place[2];
+    in.radius = 15.0f;
+    objects->instances.push_back(in);
+    objects->runKeys = {runKey};
+    const n::Camera cam{1000.0f, 1000.0f, 2048.0f, 2048.0f, 0.0f, 8.0e6f};
+    // the game's run of the quad (a Prop batch: view-space vertices, the program's colours)
+    const auto run = [&](uint32_t slot) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Prop;
+        m->camera = cam;
+        m->modelKey = runKey;
+        m->ambient[0] = m->ambient[1] = m->ambient[2] = 1.0f;
+        m->modelToView[0][0] = m->modelToView[1][1] = m->modelToView[2][2] = 1.0f;
+        for (int r = 0; r < 3; ++r) m->modelToView[r][3] = place[r];
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = quad[i][0] + place[0]; mv.pos[1] = quad[i][1] + place[1]; mv.pos[2] = place[2];
+            mv.color[0] = 100.0f; mv.color[1] = 60.0f; mv.color[2] = 30.0f; mv.color[3] = 128.0f;
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = 2.0f * mv.pos[0] + 2048.0f; g.y = 2.0f * mv.pos[1] + 2048.0f; g.z = 8.0e6 / 500.0;
+            g.r = 100; g.g = 60; g.b = 30; g.a = 128; g.q = 1.0f / 500.0f; g.fog = 255;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.state.prim.iip = true;
+            p.vertexCount = 3;
+            const uint16_t ix[3] = {e == 2 ? uint16_t(0) : uint16_t(2), uint16_t(1), e == 2 ? uint16_t(2) : uint16_t(3)};
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[ix[i]];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({ix[0], ix[1], ix[2]});
+        }
+        CHECK(b.SubmitNative(draw));
+    };
+    // the frame's ground patch (layout 1): a grey square on screen 112..144 x 80..112, away from the quad
+    const auto patch = [&](uint32_t slot) {
+        auto m = std::make_shared<n::Batch>();
+        m->kind = n::Kind::Terrain;
+        m->groundLayout = 1;
+        m->camera = cam;
+        m->modelToView[0][0] = m->modelToView[1][1] = m->modelToView[2][2] = 1.0f;
+        const float q[4][2] = {{56, 40}, {56, 56}, {72, 40}, {72, 56}};
+        std::array<GSVertex, 4> gv{};
+        for (int i = 0; i < 4; ++i)
+        {
+            n::Vertex mv{};
+            mv.pos[0] = q[i][0]; mv.pos[1] = q[i][1]; mv.pos[2] = 500.0f; mv.normal[2] = -1.0f;
+            mv.color[0] = mv.color[1] = mv.color[2] = 100.0f;
+            m->vertices.push_back(mv);
+            GSVertex &g = gv[size_t(i)];
+            g.x = 2.0f * q[i][0] + 2048.0f; g.y = 2.0f * q[i][1] + 2048.0f; g.z = 8.0e6 / 500.0;
+            g.r = g.g = g.b = 100; g.a = 128; g.q = 1.0f;
+        }
+        GSNativeDraw draw;
+        draw.mesh = m;
+        for (uint16_t e : {uint16_t(2), uint16_t(3)})
+        {
+            GSPrimitiveBatch p{};
+            p.state = drawState(slot * 24u, 170u + slot * 24u);
+            p.state.prim.type = GS_PRIM_TRIANGLE;
+            p.vertexCount = 3;
+            for (int i = 0; i < 3; ++i) p.vertices[size_t(i)] = gv[size_t(e - 2 + i)];
+            draw.triangles.push_back(p);
+            draw.meshIndex.push_back({uint16_t(e - 2), uint16_t(e - 1), e});
+        }
+        CHECK(b.SubmitNative(draw));
+    };
+    auto &c = n::counters();
+    const uint64_t left0 = c.objectLeftOut.load(), frames0 = c.objectFrames.load(), jobs0 = c.objectJobs.load();
+    n::setStageObjects(objects);
+    n::Scene::setStageObjectsFull(false);
+    n::noteGameFrameEnd();
+    run(0);                                       // GAME: the game's run
+    patch(0);
+    b.Flush();
+    CHECK(c.objectLeftOut.load() == left0 && c.objectFrames.load() == frames0);
+    n::Scene::setStageObjectsFull(true);
+    n::noteGameFrameEnd();
+    run(1);                                       // FULL: the run is left out (its look kept) ...
+    patch(1);                                     // ... and the stage's objects drawn after the frame's patch
+    b.Flush();
+    CHECK(c.objectLeftOut.load() == left0 + 1 && c.objectFrames.load() == frames0 + 1);
+    CHECK(c.objectJobs.load() == jobs0 + 1);
+    n::Scene::setStageObjectsFull(false);
+    n::setStageObjects(nullptr);
+    std::vector<uint8_t> mem;
+    b.SnapshotVram(mem);
+    const auto word = [&](uint32_t slot, int x, int y) {
+        uint32_t w;
+        std::memcpy(&w, mem.data() + 4u * ParallelGS::swizzle_PS2(uint32_t(x), uint32_t(y), slot * 24u * 32u, 4u, 0x00, uint32_t(mem.size()) - 1u), 4);
+        return w & 0xFFFFFFu;
+    };
+    uint32_t differ = 0, quadPixels = 0;
+    for (int y = 0; y < 192; ++y)
+        for (int x = 0; x < 256; ++x)
+        {
+            differ += word(0, x, y) != word(1, x, y);
+            quadPixels += word(0, x, y) == 0x1E3C64u;
+        }
+    std::printf("stage objects: quad pixels %u (the game's run), pixels that differ with the GPU pass %u, centre %06x / %06x\n",
+                quadPixels, differ, word(0, 80, 60), word(1, 80, 60));
+    CHECK(quadPixels > 1000u);
+    CHECK(differ == 0u);
+}
 void parallaxChecks()
 {
     namespace fs = std::filesystem;
@@ -4737,6 +4884,7 @@ int main()
         parallaxChecks();   // issue 126 (a temporary textures folder too)
         groundMaterialChecks();   // issue 131 (a temporary textures folder too)
         stageGroundChecks();   // issue 133 M2
+        stageObjectsChecks();  // issue 136 M2
         spriteAlignChecks(4.0f, true);   // issue 101 (sharper 2D): 1:1 sprites above PS2 resolution
         spriteAlignChecks(3.75f);        // (1440p's 3.75 high-resolution pixels per PS2 pixel)
         spriteAlignChecks(2.0f);         // (the least: paraLLEl-GS's 2x2 sample grid, which the pictures never go below)

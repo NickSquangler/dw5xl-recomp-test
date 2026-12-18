@@ -174,6 +174,9 @@ namespace ps2x::native
     int Scene::shadowQuality() { return g_shadowQuality.load(std::memory_order_relaxed); }
     namespace { std::atomic<int> g_bloom{0}; }   // issue 111: OFF until the owner has looked
     namespace { std::atomic<bool> g_parallax{false}; }   // issue 126: OFF until the owner has looked
+    namespace { std::atomic<bool> g_stageObjectsFull{false}; }   // issue 136 M2: GAME by default
+    bool Scene::stageObjectsFull() { return g_stageObjectsFull.load(std::memory_order_relaxed); }
+    void Scene::setStageObjectsFull(bool on) { g_stageObjectsFull.store(on, std::memory_order_relaxed); }
     namespace { std::atomic<bool> g_stageGroundFull{false}; }   // issue 133: GAME by default
     bool Scene::stageGroundFull() { return g_stageGroundFull.load(std::memory_order_relaxed); }
     void Scene::setStageGroundFull(bool on) { g_stageGroundFull.store(on, std::memory_order_relaxed); }
